@@ -1320,7 +1320,8 @@ impl Host {
     }
 
     /// A response, the page or the host changed a cookie. The snapshot waits until the store is
-    /// quiet ([`crate::snapshot::SNAPSHOT_QUIET`]).
+    /// quiet ([`crate::snapshot::SNAPSHOT_QUIET`]), and until [`crate::snapshot::SNAPSHOT_GAP`]
+    /// has passed since the snapshot before.
     fn cookies_changed(self: &Rc<Self>) {
         if let Some(delay) = self.snapshot_timer.borrow_mut().changed(Instant::now()) {
             after(delay, |host| host.snapshot_due());
@@ -1358,6 +1359,7 @@ impl Host {
             return;
         }
         self.snapshot_running.set(true);
+        self.snapshot_timer.borrow_mut().taken(Instant::now());
         let block = RcBlock::new(|cookies: NonNull<NSArray<NSHTTPCookie>>| {
             let Some(host) = host() else {
                 return;

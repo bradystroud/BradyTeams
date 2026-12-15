@@ -112,17 +112,25 @@ impl Snapshot {
 }
 
 /// How long the store must be quiet before a snapshot: a redirect chain sets its cookies in
-/// quick succession and gets one snapshot. A quit within this time of a change, which cannot wait
-/// for WebKit's answers, loses that change.
+/// quick succession and gets one snapshot. A quit within this time of a change, or before
+/// [`SNAPSHOT_GAP`] has passed since the snapshot before, loses that change: a quit cannot wait
+/// for WebKit's answers.
 pub(crate) const SNAPSHOT_QUIET: Duration = Duration::from_millis(100);
 /// A store that never goes quiet gets a snapshot after this long anyway.
 pub(crate) const SNAPSHOT_AT_THE_LATEST: Duration = Duration::from_secs(1);
+/// A snapshot for a cookie change comes at least this long after the one before. A sign-in's
+/// pages and an MFA prompt's polls change cookies about once a second, and each snapshot holds
+/// the whole store and is written and synced. The snapshots of a sign-in, of the session going
+/// online and of a park do not wait for it.
+pub(crate) const SNAPSHOT_GAP: Duration = Duration::from_secs(5);
 
 /// When the next snapshot is due, from the cookie changes the store reported.
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotTimer {
     first_change: Option<Instant>,
     last_change: Option<Instant>,
+    /// When the last snapshot began, whatever asked for it.
+    last_snapshot: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,6 +156,13 @@ impl SnapshotTimer {
         (!waiting).then_some(SNAPSHOT_QUIET)
     }
 
+    /// A snapshot begins, for any reason: it holds every change reported so far.
+    pub(crate) fn taken(&mut self, now: Instant) {
+        self.first_change = None;
+        self.last_change = None;
+        self.last_snapshot = Some(now);
+    }
+
     /// The timer fired: take the snapshot now, or set it again.
     pub(crate) fn due(&mut self, now: Instant) -> Due {
         let (Some(first), Some(last)) = (self.first_change, self.last_change) else {
@@ -155,11 +170,21 @@ impl SnapshotTimer {
         };
         let quiet = now.saturating_duration_since(last);
         let waited = now.saturating_duration_since(first);
-        if quiet >= SNAPSHOT_QUIET || waited >= SNAPSHOT_AT_THE_LATEST {
-            *self = SnapshotTimer::default();
-            return Due::Now;
+        let settling = if quiet >= SNAPSHOT_QUIET || waited >= SNAPSHOT_AT_THE_LATEST {
+            Duration::ZERO
+        } else {
+            (SNAPSHOT_QUIET - quiet).min(SNAPSHOT_AT_THE_LATEST - waited)
+        };
+        let gap = self.last_snapshot.map_or(Duration::ZERO, |at| {
+            SNAPSHOT_GAP.saturating_sub(now.saturating_duration_since(at))
+        });
+        let wait = settling.max(gap);
+        if !wait.is_zero() {
+            return Due::Later(wait);
         }
-        Due::Later((SNAPSHOT_QUIET - quiet).min(SNAPSHOT_AT_THE_LATEST - waited))
+        self.first_change = None;
+        self.last_change = None;
+        Due::Now
     }
 }
 
@@ -286,5 +311,49 @@ mod tests {
         }
         assert!(now.duration_since(start) >= SNAPSHOT_AT_THE_LATEST);
         assert!(now.duration_since(start) < SNAPSHOT_AT_THE_LATEST + SNAPSHOT_QUIET);
+    }
+
+    #[test]
+    fn a_cookie_that_changes_every_second_gets_a_snapshot_every_gap() {
+        let start = Instant::now();
+        let mut timer = SnapshotTimer::default();
+        let mut snapshots = Vec::new();
+        for tick in 0..=6_000u64 {
+            let now = start + Duration::from_millis(tick * 10);
+            if tick % 100 == 0 {
+                timer.changed(now);
+            }
+            if timer.due(now) == Due::Now {
+                timer.taken(now);
+                snapshots.push(now - start);
+            }
+        }
+        assert_eq!(snapshots.len(), 12, "a minute of changes: {snapshots:?}");
+        assert_eq!(
+            snapshots[0], SNAPSHOT_QUIET,
+            "the first waits only for quiet"
+        );
+        assert!(
+            snapshots
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= SNAPSHOT_GAP),
+            "{snapshots:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_taken_at_once_holds_the_changes_and_starts_the_gap() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut timer = SnapshotTimer::default();
+        timer.changed(at(0));
+        // The session goes online: its snapshot comes at once and holds the change.
+        timer.taken(at(50));
+        assert!(!timer.waiting());
+        assert_eq!(timer.due(at(100)), Due::Idle);
+        assert_eq!(timer.changed(at(1000)), Some(SNAPSHOT_QUIET));
+        assert_eq!(timer.due(at(1100)), Due::Later(Duration::from_millis(3950)));
+        assert_eq!(timer.due(at(5050)), Due::Now);
+        assert!(!timer.waiting());
     }
 }

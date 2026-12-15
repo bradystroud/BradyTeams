@@ -9,7 +9,8 @@
 //! the second one's though it was a session cookie, so a value sealed with it still opens. A
 //! tampered snapshot, one of another format version and one whose key is gone each start a
 //! clean sign-in. Local storage is checked only once an hour, so the snapshots that carry the
-//! cookie changes prove that the memory-only store reports them. At start every persistent
+//! cookie changes prove that the memory-only store reports them; a cookie that keeps changing
+//! gets a snapshot every 5 seconds, not one per change. At start every persistent
 //! store of the program goes, as earlier builds kept sessions in
 //! them; one in use stays, and the start goes on. A sign-out removes what the app's sign-out
 //! lists. At the end no file on disk holds any of the session's values, in UTF-8 or UTF-16:
@@ -109,10 +110,17 @@ mod macos {
     /// Longer than the run, so no snapshot comes from the host's check of local storage: one
     /// that holds a cookie change comes from the store's report of it.
     const STORAGE_CHECK: Duration = Duration::from_secs(3600);
-    /// How long a snapshot may take to show a change on disk.
-    const SNAPSHOT_SEEN: Duration = Duration::from_secs(5);
-    /// Longer than the snapshot's wait for a quiet store, so a change is saved before a quit.
-    const SNAPSHOT_SETTLE: Duration = Duration::from_millis(1500);
+    /// How long a snapshot may take to show a change on disk: up to the host's 5 seconds after
+    /// the snapshot before, then its read and write.
+    const SNAPSHOT_SEEN: Duration = Duration::from_secs(10);
+    /// Longer than the host's 5 seconds between snapshots and its wait for a quiet store, so a
+    /// change is saved before a quit.
+    const SNAPSHOT_SETTLE: Duration = Duration::from_millis(6500);
+    /// A cookie that changes this often, as an MFA prompt's polls change one, for this long.
+    const POLL_EVERY_MS: u32 = 250;
+    const POLLS: u32 = 24;
+    /// The most snapshots those changes may cause, 5 seconds apart, with room for slow polls.
+    const POLL_SNAPSHOTS: usize = 3;
     /// WebKit writes a persistent store's cookie file about two seconds after a change.
     const COOKIE_FILE_SETTLE: f64 = 4.0;
     /// Larger changed files are counted and left out of the search for the session's values.
@@ -1139,6 +1147,31 @@ mod macos {
         // MSAL's cache as Teams keeps it after "Keep me signed in": plain tokens.
         evaluate(&tab, &msal_cache(&tag)).await;
         println!("MSAL-like tokens in the app origin's local storage: ok");
+
+        // A cookie that keeps changing gets snapshots a gap apart, not one per change.
+        let saves = || {
+            LOG.lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("webkit: session snapshot saved"))
+                .count()
+        };
+        let (saved_before, started) = (saves(), Instant::now());
+        evaluate(
+            &tab,
+            &format!(
+                "(async () => {{ for (let n = 1; n <= {POLLS}; n++) {{ \
+                 await fetch('/burst?n=' + n); \
+                 await new Promise((done) => setTimeout(done, {POLL_EVERY_MS})); }} }})()"
+            ),
+        )
+        .await;
+        let during = saves() - saved_before;
+        assert!(during <= POLL_SNAPSHOTS, "{during} snapshots");
+        println!(
+            "{POLLS} changes of a cookie in {} ms, snapshots saved meanwhile: {during}: ok",
+            started.elapsed().as_millis()
+        );
 
         // A burst of renewals of one cookie: the snapshot waits until the store is quiet, and
         // the saved one holds the last value.
