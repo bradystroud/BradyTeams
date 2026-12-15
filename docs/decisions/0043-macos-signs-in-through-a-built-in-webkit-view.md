@@ -24,30 +24,51 @@ macOS ships a browser engine every app can embed: `WKWebView`. It runs the page 
   - `Page.addScriptToEvaluateOnNewDocument` and `Page.removeScriptToEvaluateOnNewDocument` become `WKUserScript`s at document start, main frame only.
   - `Runtime.addBinding` becomes a `WKScriptMessageHandler` plus a global that posts to it. A message becomes `Runtime.bindingCalled` for the channels that added the binding.
   - Main-frame commits from `WKNavigationDelegate` become `Page.frameNavigated` without a `parentId`.
-  - `Storage.getCookies` and `Storage.setCookies` use the view's `WKHTTPCookieStore`, HttpOnly cookies included, so the MSAL key cookie keeps its expiry as with Chrome.
+  - `Storage.getCookies` and `Storage.setCookies` use the view's `WKHTTPCookieStore`, HttpOnly cookies included. An expiry goes to the cookie vault (below), so the MSAL key cookie keeps its expiry as with Chrome without reaching WebKit's cookie file.
   - Any other method is refused by name.
 - WebKit runs on the main thread, which GPUI owns. The transport keeps the async interface: each call is posted to the libdispatch main queue, and its answer comes back on a channel. Large answers are parsed on a background queue.
-- Each account and context has its own persistent store from `WKWebsiteDataStore dataStoreForIdentifier:`. The identifier is a UUID v5 of the account-scoped name (`rusty-teams-webkit`, `rusty-teams-webkit-personal`), so the sign-in survives restarts and accounts that run side by side (ADR 0030) never share one. Safari's data and the app's default WebKit store are never used.
+- Each account and context has its own persistent store from `WKWebsiteDataStore dataStoreForIdentifier:`. The identifier is a UUID v5 of `webkit`, the context, the account name and a store generation, joined by NUL characters, so no account name can pass for another context. The sign-in survives restarts, and accounts that run side by side (ADR 0030) never share a store. Safari's data and the app's default WebKit store are never used.
+- No persistent cookie stays in WebKit's cookie file. WebKit writes persistent cookies in plain text to `~/Library/WebKit/<app>/WebsiteDataStore/<id>/Cookies/Cookies.binarycookies`, readable by every process of the user. ESTSAUTHPERSISTENT, which keeps the Microsoft session across restarts, and the MSAL key cookie are such cookies. Chrome, by contrast, encrypts its cookie database with a key in the Keychain. So:
+  - The view keeps every cookie as a session cookie. WebKit never writes session cookies to disk.
+  - The persistent ones, with their expiry, are a JSON set in one Keychain item per store: service `rusty-teams.secrets`, account `webkit-cookies.<store id>`.
+  - A `WKHTTPCookieStoreObserver` sees each change. The host then moves any new persistent cookie into the set and stores it again without an expiry, which replaces it. A cookie the server or the page replaces or deletes leaves the set too.
+  - At start, before any page loads, the host reads the item on a background thread and puts its cookies back as session cookies, without the expired ones.
+  - A store that starts with persistent cookies on disk, from a build without the vault or written during a stall (below), has them moved into the item first. Its cookie data is then removed with `removeDataOfTypes:`, which deletes the file, and the session copies go back. WebKit rewrites the file only while a persistent cookie remains, so converting the cookies alone would leave the file as it was.
+  - `Storage.getCookies` reports the kept expiry, and `Storage.setCookies` sends an expiry to the set instead of WebKit.
+  - Keychain writes run on a thread of their own, newest set only. Quitting waits up to 3 seconds for the last one.
 - The page sits in a 560 × 720 window that is hidden while Teams runs:
   - Any page that is not Teams counts as part of a sign-in: Microsoft's, or the identity provider the tenant federates to.
   - The window shows when such a page stays for 4 seconds (single sign-on passes faster), and hides when the page is back on Teams or the session is online.
   - Closing the window hides it. Like a closed Chrome login window, it opens again only from the banner's Sign in button, or after the session was online again.
   - The splash and banner follow the window as they follow Chrome's.
-- The view parks as on Windows: 60 seconds after Teams loads, the Work page moves to `robots.txt` on its origin unless a call holds it. Personal Teams Free does not park.
+- The view parks as on Windows: 60 seconds after Teams loads, the Work page moves to `robots.txt` on its origin unless a call holds it. While the window is visible, the park waits another 60 seconds. Personal Teams Free does not park.
+- Until the first page commits, the view holds an empty document. Evaluations wait for that page instead of failing. If it cannot load, they fail and the start page is tried again after 5 seconds. A page process that ends reloads the page, or loads the start page if nothing had committed. A wake reloads Teams unless the page committed within the last 15 seconds: MSAL may still be storing its tokens. On a sign-in page, a wake only schedules the window.
 - Security:
-  - A binding message counts only from the main frame, and only when that frame's origin is a Microsoft HTTPS origin by `session::trusted_url`.
+  - A binding message counts only from the main frame, and only when that frame's origin is HTTPS, has no port, and is the view's own app by `App::is_app_url` (Teams, or Teams Free for the personal view).
+  - The session's evaluations run only on the app's page. The host checks the view's URL first, and the evaluated function starts with a check of `location.origin` against the app's origins, which throws before any of the session's code runs. Both become `NoAppTab`, as on the Chrome path.
   - Web Inspector (`isInspectable`) is on in debug builds only.
   - The view loads HTTPS, and `blob:`, `data:` and `about:` documents in frames. It never loads `file:` URLs or app schemes.
-  - A link the user clicks to a host outside Microsoft opens in the default browser. A popup to a Microsoft host, or a blank one, opens in a small window sharing the session; any other popup goes to the default browser.
+  - A page cannot open a window by itself (`javaScriptCanOpenWindowsAutomatically` is off). A popup opens only when the main frame on a Microsoft HTTPS origin asks for it, and only to a Microsoft host or a blank page. It shares the session, stays on Microsoft hosts, shows the page's host in its title, and closes when the window hides or the view parks.
+  - A link opens in the default browser only after the user clicked it, at most 5 a minute and 1 a second. Nothing else leaves the view.
+  - The camera and microphone are always denied. Calls run natively.
   - No script bridge exists besides the bindings the session adds.
 - The user agent is WebKit's own plus `Version/<installed Safari> Safari/605.1.15`: the Safari of this Mac.
-- A sign-out removes both stores with `removeDataStoreForIdentifier:` at the next start, on the main thread, before the view starts. A failure keeps the sign-out marker and is retried like a locked file (up to three starts).
+- A sign-out finishes at the next start, on the main thread, before the view starts:
+  - The marker records the attempt before each try, so a start that crashes still counts towards the three tries.
+  - The account moves to a new store generation in `webkit-store-generation`, which the sign-out keeps. A store WebKit will not remove is never opened again. A damaged file gives a random new generation, never an old one.
+  - The stores of both contexts in the retired generation go with `removeDataStoreForIdentifier:`. Each one is tried, even after a failure. A store that will not go is emptied with `removeDataOfTypes:` for every data type, and is tried again on the next start.
+  - Their Keychain items go with the account's other keyring secrets, through the retry list when the keychain does not answer.
 
 ## Consequences
 
 - A Mac needs no other browser to sign in. Existing macOS users on Automatic move to the built-in view on update and sign in once more there; their Chrome or Firefox profile stays and is used again if they pick that browser.
 - The page runs in WebKit's processes, not a browser of its own: one `com.apple.WebKit.WebContent` per view, plus WebKit's shared networking process. Parked on a text page, the WebContent process of the view measured 19 MB physical footprint (36 to 41 MB resident) in the live test (`crates/webkit/tests/live.rs`, read with `top -stats mem` and `ps -o rss`).
 - No local program can attach to the page through a debugging port or pipe. Release builds cannot be inspected with Safari's Web Inspector.
+- The long-lived session cookies are protected like the app's other secrets. The MSAL token cache in the store's local storage is encrypted with the key cookie, which is now in the Keychain too.
+  - Measured on macOS 27: WebKit writes a new persistent cookie to the file about 2.1 to 2.4 seconds after the change, and never writes a session cookie. The observer converts the cookie within milliseconds. In the live test the file of a store that got persistent cookies from a server and from `Storage.setCookies` was never written, and was read every 5 ms for the whole run. In the same run, a control store without the vault had the cookie in its file within 4 seconds.
+  - What remains: if the main thread stalls for more than about 2 seconds right after a cookie changes, WebKit can write that cookie before it is converted. The file then keeps it until the app quits, when WebKit writes the file again without persistent cookies, or until the next start sweeps it.
+  - Quitting during a Keychain write that takes over 3 seconds loses the newest cookies; the next start then may need a sign-in.
+  - The Keychain may ask the user to allow access when the app's signature changes, as with a local build. The view waits for that answer before it loads. Denied, the view starts without the saved cookies, and the user signs in again.
 - Signing in in the view differs from Safari or Chrome:
   - **Conditional access.** Policies that need a compliant or hybrid-joined device check it through the Microsoft Enterprise SSO plug-in or a Workplace Join certificate. The view presents no client certificate, so such a policy blocks the sign-in ("You can't get there from here").
   - **Enterprise SSO plug-in.** The plug-in answers sign-ins in apps that use Apple's networking only when the MDM profile lists the app in `AppAllowList` (or allows all apps). Otherwise the view gets no single sign-on, and the user types their password and MFA in the window.
@@ -56,4 +77,5 @@ macOS ships a browser engine every app can embed: `WKWebView`. It runs the page 
 
   In each of these cases, the fix is to pick Chrome or a Firefox-based browser in Settings.
 - The translated subset is all the session calls today. A new CDP method in the session needs a translation in `crates/webkit/src/command.rs`, or it is refused on macOS.
-- The live test drives a real view against a local page: `cargo test -p webkit --test live -- --ignored`. It needs macOS and a logged-in user session, so CI does not run it.
+- What happens when (window, park, waits, reloads) is a pure state machine (`crates/webkit/src/flow.rs`), as are the cookie vault and the page rules. Their unit tests run on every platform.
+- The live test drives a real view against a local page: `cargo test -p webkit --test live -- --ignored`. It covers the wait for the first page, a park, the cookie file and the Keychain, the launch sweep and the store removal. A second process restores the cookies from the Keychain alone. It uses a Keychain service of its own and deletes its items at the end. It needs macOS and a logged-in user session, so CI does not run it.

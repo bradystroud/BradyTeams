@@ -27,7 +27,7 @@ Download the build for your platform from [Releases](https://github.com/danielda
 
 - Works in company tenants: no app registration, no admin consent. It uses the Teams web app your account may already use.
 - Starts from a local cache, then syncs live over the Teams realtime socket.
-- Never sees your password. The Microsoft session stays in the sign-in browser profile (on macOS, the built-in sign-in window's own WebKit storage); Google Calendar refresh tokens go to the OS keyring.
+- Never sees your password. The Microsoft session stays in the sign-in browser profile (on macOS, the built-in sign-in window's own WebKit storage, with its long-lived cookies in the Keychain); Google Calendar refresh tokens go to the OS keyring.
 
 Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>`. A nightly updates to newer nightlies and then to the next release.
 
@@ -149,10 +149,10 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
 <summary><b>Sign-in and tokens</b></summary>
 
 1. A hidden browser page loads Teams web with its own profile. On Windows this is WebView2, so single sign-on with the Windows account usually just works. On Linux, an identity broker on the session bus (Intune broker or Himmelblau) provides SSO, so device-based conditional access passes.
-   On macOS it is a `WKWebView` in the app's own process, with a persistent WebKit data store per account and context (ADR 0043). The session's calls go to WebKit's own API, translated from CDP, so no debugging port or pipe exists. A Chromium browser picked in Settings takes its commands over a pipe that only the app holds (ADR 0041). On Linux, and with a Firefox-based browser on macOS, the browser listens on a debugging port on 127.0.0.1 that other programs on the machine can reach.
+   On macOS it is a `WKWebView` in the app's own process, with a persistent WebKit data store per account and context (ADR 0043). The session's calls go to WebKit's own API, translated from CDP, so no debugging port or pipe exists. WebKit would keep the persistent session cookies in a plain-text file, so the view keeps them as session cookies and saves them, with their expiry, in the Keychain. A Chromium browser picked in Settings takes its commands over a pipe that only the app holds (ADR 0041). On Linux, and with a Firefox-based browser on macOS, the browser listens on a debugging port on 127.0.0.1 that other programs on the machine can reach.
 2. If Teams asks for a login, the login window shows itself. Afterwards the page stays parked in the background.
 3. A small script (`crates/session/assets/fetch.js`) picks the matching token from the page's MSAL cache and refreshes it when needed.
-4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile or WebKit data store: its MSAL cache is on disk and its cache-key cookie is kept for 90 days (`crates/session/src/msal_key.rs`). `TEAMS_PAGE_FETCH=1` sends everything through the page instead.
+4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile or WebKit data store: its MSAL cache is on disk and its cache-key cookie is kept for 90 days (`crates/session/src/msal_key.rs`), in the Keychain with the built-in view. `TEAMS_PAGE_FETCH=1` sends everything through the page instead.
 5. The Trouter socket is opened from Rust too, so the page can stay parked during a call.
 
 Google Calendar refresh tokens use the OS keyring, keyed by account id; access tokens stay in memory. Existing plaintext Google tokens are removed from calendar metadata only after their keyring write succeeds. If the keyring is unavailable, the existing tokens remain in the private database and migration retries after restart. Inactive organizations keep their legacy plaintext tokens until that organization's calendar accounts are loaded. Connecting a Google account requires an available keyring. The MCP server token and the API keys of chat agents are in the keyring too; without a keyring they stay in the private database (ADR 0042).
