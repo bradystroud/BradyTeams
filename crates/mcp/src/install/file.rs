@@ -56,7 +56,34 @@ fn write_temporary(
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     if let Some(metadata) = existing {
-        fs::set_permissions(temporary, metadata.permissions())?;
+        #[allow(unused_mut)]
+        let mut permissions = metadata.permissions();
+        // The file holds the bearer token: the owner keeps the access the file had, group
+        // and others get none.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() & !0o077);
+        }
+        fs::set_permissions(temporary, permissions)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_rewritten_config_is_closed_to_group_and_others() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, "{\"token\":true}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

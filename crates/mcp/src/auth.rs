@@ -47,7 +47,11 @@ impl AuthState {
         }
     }
 
+    /// An empty token is a token that could not be loaded, never a secret, so it matches nothing.
     fn token_valid(&self, headers: &HeaderMap) -> bool {
+        if self.token.is_empty() {
+            return false;
+        }
         header_text(headers, AUTHORIZATION)
             .and_then(|value| value.strip_prefix(BEARER_PREFIX))
             .is_some_and(|presented| presented.as_bytes().ct_eq(self.token.as_bytes()).into())
@@ -151,5 +155,15 @@ mod tests {
             );
         }
         assert!(!auth().token_valid(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn an_empty_token_matches_nothing() {
+        let auth = AuthState {
+            port: 47615,
+            token: String::new(),
+        };
+        assert!(!auth.token_valid(&headers(&[(AUTHORIZATION, "Bearer ")])));
+        assert!(!auth.token_valid(&headers(&[(AUTHORIZATION, "Bearer")])));
     }
 }
