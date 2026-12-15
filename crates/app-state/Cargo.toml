@@ -7,6 +7,8 @@ publish.workspace = true
 
 [features]
 test-support = []
+# Lets a release build take `--call-automation`, for the call end-to-end scripts.
+call-automation = []
 
 [lib]
 name = "state"

@@ -27,11 +27,16 @@ const DEFAULT_DEVICE: &str = "default";
 
 /// Start flag of the running instance that lets forwarded commands drive a call.
 pub const CALL_AUTOMATION_FLAG: &str = "--call-automation";
+/// Whether this build takes [`CALL_AUTOMATION_FLAG`]. Any program of the user can start the app
+/// with a flag, and the build people use every day holds the microphone, camera and screen
+/// permissions. So a release build has no such flag, unless it was built with the
+/// `call-automation` feature for the call end-to-end scripts.
+pub const CALL_AUTOMATION_BUILD: bool = cfg!(any(debug_assertions, feature = "call-automation"));
 
 static CALL_AUTOMATION: AtomicBool = AtomicBool::new(false);
 
 pub fn allow_call_automation() {
-    CALL_AUTOMATION.store(true, Ordering::Release);
+    CALL_AUTOMATION.store(CALL_AUTOMATION_BUILD, Ordering::Release);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +121,7 @@ impl RemoteCommand {
 impl AppState {
     /// Commands a second `teams` process forwards, used by the call end-to-end test.
     pub fn run_remote_command(&mut self, text: &str, cx: &mut Context<Self>) {
-        let automation = CALL_AUTOMATION.load(Ordering::Acquire);
+        let automation = CALL_AUTOMATION_BUILD && CALL_AUTOMATION.load(Ordering::Acquire);
         let command = RemoteCommand::decode(text)
             .filter(|command| automation || command.runs_without_automation());
         match command {

@@ -47,8 +47,8 @@ use store::Store;
 
 use crate::app_state::AppState;
 use crate::call::remote_command::{
-    ADMIT_ALL_FLAG, CALL_AUTOMATION_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand,
-    UNMUTE_FLAG,
+    ADMIT_ALL_FLAG, CALL_AUTOMATION_BUILD, CALL_AUTOMATION_FLAG, CALL_FLAG, HANG_UP_FLAG,
+    JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
 use account_session::AccountSession;
 pub use app_base::updater;
@@ -124,7 +124,7 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
                     .and_then(|value| value.parse().ok())
                     .map(Duration::from_secs_f32)
             }
-            CALL_AUTOMATION_FLAG => arguments.call_automation = true,
+            CALL_AUTOMATION_FLAG if CALL_AUTOMATION_BUILD => arguments.call_automation = true,
             JOIN_FLAG => arguments.remote_command = input.next().map(RemoteCommand::Join),
             HANG_UP_FLAG => arguments.remote_command = Some(RemoteCommand::HangUp),
             ADMIT_ALL_FLAG => arguments.remote_command = Some(RemoteCommand::AdmitAll),
@@ -493,6 +493,16 @@ mod tests {
             parse(&["--account"]).expect("parsed").account.as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn call_automation_is_a_flag_only_of_builds_made_for_it() {
+        let parsed = parse(&[super::CALL_AUTOMATION_FLAG]);
+        if super::CALL_AUTOMATION_BUILD {
+            assert!(parsed.expect("parsed").call_automation);
+        } else {
+            assert!(parsed.is_err());
+        }
     }
 
     #[test]

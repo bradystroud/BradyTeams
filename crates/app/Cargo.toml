@@ -13,6 +13,10 @@ path = "src/main.rs"
 chrono.workspace = true
 embed-resource = "3"
 
+[features]
+# Lets a release build take `--call-automation`, for the call end-to-end scripts.
+call-automation = ["app-state/call-automation"]
+
 [dev-dependencies]
 app-state = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }

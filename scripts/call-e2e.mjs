@@ -4,6 +4,8 @@
 // and process loopback records what the app plays. Both directions must show speech with pauses.
 // After audio it runs the video, screen share, mute and rejoin scenarios and judges each from both sides' stats.
 // An app that is already running must have been started with --call-automation, or it ignores the commands.
+// A release build refuses that flag. TEAMS_EXE must be a debug build or a release build with the feature:
+// scripts/build-windows.sh crates/app teams --features call-automation
 // Usage: node scripts/call-e2e.mjs <work dir> [meeting link]
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-build a GPUI crate to a Windows .exe from WSL/Linux. No admin, no Visual Studio.
-# Usage: scripts/build-windows.sh [crate-dir, default spikes/gpui-list] [binary-or-example-name, default: the crate's only binary]
+# Usage: scripts/build-windows.sh [crate-dir, default spikes/gpui-list] [binary-or-example-name, default: the crate's only binary] [more cargo arguments]
 set -euo pipefail
 repoRoot="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 crateDir="$(realpath "${1:-$repoRoot/spikes/gpui-list}")"
@@ -59,6 +59,6 @@ if [ -n "$binaryName" ] && [ -f "$crateDir/examples/$binaryName.rs" ]; then
 elif [ -n "$binaryName" ]; then
   binaryArguments=(--bin "$binaryName")
 fi
-cargo xwin build --release --target "$targetName" "${binaryArguments[@]}" \
+cargo xwin build --release --target "$targetName" "${binaryArguments[@]}" "${@:3}" \
   --config "patch.crates-io.gpui-pre-windows.path=\"$patchedDir\""
 ls -la "$outputDir/"*.exe

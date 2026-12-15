@@ -2,6 +2,8 @@
 // The app's mic is VB-CABLE fed with a speech file; the bot plays its prompt, records us and plays it back.
 // Checks the app hears the bot and our own speech back, that the call ends when the bot hangs up, and hold/resume in a second call.
 // The app must be running and started with --call-automation, or it ignores the commands.
+// A release build refuses that flag. TEAMS_EXE must be a debug build or a release build with the feature:
+// scripts/build-windows.sh crates/app teams --features call-automation
 // Usage: node scripts/call-echo-e2e.mjs <work dir>
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
