@@ -1154,6 +1154,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bteams"
+version = "0.9.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "mcp",
+ "serde_json",
+ "store",
+ "tokio",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
