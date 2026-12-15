@@ -20,6 +20,9 @@ use crate::app_state::AppState;
 
 /// Left in the data folder by a sign-out; the next start removes the account and then this file.
 const MARKER_FILE: &str = "sign-out-pending";
+/// The keyring secrets a sign-out could not remove yet. The databases that name them go with
+/// the account, so the next start reads them here. It holds kinds and ids, never a secret.
+const CREDENTIALS_FILE: &str = "sign-out-credentials.json";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
 const ACCOUNT_ENTRIES: [&str; 6] = [
@@ -179,7 +182,7 @@ pub fn finish_pending(account: &Account) -> Option<&'static str> {
     let data_dir = marker.parent()?;
     let attempt = attempts(&std::fs::read_to_string(&marker).unwrap_or_default()) + 1;
     app_base::diagnostics::record(format!("sign-out: finishing, attempt {attempt}"));
-    let failed = remove_account(account, data_dir);
+    let failed = remove_account(account, data_dir, attempt >= MAX_ATTEMPTS);
     if failed.is_empty() {
         let _ = std::fs::remove_file(&marker);
         app_base::diagnostics::record("sign-out: account removed from this device");
@@ -191,6 +194,8 @@ pub fn finish_pending(account: &Account) -> Option<&'static str> {
         return Some("sign_out.incomplete");
     }
     let _ = std::fs::remove_file(&marker);
+    // Without the marker nothing reads the list again, and a later sign-in must not find it.
+    let _ = std::fs::remove_file(data_dir.join(CREDENTIALS_FILE));
     app_base::diagnostics::record(format!("sign-out: given up: {failed}"));
     Some("sign_out.given_up")
 }
@@ -199,9 +204,13 @@ fn attempts(marker_text: &str) -> u32 {
     marker_text.trim().parse().unwrap_or(0)
 }
 
-/// Removes the session and the account's files of both contexts. Returns what could not be
-/// removed.
-fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
+/// Removes the session, the account's files of both contexts and its secrets in the OS
+/// keyring. Returns what could not be removed.
+///
+/// A cache whose list of calendar accounts cannot be read stays for the next start, since
+/// only it names their secrets. On the `last_try` it goes anyway: the chats in it matter
+/// more than a secret left in the keyring.
+fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<String> {
     #[cfg(windows)]
     let _ = account;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -216,17 +225,33 @@ fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
                 .collect();
         }
     }
-    remove_calendar_credentials(&account_paths(data_dir));
+    let (mut failed, unreadable) = remove_credentials(data_dir, delete_credential, KEYRING_WAIT);
     // Listed after the caches were read: opening one may have left its journal files.
     let mut targets = account_paths(data_dir);
+    if !last_try {
+        targets.retain(|path| !unreadable.iter().any(|cache| belongs_to_cache(path, cache)));
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     targets.extend(browser_profiles(account));
     #[cfg(windows)]
     targets.extend(WEBVIEW_FOLDERS.map(|name| data_dir.join(name)));
-    remove_all(&targets, Instant::now() + REMOVE_WAIT)
-        .into_iter()
-        .map(|(path, error)| format!("{}: {error}", path.display()))
-        .collect()
+    failed.extend(
+        remove_all(&targets, Instant::now() + REMOVE_WAIT)
+            .into_iter()
+            .map(|(path, error)| format!("{}: {error}", path.display())),
+    );
+    failed
+}
+
+/// Whether `path` is the cache database `cache` or one of its journal files.
+fn belongs_to_cache(path: &Path, cache: &Path) -> bool {
+    path.parent() == cache.parent()
+        && match (path.file_name(), cache.file_name()) {
+            (Some(name), Some(cache)) => name
+                .to_string_lossy()
+                .starts_with(cache.to_string_lossy().as_ref()),
+            _ => false,
+        }
 }
 
 /// The account's files and folders in the data folder. Logs, crash reports and caches that
@@ -258,46 +283,156 @@ fn cache_suffix(name: &str) -> Option<&str> {
     .then_some(suffix)
 }
 
-/// Calendar credentials sit in the OS keyring, outside the files, for every org.
-fn remove_calendar_credentials(targets: &[PathBuf]) {
-    let accounts: Vec<store::CalendarAccounts> = targets
+/// A secret of the account in the OS keyring, by the id its keyring entry is stored under.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+enum Credential {
+    /// The app password of a CalDAV account.
+    Caldav(String),
+    /// The refresh token of a Google Calendar account.
+    Google(String),
+}
+
+fn delete_credential(credential: &Credential) -> Result<(), String> {
+    match credential {
+        Credential::Caldav(id) => crate::caldav_credentials::delete_password(id),
+        Credential::Google(id) => {
+            store::delete_google_refresh_token(id).map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Removes the account's secrets from the OS keyring: those the caches in `data_dir` name and
+/// those an earlier start left in the retry list. The ones still there are written to the
+/// retry list before the caches go.
+///
+/// Returns what could not be removed, and the caches whose secrets could not be listed.
+fn remove_credentials(
+    data_dir: &Path,
+    delete: impl Fn(&Credential) -> Result<(), String> + Send + 'static,
+    wait: Duration,
+) -> (Vec<String>, Vec<PathBuf>) {
+    let retry_list = data_dir.join(CREDENTIALS_FILE);
+    let (mut credentials, unreadable) = listed_credentials(&account_paths(data_dir));
+    credentials.extend(read_retry_list(&retry_list));
+    credentials.sort();
+    credentials.dedup();
+    let left = delete_credentials(credentials, delete, wait);
+    let mut failed: Vec<String> = unreadable
         .iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(cache_suffix)
-                == Some("")
-        })
-        .filter_map(|path| store::Store::open(path).ok())
-        .filter_map(|store| store.meta(store::CALENDAR_ACCOUNTS_KEY).ok().flatten())
-        .filter_map(|json| store::CalendarAccounts::from_json(&json).ok())
+        .map(|cache| format!("{}: calendar accounts not readable", cache.display()))
         .collect();
-    if accounts.is_empty() {
-        return;
+    if let Some((_, reason)) = left.first() {
+        failed.push(format!(
+            "{} keyring secrets not removed: {reason}",
+            left.len()
+        ));
+    }
+    let left: Vec<Credential> = left.into_iter().map(|(credential, _)| credential).collect();
+    if let Err(error) = write_retry_list(&retry_list, &left) {
+        failed.push(format!("{}: {error}", retry_list.display()));
+    }
+    (failed, unreadable)
+}
+
+/// The keyring secrets every org's cache names, and the caches that could not be read.
+fn listed_credentials(targets: &[PathBuf]) -> (Vec<Credential>, Vec<PathBuf>) {
+    let mut credentials = Vec::new();
+    let mut unreadable = Vec::new();
+    let caches = targets.iter().filter(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(cache_suffix)
+            == Some("")
+    });
+    for cache in caches {
+        // Only the ids are read, so an account whose other fields do not parse still gives
+        // up its secret.
+        let accounts = store::Store::open(cache)
+            .and_then(|store| store.meta(store::CALENDAR_ACCOUNTS_KEY))
+            .map_err(|error| error.to_string())
+            .and_then(|json| {
+                serde_json::from_str::<serde_json::Value>(json.as_deref().unwrap_or("{}"))
+                    .map_err(|error| error.to_string())
+            });
+        let Ok(accounts) = accounts else {
+            unreadable.push(cache.clone());
+            continue;
+        };
+        let ids = |list: &str| -> Vec<String> {
+            let accounts = accounts[list].as_array().into_iter().flatten();
+            accounts
+                .filter_map(|account| account["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        credentials.extend(ids("caldav_accounts").into_iter().map(Credential::Caldav));
+        credentials.extend(ids("google_accounts").into_iter().map(Credential::Google));
+    }
+    (credentials, unreadable)
+}
+
+/// Deletes each secret; one that is already gone counts as deleted. Returns those still there
+/// with the reason. The OS keyring may wait on an unlock prompt, so the secrets it has not
+/// answered for within `wait` count as still there.
+fn delete_credentials(
+    credentials: Vec<Credential>,
+    delete: impl Fn(&Credential) -> Result<(), String> + Send + 'static,
+    wait: Duration,
+) -> Vec<(Credential, String)> {
+    if credentials.is_empty() {
+        return Vec::new();
     }
     let (sender, receiver) = std::sync::mpsc::channel();
+    let work = credentials.clone();
     std::thread::spawn(move || {
-        for accounts in accounts {
-            for account in accounts.caldav_accounts {
-                if let Err(error) = crate::caldav_credentials::delete_password(&account.id) {
-                    app_base::diagnostics::record(format!(
-                        "sign-out: CalDAV password not removed: {error}"
-                    ));
-                }
-            }
-            for account in accounts.google_accounts {
-                if let Err(error) = store::delete_google_refresh_token(&account.id) {
-                    app_base::diagnostics::record(format!(
-                        "sign-out: Google refresh token not removed: {error}"
-                    ));
-                }
+        for (index, credential) in work.iter().enumerate() {
+            if sender.send((index, delete(credential))).is_err() {
+                break;
             }
         }
-        let _ = sender.send(());
     });
-    if receiver.recv_timeout(KEYRING_WAIT).is_err() {
-        app_base::diagnostics::record("sign-out: the keyring did not answer, passwords may stay");
+    let deadline = Instant::now() + wait;
+    let mut outcomes: Vec<Option<Result<(), String>>> = vec![None; credentials.len()];
+    while outcomes.iter().any(Option::is_none) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok((index, outcome)) = receiver.recv_timeout(remaining) else {
+            break;
+        };
+        outcomes[index] = Some(outcome);
     }
+    credentials
+        .into_iter()
+        .zip(outcomes)
+        .filter_map(|(credential, outcome)| match outcome {
+            Some(Ok(())) => None,
+            Some(Err(reason)) => Some((credential, reason)),
+            None => Some((credential, "the keyring did not answer".to_owned())),
+        })
+        .collect()
+}
+
+/// The secrets an earlier start could not remove. A missing or damaged list is an empty one.
+fn read_retry_list(path: &Path) -> Vec<Credential> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Keeps `credentials` for the next start; with none left the list goes.
+fn write_retry_list(path: &Path, credentials: &[Credential]) -> std::io::Result<()> {
+    if credentials.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let json = serde_json::to_vec(credentials).map_err(std::io::Error::other)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, &json)
 }
 
 /// The managed sign-in browser profiles of both contexts (Chromium and Firefox), their mode
@@ -405,7 +540,161 @@ fn remove(path: &Path) -> std::io::Result<()> {
 mod tests {
     use std::time::Instant;
 
-    use super::{account_paths, attempts, custom_session, is_account_entry, remove, remove_all};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{
+        CREDENTIALS_FILE, Credential, account_paths, attempts, belongs_to_cache, custom_session,
+        delete_credentials, is_account_entry, read_retry_list, remove, remove_all,
+        remove_credentials,
+    };
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A cache database that names one CalDAV and one Google account.
+    fn cache_with_calendar_accounts(folder: &Path, name: &str, caldav: &str, google: &str) {
+        let accounts = serde_json::json!({
+            "caldav_accounts": [{ "id": caldav }],
+            "google_accounts": [{ "id": google }],
+        });
+        let store = store::Store::open(&folder.join(name)).unwrap();
+        store
+            .set_meta(store::CALENDAR_ACCOUNTS_KEY, &accounts.to_string())
+            .unwrap();
+    }
+
+    fn caldav(id: &str) -> Credential {
+        Credential::Caldav(id.to_owned())
+    }
+
+    fn google(id: &str) -> Credential {
+        Credential::Google(id.to_owned())
+    }
+
+    #[test]
+    fn the_secrets_of_every_org_are_removed_and_no_retry_list_stays() {
+        let root = tempfile::tempdir().unwrap();
+        cache_with_calendar_accounts(root.path(), "cache.sqlite3", "dav-1", "google-1");
+        cache_with_calendar_accounts(root.path(), "cache-aaaa-01.sqlite3", "dav-2", "google-2");
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let seen = deleted.clone();
+        let delete = move |credential: &Credential| {
+            seen.lock().unwrap().push(credential.clone());
+            Ok(())
+        };
+        let (failed, unreadable) = remove_credentials(root.path(), delete, WAIT);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(unreadable.is_empty());
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            [
+                caldav("dav-1"),
+                caldav("dav-2"),
+                google("google-1"),
+                google("google-2")
+            ]
+        );
+        assert!(!root.path().join(CREDENTIALS_FILE).exists());
+    }
+
+    #[test]
+    fn a_secret_the_keyring_keeps_fails_the_sign_out_and_is_tried_again_without_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        cache_with_calendar_accounts(root.path(), "cache.sqlite3", "dav-1", "google-1");
+        let refuse_google = |credential: &Credential| match credential {
+            Credential::Google(_) => Err("keyring locked".to_owned()),
+            Credential::Caldav(_) => Ok(()),
+        };
+        let (failed, _) = remove_credentials(root.path(), refuse_google, WAIT);
+        assert_eq!(failed, ["1 keyring secrets not removed: keyring locked"]);
+        let retry_list = root.path().join(CREDENTIALS_FILE);
+        assert_eq!(read_retry_list(&retry_list), [google("google-1")]);
+        let text = std::fs::read_to_string(&retry_list).unwrap();
+        assert_eq!(text, r#"[{"kind":"google","id":"google-1"}]"#);
+
+        // The account's files are gone by the next start; the list alone names the secret.
+        for path in account_paths(root.path()) {
+            remove(&path).unwrap();
+        }
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let seen = deleted.clone();
+        let delete = move |credential: &Credential| {
+            seen.lock().unwrap().push(credential.clone());
+            Ok(())
+        };
+        let (failed, _) = remove_credentials(root.path(), delete, WAIT);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(*deleted.lock().unwrap(), [google("google-1")]);
+        assert!(!retry_list.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_retry_list_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CREDENTIALS_FILE);
+        super::write_retry_list(&path, &[caldav("dav-1")]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_keyring_that_does_not_answer_leaves_its_secrets_for_the_next_start() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let delete = move |credential: &Credential| {
+            if *credential == google("slow") {
+                let _ = held.recv();
+            }
+            Ok(())
+        };
+        let credentials = vec![caldav("quick"), google("slow"), google("never-reached")];
+        let left = delete_credentials(credentials, delete, Duration::from_millis(100));
+        drop(release);
+        let left: Vec<(Credential, &str)> = left
+            .iter()
+            .map(|(credential, reason)| (credential.clone(), reason.as_str()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (google("slow"), "the keyring did not answer"),
+                (google("never-reached"), "the keyring did not answer")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_read_is_reported_and_kept_with_its_journal() {
+        let root = tempfile::tempdir().unwrap();
+        cache_with_calendar_accounts(root.path(), "cache.sqlite3", "dav-1", "google-1");
+        let broken = root.path().join("cache-aaaa-01.sqlite3");
+        std::fs::write(&broken, b"not a database").unwrap();
+        let (failed, unreadable) = remove_credentials(root.path(), |_| Ok(()), WAIT);
+        assert_eq!(unreadable, std::slice::from_ref(&broken));
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].ends_with("calendar accounts not readable"));
+        assert!(belongs_to_cache(&broken, &broken));
+        assert!(belongs_to_cache(
+            &root.path().join("cache-aaaa-01.sqlite3-wal"),
+            &broken
+        ));
+        assert!(!belongs_to_cache(
+            &root.path().join("cache.sqlite3"),
+            &broken
+        ));
+        assert!(!belongs_to_cache(&root.path().join("orgs.json"), &broken));
+    }
+
+    #[test]
+    fn a_damaged_retry_list_is_an_empty_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CREDENTIALS_FILE);
+        assert!(read_retry_list(&path).is_empty());
+        std::fs::write(&path, b"{").unwrap();
+        assert!(read_retry_list(&path).is_empty());
+    }
 
     #[test]
     fn counts_the_starts_that_tried() {
@@ -447,6 +736,7 @@ mod tests {
             "cachex.sqlite3",
             "cache.sqlite3.bak",
             "sign-out-pending",
+            "sign-out-credentials.json",
         ] {
             assert!(!is_account_entry(name), "{name}");
         }
