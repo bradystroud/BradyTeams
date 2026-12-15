@@ -75,8 +75,11 @@ async fn user_scheduling(
     Ok((addresses, outbox))
 }
 
+/// An absolute href may name another host (iCloud moves the principal to a partition host),
+/// and the account's password follows it there. It may not leave HTTPS.
 pub fn resolve_url(base: &str, href: &str) -> Result<String> {
     if href.starts_with("http://") || href.starts_with("https://") {
+        reject_https_downgrade(base, href)?;
         return Ok(href.to_owned());
     }
     let base = Url::parse(base).map_err(|e| Error::UnexpectedAnswer(e.to_string()))?;
@@ -93,4 +96,24 @@ pub fn reject_https_downgrade(from: &str, to: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_url;
+
+    #[test]
+    fn an_absolute_href_may_change_host_but_not_leave_https() {
+        let base = "https://caldav.example.com/";
+        assert_eq!(
+            resolve_url(base, "https://p01-caldav.example.com/1/principal/").unwrap(),
+            "https://p01-caldav.example.com/1/principal/"
+        );
+        assert!(resolve_url(base, "http://caldav.example.com/1/principal/").is_err());
+        assert!(resolve_url("http://nas.local/", "http://nas.local/dav/").is_ok());
+        assert_eq!(
+            resolve_url(base, "/1/principal/").unwrap(),
+            "https://caldav.example.com/1/principal/"
+        );
+    }
 }
