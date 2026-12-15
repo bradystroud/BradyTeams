@@ -7,6 +7,7 @@
 //! remove is ever opened again.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use app_base::account_context::TeamsContext;
 use store::account::Account;
@@ -15,6 +16,8 @@ use uuid::Uuid;
 /// In the account's data folder. A sign-out keeps it: the next sign-in gets a new store.
 pub(crate) const GENERATION_FILE: &str = "webkit-store-generation";
 const CONTEXTS: [TeamsContext; 2] = [TeamsContext::Work, TeamsContext::Personal];
+/// How long a start waits for WebKit to list and remove the data stores of earlier builds.
+const EARLIER_STORES_WAIT: Duration = Duration::from_secs(5);
 
 /// A missing file is the first generation. A damaged one could hide a retired generation, so
 /// the account moves to a random new one, kept in the file, and signs in again. A file that
@@ -83,9 +86,55 @@ impl webkit::KeySlot for KeychainSlot {
     }
 }
 
+/// Removes the persistent data stores in which earlier builds kept a session, of every account
+/// and id scheme, with the Keychain items that held their cookies. Runs at every start on the
+/// main thread, before the view starts, whether or not this Mac runs the view: earlier builds
+/// used it on macOS 14 and 15 too. A store WebKit refuses stays for the next start.
+///
+/// WebKit keeps the stores per executable, so a development build cleans only its own.
+pub(crate) fn remove_earlier_stores() {
+    let started = Instant::now();
+    let found = match webkit::remove_all_data_stores(EARLIER_STORES_WAIT) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(error) => {
+            app_base::diagnostics::record(format!(
+                "sign-in view: the data stores of earlier builds were not removed: {error}"
+            ));
+            return;
+        }
+    };
+    if found.removed.is_empty() && found.refused.is_empty() {
+        return;
+    }
+    app_base::diagnostics::record(format!(
+        "sign-in view: removed {} on-disk data stores of earlier builds, which may hold a plain-text refresh token, in {} ms{}",
+        found.removed.len(),
+        started.elapsed().as_millis(),
+        if found.refused.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} not removed: {}",
+                found.refused.len(),
+                found
+                    .refused
+                    .iter()
+                    .map(|(store, error)| format!("{store}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        }
+    ));
+    if !found.removed.is_empty() {
+        // A Keychain call may wait for the user, so the start does not.
+        std::thread::spawn(move || forget_legacy_cookies(&found.removed));
+    }
+}
+
 /// Removes the Keychain items in which an earlier build kept the persistent cookies of `stores`,
 /// once their on-disk stores are gone. One that is still there is removed at the next sign-out.
-pub(crate) fn forget_legacy_cookies(stores: &[Uuid]) {
+fn forget_legacy_cookies(stores: &[Uuid]) {
     for store in stores {
         if let Err(error) = store::delete_secret_entry(&webkit::legacy_vault_entry(store)) {
             app_base::diagnostics::record(format!(

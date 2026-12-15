@@ -55,9 +55,35 @@ pub fn snapshot_key_entry(id: &Uuid) -> String {
 }
 
 /// The Keychain entry in which an earlier build kept the persistent cookies of the store `id`.
-/// Start and sign-out remove it; nothing writes it.
+/// Start removes it with the store, and sign-out with the account; nothing writes it.
 pub fn legacy_vault_entry(id: &Uuid) -> String {
     format!("webkit-cookies.{id}")
+}
+
+/// What the built-in view keeps of the sessions of `stores`, for a sign-out to remove.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SessionItems {
+    /// Entries of the app's secrets service: the key of each snapshot, and the item an earlier
+    /// build kept the store's cookies in. Without its key a snapshot cannot be opened, so
+    /// removing the key shreds it.
+    pub secrets: Vec<String>,
+    /// The snapshot files in the data folder.
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// What a sign-out removes of the sessions of `stores`, whose snapshots are in `data_dir`.
+pub fn session_items(stores: &[Uuid], data_dir: &std::path::Path) -> SessionItems {
+    SessionItems {
+        secrets: stores
+            .iter()
+            .flat_map(|store| [snapshot_key_entry(store), legacy_vault_entry(store)])
+            .collect(),
+        files: stores
+            .iter()
+            .flat_map(snapshot_files)
+            .map(|name| data_dir.join(name))
+            .collect(),
+    }
 }
 
 /// What WebKit appends to its own user agent, so the view reads as the desktop Safari of this

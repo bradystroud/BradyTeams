@@ -314,7 +314,12 @@ fn remove_account(
         .map(|generation| crate::webkit_store::store_ids(account, generation).to_vec())
         .unwrap_or_default();
     #[cfg(target_os = "macos")]
-    let (also, webkit_files) = webkit_session_items(&webkit_stores, data_dir);
+    let webkit::SessionItems {
+        secrets: webkit_secrets,
+        files: webkit_files,
+    } = webkit::session_items(&webkit_stores, data_dir);
+    #[cfg(target_os = "macos")]
+    let also = webkit_secrets.into_iter().map(Credential::Secret).collect();
     #[cfg(not(target_os = "macos"))]
     let also = Vec::new();
     let (mut failed, unreadable) =
@@ -342,29 +347,6 @@ fn remove_account(
             .map(|(store, error)| format!("built-in sign-in view store {store}: {error}")),
     );
     failed
-}
-
-/// What the built-in view keeps of the sessions `stores`: the Keychain keys of their snapshots
-/// and the items an earlier build kept their cookies in, and the snapshot files in `data_dir`.
-/// Without its key a snapshot cannot be opened, so removing the key shreds it.
-#[cfg(target_os = "macos")]
-fn webkit_session_items(stores: &[uuid::Uuid], data_dir: &Path) -> (Vec<Credential>, Vec<PathBuf>) {
-    let credentials = stores
-        .iter()
-        .flat_map(|store| {
-            [
-                webkit::snapshot_key_entry(store),
-                webkit::legacy_vault_entry(store),
-            ]
-        })
-        .map(Credential::Secret)
-        .collect();
-    let files = stores
-        .iter()
-        .flat_map(webkit::snapshot_files)
-        .map(|name| data_dir.join(name))
-        .collect();
-    (credentials, files)
 }
 
 /// Whether `path` is the cache database `cache` or one of its journal files.
@@ -1006,18 +988,19 @@ mod tests {
     fn a_sign_out_removes_the_snapshots_and_their_keys() {
         let root = tempfile::tempdir().unwrap();
         let store = webkit::data_store_id("work", None, 0);
-        for name in webkit::snapshot_files(&store) {
+        let file = webkit::snapshot_file(&store);
+        for name in [format!("{file}.partial"), file] {
             std::fs::write(root.path().join(name), b"sealed").unwrap();
         }
-        let (credentials, files) = super::webkit_session_items(&[store], root.path());
+        let items = webkit::session_items(&[store], root.path());
         assert_eq!(
-            credentials,
+            items.secrets,
             [
-                Credential::Secret(format!("webkit-session-key.{store}")),
-                Credential::Secret(format!("webkit-cookies.{store}")),
+                format!("webkit-session-key.{store}"),
+                format!("webkit-cookies.{store}"),
             ]
         );
-        assert!(remove_all(&files, Instant::now() + WAIT).is_empty());
+        assert!(remove_all(&items.files, Instant::now() + WAIT).is_empty());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 

@@ -4,9 +4,14 @@
 //! A snapshot is written only after a read succeeded. A Keychain that could not be read (locked,
 //! or the user refused or did not answer its prompt) may still hold the key of a valid session,
 //! which an unread write would replace: the snapshots wait, and the vault is read again now and
-//! then. Once it reads, the newest snapshot is written: the session of this run, signed in again
-//! or not yet, is newer than the one saved.
+//! then. A read that then finds a saved session keeps it until this run signs in
+//! ([`SnapshotSaver::signed_in`]): the view started without it, so until then it holds only a
+//! sign-in page's cookies, which must not replace a good session.
+//!
+//! A snapshot like the one written last is not written again; one whose write failed is.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -35,6 +40,8 @@ pub(crate) struct SnapshotSaver {
     pending: Arc<AtomicUsize>,
     /// The newest snapshot taken was not saved: its write failed, or it is held back.
     unsaved: Arc<AtomicBool>,
+    /// This run reached its app after a sign-in page.
+    signed_in: Arc<AtomicBool>,
 }
 
 impl SnapshotSaver {
@@ -50,13 +57,19 @@ impl SnapshotSaver {
         let (sender, saves) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let unsaved = Arc::new(AtomicBool::new(false));
+        let signed_in = Arc::new(AtomicBool::new(false));
         let saver = Arc::new(SnapshotSaver {
             sender: Mutex::new(Some(sender)),
             pending: pending.clone(),
             unsaved: unsaved.clone(),
+            signed_in: signed_in.clone(),
         });
         let loaded = loaded(&saver);
-        let progress = Progress { pending, unsaved };
+        let progress = Progress {
+            pending,
+            unsaved,
+            signed_in,
+        };
         std::thread::Builder::new()
             .name("webkit-session-snapshot".into())
             .spawn(move || run(vault.as_ref(), saves, &progress, log, retry, loaded))
@@ -90,6 +103,12 @@ impl SnapshotSaver {
         !self.unsaved.load(Ordering::SeqCst)
     }
 
+    /// The view reached its app after a sign-in page: its session is newer than any saved one,
+    /// read late or not. The snapshots sent from now on may replace it.
+    pub(crate) fn signed_in(&self) {
+        self.signed_in.store(true, Ordering::SeqCst);
+    }
+
     /// No snapshot is accepted after this; the thread ends once it wrote the last one.
     pub(crate) fn close(&self) {
         if let Ok(mut sender) = self.sender.lock() {
@@ -102,6 +121,7 @@ impl SnapshotSaver {
 struct Progress {
     pending: Arc<AtomicUsize>,
     unsaved: Arc<AtomicBool>,
+    signed_in: Arc<AtomicBool>,
 }
 
 /// One read of the vault: `None` when it could not be read.
@@ -143,7 +163,10 @@ fn run(
     let first = read(vault, log);
     let mut readable = first.is_some();
     loaded(first.unwrap_or(Loaded::Unreadable));
+    // A saved session this run found only after it started without it.
+    let mut guarded = false;
     let mut held: Option<Vec<u8>> = None;
+    let mut written: Option<u64> = None;
     let mut next_read = Instant::now() + retry;
     loop {
         let received = match (&held, readable) {
@@ -152,42 +175,66 @@ fn run(
             }
             _ => saves.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
+        let mut taken = 0;
         match received {
             Ok(mut snapshot) => {
-                let mut taken = 1;
+                taken = 1;
                 while let Ok(newer) = saves.try_recv() {
                     snapshot = newer;
                     taken += 1;
                 }
-                let saved = readable && write(vault, &snapshot, log);
-                if !readable {
-                    held = Some(snapshot);
-                }
-                progress.unsaved.store(!saved, Ordering::SeqCst);
-                progress.pending.fetch_sub(taken, Ordering::SeqCst);
+                held = Some(snapshot);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if readable || held.is_none() || Instant::now() < next_read {
-            continue;
+        if !readable && held.is_some() && Instant::now() >= next_read {
+            match read(vault, log) {
+                None => next_read = Instant::now() + retry,
+                Some(found) => {
+                    readable = true;
+                    guarded = matches!(found, Loaded::Saved(_));
+                    log(if guarded {
+                        "webkit: the session snapshot's key is readable again; the saved session stays until this run signs in"
+                    } else {
+                        "webkit: the session snapshot's key is readable again"
+                    });
+                }
+            }
         }
-        if read(vault, log).is_none() {
-            next_read = Instant::now() + retry;
-            continue;
+        if readable && (!guarded || progress.signed_in.load(Ordering::SeqCst)) {
+            if let Some(snapshot) = held.take() {
+                let saved = write_if_new(vault, &snapshot, &mut written, log);
+                progress.unsaved.store(!saved, Ordering::SeqCst);
+            }
+        } else if held.is_some() {
+            progress.unsaved.store(true, Ordering::SeqCst);
         }
-        log(
-            "webkit: the session snapshot's key is readable again; this run's session replaces the saved one",
-        );
-        readable = true;
-        if let Some(snapshot) = held.take() {
-            let saved = write(vault, &snapshot, log);
-            progress.unsaved.store(!saved, Ordering::SeqCst);
-        }
+        progress.pending.fetch_sub(taken, Ordering::SeqCst);
     }
     if held.is_some() {
-        log("webkit: the session was not saved, the snapshot's key could not be read");
+        log("webkit: the newest session snapshot was held back and is not saved");
     }
+}
+
+/// Writes `snapshot` unless it is the one written last. Whether it is saved.
+fn write_if_new(
+    vault: &dyn SessionVault,
+    snapshot: &[u8],
+    written: &mut Option<u64>,
+    log: fn(&str),
+) -> bool {
+    let mut hasher = DefaultHasher::new();
+    snapshot.hash(&mut hasher);
+    let hash = hasher.finish();
+    if *written == Some(hash) {
+        return true;
+    }
+    let saved = write(vault, snapshot, log);
+    if saved {
+        *written = Some(hash);
+    }
+    saved
 }
 
 /// Whether the snapshot was saved.
@@ -301,23 +348,60 @@ mod tests {
         assert_eq!(vault.saved().last().map(String::as_str), Some("19"));
     }
 
+    fn wait_for_saves(vault: &FakeVault) {
+        let started = Instant::now();
+        while vault.saved().is_empty() && started.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn an_unreadable_key_is_never_written_over() {
-        // Locked at start and at the first retry; the next read finds the saved session.
-        let vault = FakeVault::reading(vec![Err(locked()), Err(locked()), Ok(Some("old"))]);
+        // Locked at start and at the first retry; the next read finds no snapshot.
+        let vault = FakeVault::reading(vec![Err(locked()), Err(locked()), Ok(None)]);
         let (saver, first) = start(&vault, Duration::from_millis(30));
         assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Unreadable));
         save(&saver, "one");
         // Held back: a flush does not wait for it, and says it is not saved.
         assert!(!saver.flush(WAIT));
         save(&saver, "two");
-        let started = Instant::now();
-        while vault.saved().is_empty() && started.elapsed() < WAIT {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Read at last, the newest snapshot of this run replaces the saved one.
+        wait_for_saves(&vault);
         assert_eq!(vault.saved(), ["two"]);
         assert!(saver.flush(WAIT));
+    }
+
+    #[test]
+    fn a_saved_session_read_late_stays_until_this_run_signs_in() {
+        // The Keychain prompt was refused at start, so the view started signed out.
+        let vault = FakeVault::reading(vec![Err(locked()), Ok(Some("good"))]);
+        let (saver, first) = start(&vault, Duration::from_millis(30));
+        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Unreadable));
+        save(&saver, "sign-in page");
+        std::thread::sleep(Duration::from_millis(200));
+        save(&saver, "sign-in page, later");
+        // The key reads now, but the good session is not replaced by a signed-out one.
+        assert!(!saver.flush(Duration::from_millis(300)));
+        assert!(vault.saved().is_empty());
+        saver.signed_in();
+        save(&saver, "signed in");
+        assert!(saver.flush(WAIT));
+        assert_eq!(vault.saved(), ["signed in"]);
+    }
+
+    #[test]
+    fn a_snapshot_like_the_last_is_written_only_if_its_write_failed() {
+        let vault = FakeVault::reading(vec![Ok(None)]);
+        let (saver, first) = start(&vault, WAIT);
+        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
+        vault.refusing.store(true, Ordering::SeqCst);
+        save(&saver, "same");
+        assert!(!saver.flush(WAIT));
+        vault.refusing.store(false, Ordering::SeqCst);
+        save(&saver, "same");
+        assert!(saver.flush(WAIT));
+        save(&saver, "same");
+        assert!(saver.flush(WAIT));
+        assert_eq!(vault.saved(), ["same"]);
     }
 
     #[test]

@@ -25,10 +25,10 @@ mod transport;
 pub use host::{HostConfig, available, before_exit, shut_down, start};
 pub use pages::Pages;
 pub use policy::{
-    Rules, data_store_id, legacy_vault_entry, safari_application_name, snapshot_file,
-    snapshot_files, snapshot_key_entry,
+    Rules, SessionItems, data_store_id, legacy_vault_entry, safari_application_name, session_items,
+    snapshot_file, snapshot_key_entry,
 };
 pub use sealed::{KeySlot, LoadError, SealedFile, SessionVault};
 #[cfg(target_os = "macos")]
-pub use store::remove_data_stores;
+pub use store::{RemovedStores, remove_all_data_stores, remove_data_stores};
 pub use transport::{HostState, WebKitTransport};

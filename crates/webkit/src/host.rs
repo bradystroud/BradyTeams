@@ -9,7 +9,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hasher};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,7 +27,7 @@ use objc2_foundation::{
     NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookieOriginURL, NSHTTPCookiePath,
     NSHTTPCookieSameSiteLax, NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict,
     NSHTTPCookieSecure, NSHTTPCookieValue, NSObjectProtocol, NSPoint, NSRect, NSSet, NSSize,
-    NSString, NSURL, NSURLRequest, NSUUID, ns_string,
+    NSString, NSURL, NSURLRequest, ns_string,
 };
 use objc2_web_kit::{
     WKContentWorld, WKErrorCode, WKErrorDomain, WKFrameInfo, WKHTTPCookieStore,
@@ -41,7 +40,6 @@ use objc2_web_kit::{
 use serde_json::{Value, json};
 use session::{App, Error, TabCommand, TabEvent};
 use tokio::sync::{mpsc::UnboundedSender, watch};
-use uuid::Uuid;
 
 use crate::command::{self, Evaluation, Operation};
 use crate::cookies::{self, CookieFacts, CookieSpec, CookieTarget, SameSite};
@@ -66,6 +64,11 @@ const KEY_RETRY: Duration = Duration::from_secs(10 * 60);
 const NSURL_ERROR_CANCELLED: isize = -999;
 const FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE: isize = 102;
 const WEBKIT_ERROR_DOMAIN: &str = "WebKitErrorDomain";
+/// How long after the app's page commits behind a sign-in its snapshot is taken: long enough
+/// for MSAL to store its tokens, short enough that a quit soon after keeps the sign-in.
+const AFTER_SIGN_IN: Duration = Duration::from_secs(3);
+/// How long after an app page commits its MSAL credentials are counted.
+const COUNT_DELAY: Duration = Duration::from_secs(3);
 /// Counts the MSAL credentials in the page's local storage by kind, never their values. MSAL
 /// seals its entries (`id`, `nonce`, `data`) unless the user chose "Keep me signed in"; then
 /// its tokens, refresh tokens included, are plain JSON with a `secret`.
@@ -86,12 +89,6 @@ return JSON.stringify(counts);";
 pub struct HostConfig {
     /// Keeps the session across restarts; the store itself is memory-only.
     pub vault: Arc<dyn SessionVault>,
-    /// Persistent data stores in which an earlier build kept this account's session, local
-    /// storage and caches included. Those that exist are removed at start.
-    pub legacy_stores: Vec<Uuid>,
-    /// Gets the legacy stores that were removed, off the main thread, e.g. to remove their
-    /// Keychain items.
-    pub legacy_removed: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
     /// How often the host checks whether local storage changed since the last snapshot.
     pub storage_check: Duration,
     /// The apps that get a view, as `session::App::ALL` or `session::App::PERSONAL`.
@@ -117,12 +114,19 @@ pub struct HostConfig {
     pub log: fn(&str),
 }
 
-/// Whether this macOS has what the view needs: a data store whose local storage can be fetched
-/// and restored (`fetchDataOfTypes:` and `restoreData:`, macOS 26). Without them the session
-/// could only survive a restart in a store on disk.
+/// The major version macOS 26 reports to a binary built with an SDK before it. There is no
+/// macOS 16, so no older macOS reports this number or more.
+const MACOS_26_COMPAT: isize = 16;
+
+/// Whether this Mac runs the view: macOS 26 or later, with a data store whose local storage can
+/// be fetched and restored (`fetchDataOfTypes:` and `restoreData:`). Without them the session
+/// could only survive a restart in a store on disk. A newer Safari may bring the calls to an
+/// older macOS, where the view was never tested, so the version counts too.
 pub fn available() -> bool {
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
     let class = WKWebsiteDataStore::class();
-    class.responds_to(sel!(fetchDataOfTypes:completionHandler:))
+    version.majorVersion >= MACOS_26_COMPAT
+        && class.responds_to(sel!(fetchDataOfTypes:completionHandler:))
         && class.responds_to(sel!(restoreData:completionHandler:))
 }
 
@@ -272,8 +276,8 @@ struct Host {
     /// A snapshot is being read from the store; another is wanted once it is done.
     snapshot_running: Cell<bool>,
     snapshot_wanted: Cell<bool>,
-    /// The hash of the snapshot saved last, so an unchanged store is not written again.
-    saved_hash: Cell<Option<u64>>,
+    /// A sign-in page committed since the app's page last did.
+    sign_in_seen: Cell<bool>,
     /// When [`start`] ran, for the diagnostics of the start's steps.
     started: Instant,
     first_commit_logged: Cell<bool>,
@@ -357,7 +361,7 @@ fn launch(
         snapshot_timer: RefCell::new(SnapshotTimer::default()),
         snapshot_running: Cell::new(false),
         snapshot_wanted: Cell::new(false),
-        saved_hash: Cell::new(None),
+        sign_in_seen: Cell::new(false),
         started,
         first_commit_logged: Cell::new(false),
         first_answer_logged: Cell::new(false),
@@ -368,7 +372,6 @@ fn launch(
         host.cookie_store()
             .addObserver(ProtocolObject::from_ref(&*host.delegate))
     };
-    host.remove_legacy_stores();
     host.check_storage_later();
     host.restore(loaded);
 }
@@ -1020,6 +1023,18 @@ impl Host {
                 self.started.elapsed().as_millis()
             ));
         }
+        if self.config.pages.is_sign_in_page(app, &url) {
+            self.sign_in_seen.set(true);
+        } else if self.config.pages.is_running_app(app, &url) {
+            if self.sign_in_seen.replace(false) {
+                // A quit cannot take a snapshot, so the new session is saved soon.
+                self.saver.signed_in();
+                after(AFTER_SIGN_IN, |host| host.take_snapshot());
+            }
+            if !self.msal_counted.get() {
+                after(COUNT_DELAY, |host| host.count_msal_credentials());
+            }
+        }
         self.note_url(app, &url);
         self.publish(app, &command::frame_navigated(app, &url), None);
         let actions = self.flow.borrow_mut().commit(app, &url, Instant::now());
@@ -1319,8 +1334,8 @@ impl Host {
     }
 
     /// Local storage reports no changes, so it is checked now and then: a snapshot is saved only
-    /// when the store's cookies or storage differ from the one saved last. The first check on an
-    /// app page also counts its MSAL credentials, once per start.
+    /// when the store's cookies or storage differ from the one saved last. Each check also counts
+    /// the MSAL credentials until a count finds some.
     fn check_storage_later(self: &Rc<Self>) {
         after(self.config.storage_check, |host| {
             host.take_snapshot();
@@ -1393,19 +1408,14 @@ impl Host {
     }
 
     fn save_snapshot(&self, snapshot: &Snapshot) {
-        let bytes = snapshot.to_bytes();
-        let mut hasher = DefaultHasher::new();
-        hasher.write(&bytes);
-        let hash = hasher.finish();
-        if self.saved_hash.replace(Some(hash)) != Some(hash) {
-            self.saver.save(bytes);
-        }
+        self.saver.save(snapshot.to_bytes());
     }
 
     /// Logs, once per start, how many MSAL credentials the app page's local storage holds in
     /// the clear and how many sealed: plain refresh tokens mean "Keep me signed in". A cache with
-    /// none, as before a sign-in finished, is counted again at the next check.
-    fn count_msal_credentials(&self) {
+    /// none, as before a sign-in finished, is counted again later. The first count that finds
+    /// some takes a snapshot, so new tokens do not wait for the next storage check.
+    fn count_msal_credentials(self: &Rc<Self>) {
         let Some(app) = self.flow.borrow().primary() else {
             return;
         };
@@ -1430,10 +1440,11 @@ impl Host {
             if ["access", "refresh", "id", "sealed"]
                 .iter()
                 .all(|kind| count(kind) == 0)
+                || host.msal_counted.replace(true)
             {
                 return;
             }
-            host.msal_counted.set(true);
+            host.take_snapshot();
             (host.config.log)(&format!(
                 "webkit: MSAL credentials in local storage of {}: plain {} access, {} refresh, {} id; {} sealed",
                 url::Url::parse(&url)
@@ -1456,74 +1467,6 @@ impl Host {
                     Some(&block),
                 );
         }
-    }
-
-    /// Removes the legacy stores that exist ([`HostConfig::legacy_stores`]), one at a time, and
-    /// logs it once.
-    fn remove_legacy_stores(self: &Rc<Self>) {
-        if self.config.legacy_stores.is_empty() {
-            return;
-        }
-        let block = RcBlock::new(|identifiers: NonNull<NSArray<NSUUID>>| {
-            let Some(host) = host() else {
-                return;
-            };
-            let present: Vec<Uuid> = unsafe { identifiers.as_ref() }
-                .iter()
-                .filter_map(|id| id.UUIDString().to_string().parse().ok())
-                .filter(|id| host.config.legacy_stores.contains(id))
-                .collect();
-            host.remove_next_legacy(present, Vec::new(), Vec::new());
-        });
-        unsafe { WKWebsiteDataStore::fetchAllDataStoreIdentifiers(&block, self.mtm) };
-    }
-
-    fn remove_next_legacy(
-        self: &Rc<Self>,
-        mut left: Vec<Uuid>,
-        removed: Vec<Uuid>,
-        failed: Vec<String>,
-    ) {
-        let Some(id) = left.pop() else {
-            if removed.is_empty() && failed.is_empty() {
-                return;
-            }
-            (self.config.log)(&format!(
-                "webkit: removed the on-disk data store of an earlier build, which may hold a plain-text refresh token: {} removed{}",
-                removed.len(),
-                if failed.is_empty() {
-                    String::new()
-                } else {
-                    format!(", not removed: {}", failed.join("; "))
-                }
-            ));
-            if !removed.is_empty() {
-                let forget = self.config.legacy_removed.clone();
-                off_main_thread(move || forget(removed));
-            }
-            return;
-        };
-        let progress = Cell::new(Some((left, removed, failed)));
-        let block = RcBlock::new(move |error: *mut NSError| {
-            let Some(host) = host() else {
-                return;
-            };
-            let Some((left, mut removed, mut failed)) = progress.take() else {
-                return;
-            };
-            match unsafe { error.as_ref() } {
-                Some(error) => failed.push(format!("{id}: {}", error.localizedDescription())),
-                None => removed.push(id),
-            }
-            host.remove_next_legacy(left, removed, failed);
-        });
-        unsafe {
-            WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
-                &crate::store::ns_uuid(&id),
-                &block,
-                self.mtm,
-            )
-        };
     }
 
     /// Writes `cookies` to the store, then calls `then`.

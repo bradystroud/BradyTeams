@@ -59,10 +59,6 @@ impl BrowserHost {
         let mcas_store = store.clone();
         let transport = webkit::start(webkit::HostConfig {
             vault: Arc::new(crate::webkit_store::snapshot_vault(&data_dir, &data_store)),
-            // An earlier build kept the session in persistent stores, whose local storage may
-            // hold a plain-text refresh token.
-            legacy_stores: crate::webkit_store::store_ids(account, generation).to_vec(),
-            legacy_removed: Arc::new(|stores| crate::webkit_store::forget_legacy_cookies(&stores)),
             storage_check: STORAGE_CHECK,
             apps: match context {
                 TeamsContext::Work => &App::ALL,

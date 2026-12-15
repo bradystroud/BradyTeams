@@ -5,9 +5,12 @@
 //! The store is memory-only, and the session survives restarts as a sealed snapshot: further
 //! processes get a rotating cookie the strict server still accepts, and MSAL-like local storage
 //! of the app's origin and of a second origin, as behind the MCAS proxy, from the snapshot
-//! alone. A tampered snapshot, one of another format version and one whose key is gone each
-//! start a clean sign-in. An earlier build's persistent store and its Keychain item are removed
-//! at start. At the end no file on disk holds any of the session's values, in UTF-8 or UTF-16:
+//! alone, back before the first page loads. A tampered snapshot, one of another format version
+//! and one whose key is gone each start a clean sign-in. Local storage is checked only once an
+//! hour, so the snapshots that carry the cookie changes prove that the memory-only store reports
+//! them. At start every persistent store of the program goes, as earlier builds kept sessions in
+//! them; one in use stays, and the start goes on. A sign-out removes what the app's sign-out
+//! lists. At the end no file on disk holds any of the session's values, in UTF-8 or UTF-16:
 //! the test's WebKit folder, the snapshot's folder, and every file under `~/Library` and the
 //! user's temporary folders that changed during the run.
 //!
@@ -31,6 +34,14 @@ fn main() {
     let removed = after(macos::REMOVE);
     if !removed.is_empty() {
         macos::remove(&removed);
+        return;
+    }
+    if let [held, removed, other, ..] = after(macos::REMOVE_ALL).as_slice() {
+        macos::remove_all(held, removed, other);
+        return;
+    }
+    if let [store, ..] = after(macos::HOLD).as_slice() {
+        macos::hold(store);
         return;
     }
     if let [tag, stores @ ..] = after(macos::LEGACY).as_slice() {
@@ -61,7 +72,7 @@ mod macos {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Child, Command, Stdio};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -73,10 +84,10 @@ mod macos {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     use objc2_foundation::{
         NSDate, NSDefaultRunLoopMode, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain,
-        NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieValue, NSRunLoop,
-        NSString, NSUUID,
+        NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieValue, NSPoint,
+        NSRect, NSRunLoop, NSSize, NSString, NSUUID,
     };
-    use objc2_web_kit::WKWebsiteDataStore;
+    use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
     use serde_json::{Value, json};
     use session::{App, Error, TabControl, TabEvents, Transport};
     use uuid::Uuid;
@@ -92,8 +103,11 @@ mod macos {
     /// The server holds the first page of the run back this long, so the first calls come
     /// before it.
     const FIRST_PAGE_DELAY: Duration = Duration::from_millis(1500);
-    /// How often the host checks local storage here; the app checks every minute.
-    const STORAGE_CHECK: Duration = Duration::from_secs(1);
+    /// Longer than the run, so no snapshot comes from the host's check of local storage: one
+    /// that holds a cookie change comes from the store's report of it.
+    const STORAGE_CHECK: Duration = Duration::from_secs(3600);
+    /// How long a snapshot may take to show a change on disk.
+    const SNAPSHOT_SEEN: Duration = Duration::from_secs(5);
     /// Longer than the snapshot's wait for a quiet store, so a change is saved before a quit.
     const SNAPSHOT_SETTLE: Duration = Duration::from_millis(1500);
     /// WebKit writes a persistent store's cookie file about two seconds after a change.
@@ -133,6 +147,10 @@ mod macos {
     const KEY_GONE: &str = "key-gone";
 
     pub const REMOVE: &str = "--remove-store";
+    pub const REMOVE_ALL: &str = "--remove-all-stores";
+    pub const HOLD: &str = "--hold-store";
+    /// No store, in the arguments of [`REMOVE_ALL`].
+    const NONE: &str = "-";
     pub const LEGACY: &str = "--legacy-stores";
     pub const RESTART: &str = "--restart";
 
@@ -172,26 +190,46 @@ mod macos {
         );
         println!("removing a store that never existed: ok");
 
-        // Two persistent stores of an earlier build: one the host removes at start, one a
-        // sign-out removes. The first also has its earlier Keychain item.
-        let legacy = [Uuid::new_v4(), Uuid::new_v4()];
+        // Persistent stores of earlier builds, under ids no build of today would make.
+        let legacy = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let mut arguments = vec![LEGACY, tag.as_str()];
         let legacy_names: Vec<String> = legacy.iter().map(Uuid::to_string).collect();
         arguments.extend(legacy_names.iter().map(String::as_str));
         passed &= child(&arguments);
-        let legacy_item = TestSlot::new(webkit::legacy_vault_entry(&legacy[0]));
-        legacy_item
-            .save("an earlier build's cookies")
-            .expect("a Keychain item");
+        // As at the app's start, in a fresh process: every store goes but the one this process
+        // uses, and the start goes on. The third is in use by another process, as by an
+        // earlier build that still runs.
+        let holder = holding(&legacy[2]);
+        passed &= child(&[
+            REMOVE_ALL,
+            &legacy_names[1],
+            &legacy_names[0],
+            &legacy_names[2],
+        ]);
+        release(holder);
+        // As at a sign-out: the store goes at the start of a process that has no view yet.
+        passed &= child(&[REMOVE, &legacy_names[1]]);
+        // What every start pays once nothing is left, after it removes what the holder kept.
+        passed &= child(&[REMOVE_ALL, NONE, NONE, NONE]);
+        passed &= child(&[REMOVE_ALL, NONE, NONE, NONE]);
+        passed &= no_store_left(&legacy);
 
         let before = web_content_processes();
-        let mut config = config(folder.path(), store, &origin, show_window, Some(PARK_DELAY));
-        config.legacy_stores = vec![legacy[0], Uuid::new_v4()];
+        let config = config(folder.path(), store, &origin, show_window, Some(PARK_DELAY));
         let transport = webkit::start(config);
         let scenario = {
             let (origin, tag) = (origin.clone(), tag.clone());
+            let saved = folder.path().to_path_buf();
             std::thread::spawn(move || {
-                runtime().block_on(scenario(transport, origin, port, tag, before, show_window))
+                runtime().block_on(scenario(
+                    transport,
+                    origin,
+                    port,
+                    tag,
+                    before,
+                    show_window,
+                    (saved, store),
+                ))
             })
         };
         while !scenario.is_finished() {
@@ -201,7 +239,6 @@ mod macos {
         autoreleasepool(|_| webkit::shut_down());
         passed &= outcome.is_ok();
         passed &= sealed_at_rest(folder.path(), &store);
-        passed &= legacy_store_removed(&legacy[0], &legacy_item);
 
         // New processes with the same snapshot and key, against the same server: the origins,
         // and so their local storage, are the same.
@@ -209,10 +246,6 @@ mod macos {
             passed &= restart_with(folder.path(), &store, port, &tag, RESTORED);
         }
         passed &= damaged_snapshots_sign_in_again(folder.path(), &store, port, &tag);
-
-        // As at a sign-out, the store goes at the start of a process that has no view yet:
-        // WebKit keeps a store in use while its cached page processes live.
-        passed &= child(&[REMOVE, &legacy[1].to_string()]);
 
         let folders = [folder.path().to_path_buf()];
         passed &= nothing_on_disk(&tag, since, &folders);
@@ -243,22 +276,18 @@ mod macos {
         }
     }
 
-    /// The earlier build's store the host was given is gone from disk, and so is its Keychain
-    /// item; the host said so once.
-    fn legacy_store_removed(store: &Uuid, item: &TestSlot) -> bool {
-        let said = logged("webkit: removed the on-disk data store of an earlier build");
-        let folder = store_folder(store);
-        let outcome = (said, folder.exists(), item.load());
-        match outcome {
-            (Some(said), false, Ok(None)) if said.contains(": 1 removed") => {
-                println!("an earlier build's store and its Keychain item removed at start: ok");
+    fn no_store_left(stores: &[Uuid]) -> bool {
+        let left: Vec<&Uuid> = stores
+            .iter()
+            .filter(|store| store_folder(store).exists())
+            .collect();
+        match left.as_slice() {
+            [] => {
+                println!("no store of an earlier build is left on disk: ok");
                 true
             }
-            (said, on_disk, item) => {
-                eprintln!(
-                    "migration: logged {said:?}, still on disk {on_disk} ({}), item {item:?}",
-                    folder.display()
-                );
+            left => {
+                eprintln!("stores of an earlier build still on disk: {left:?}");
                 false
             }
         }
@@ -293,27 +322,48 @@ mod macos {
         passed
     }
 
-    /// As a sign-out does: the snapshot's files and its key go, and nothing opens again.
+    /// What the app's sign-out removes, from the list it uses: the snapshot, a write of it that
+    /// did not finish, its key and an earlier build's cookie item go, and nothing opens again.
     fn signed_out(folder: &Path, store: &Uuid) -> bool {
-        for name in webkit::snapshot_files(store) {
-            match std::fs::remove_file(folder.join(name)) {
+        let partial = folder.join(format!("{}.partial", webkit::snapshot_file(store)));
+        std::fs::write(&partial, b"a write that did not finish").unwrap();
+        let legacy_item = TestSlot::new(webkit::legacy_vault_entry(store));
+        legacy_item
+            .save("an earlier build's cookies")
+            .expect("a Keychain item");
+        let items = webkit::session_items(&[*store], folder);
+        let mut failed: Vec<String> = items
+            .secrets
+            .iter()
+            .filter_map(|entry| TestSlot::new(entry.clone()).delete().err())
+            .collect();
+        for file in &items.files {
+            match std::fs::remove_file(file) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("sign-out: {error}"),
+                Err(error) => failed.push(format!("{}: {error}", file.display())),
             }
         }
-        let slot = TestSlot::new(webkit::snapshot_key_entry(store));
-        let deleted = slot.delete();
+        failed.extend(
+            webkit::remove_data_stores(&[*store], Duration::from_secs(10))
+                .into_iter()
+                .map(|(store, error)| format!("{store}: {error}")),
+        );
         let loaded = sealed(folder, store).load();
+        let key = TestSlot::new(webkit::snapshot_key_entry(store)).load();
         let left = std::fs::read_dir(folder).map_or(0, Iterator::count);
-        match (deleted, loaded, slot.load(), left) {
-            (Ok(()), Ok(None), Ok(None), 0) => {
-                println!("a sign-out removes the snapshot file and its key: ok");
+        match (failed.as_slice(), loaded, key, legacy_item.load(), left) {
+            ([], Ok(None), Ok(None), Ok(None), 0) => {
+                println!(
+                    "a sign-out removes the snapshot, its partial file, its key and an earlier \
+                     build's item: ok"
+                );
                 true
             }
-            (deleted, loaded, key, left) => {
+            (failed, loaded, key, legacy, left) => {
                 eprintln!(
-                    "sign-out: key deleted {deleted:?}, snapshot {:?}, key {key:?}, files {left}",
+                    "sign-out: failed {failed:?}, snapshot {:?}, key {key:?}, earlier item \
+                     {legacy:?}, files {left}",
                     loaded.map(|found| found.map(|bytes| bytes.len()))
                 );
                 false
@@ -338,6 +388,7 @@ mod macos {
         let store: Uuid = store.parse().expect("a store identifier");
         let port: u16 = port.parse().expect("a port");
         let origin = format!("http://127.0.0.1:{port}");
+        http_get(port, FIRST_LOAD_RESET);
         let transport = webkit::start(config(Path::new(folder), store, &origin, false, None));
         let scenario = {
             let (tag, case) = (tag.to_owned(), case.to_owned());
@@ -380,6 +431,108 @@ mod macos {
                 std::process::exit(1);
             }
         }
+    }
+
+    /// Runs where the app removes the stores of earlier builds, at start before the application
+    /// object exists. `held` is in use by a web view of this process and must stay, `removed`
+    /// must go; what happens to `other`, which another process uses, is reported.
+    pub fn remove_all(held: &str, removed: &str, other: &str) {
+        let store = |id: &str| (id != NONE).then(|| id.parse::<Uuid>().expect("a store"));
+        let (held, removed, other) = (store(held), store(removed), store(other));
+        let _in_use = held.map(|store| in_use(&store));
+        let started = Instant::now();
+        let found = webkit::remove_all_data_stores(WAIT)
+            .expect("the stores listed")
+            .expect("macOS 14 or later");
+        println!(
+            "removing every store of the program at start: {} removed, {} not removed, in {} ms",
+            found.removed.len(),
+            found.refused.len(),
+            started.elapsed().as_millis()
+        );
+        let refused = |store: &Uuid| {
+            found
+                .refused
+                .iter()
+                .find(|(id, _)| id == store)
+                .map(|(_, error)| error.clone())
+        };
+        let mut passed = true;
+        if let Some(store) = removed {
+            passed &= found.removed.contains(&store) && !store_folder(&store).exists();
+        }
+        if let Some(store) = held {
+            let reason = refused(&store);
+            passed &= reason.is_some() && store_folder(&store).exists();
+            println!(
+                "a store a web view of this process uses stays ({reason:?}), and the start goes on"
+            );
+        }
+        if let Some(store) = other {
+            match refused(&store) {
+                Some(reason) => println!("a store another process uses stays: {reason}"),
+                None => println!(
+                    "a store another process uses is removed all the same: removed {}, on disk {}",
+                    found.removed.contains(&store),
+                    store_folder(&store).exists()
+                ),
+            }
+        }
+        if held.is_none() {
+            passed &= found.refused.is_empty();
+        }
+        if !passed {
+            eprintln!("removal at start: {found:?}");
+            std::process::exit(1);
+        }
+    }
+
+    /// A web view on the store `store`, which keeps it in use while it lives.
+    fn in_use(store: &Uuid) -> (Retained<WKWebsiteDataStore>, Retained<WKWebView>) {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let data = data_store(store);
+        set_cookie(&data, "in_use", "1", Some(86_400.));
+        let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+        unsafe { configuration.setWebsiteDataStore(&data) };
+        let view = unsafe {
+            WKWebView::initWithFrame_configuration(
+                mtm.alloc(),
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(100., 100.)),
+                &configuration,
+            )
+        };
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str("<p>in use</p>"), None) };
+        spin(1.0);
+        (data, view)
+    }
+
+    /// Another process with a web view on `store`, as an earlier build that still runs. It
+    /// holds the store until [`release`].
+    fn holding(store: &Uuid) -> Child {
+        let mut holder = Command::new(std::env::current_exe().unwrap())
+            .args([HOLD, &store.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a holder");
+        let mut ready = String::new();
+        let _ = BufReader::new(holder.stdout.take().unwrap()).read_line(&mut ready);
+        assert_eq!(ready.trim(), "holding", "the holder did not start");
+        holder
+    }
+
+    fn release(mut holder: Child) {
+        drop(holder.stdin.take());
+        let _ = holder.wait();
+    }
+
+    pub fn hold(store: &str) {
+        application(false);
+        let store: Uuid = store.parse().expect("a store identifier");
+        let _in_use = in_use(&store);
+        println!("holding");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
     }
 
     /// Persistent stores as an earlier build kept them, each with a cookie in its cookie file.
@@ -431,15 +584,6 @@ mod macos {
     ) -> HostConfig {
         HostConfig {
             vault: Arc::new(sealed(folder, &store)),
-            legacy_stores: Vec::new(),
-            legacy_removed: Arc::new(|stores| {
-                for store in stores {
-                    let item = TestSlot::new(webkit::legacy_vault_entry(&store));
-                    if let Err(error) = item.delete() {
-                        eprintln!("the earlier build's Keychain item stays: {error}");
-                    }
-                }
-            }),
             storage_check: STORAGE_CHECK,
             apps: &App::ALL,
             window_title: "live test".into(),
@@ -556,6 +700,31 @@ mod macos {
         let started = Instant::now();
         while !set.get() && started.elapsed() < WAIT {
             spin(0.05);
+        }
+    }
+
+    /// The value of the cookie `name` in the saved snapshot, read as the next start reads it,
+    /// once it is `expected` or after [`SNAPSHOT_SEEN`].
+    async fn saved_cookie(saved: &(PathBuf, Uuid), name: &str, expected: &str) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            let value = sealed(&saved.0, &saved.1)
+                .load()
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|snapshot| {
+                    let cookie = snapshot["cookies"]
+                        .as_array()?
+                        .iter()
+                        .find(|cookie| cookie["name"] == name)?
+                        .clone();
+                    cookie["value"].as_str().map(str::to_owned)
+                });
+            if value.as_deref() == Some(expected) || started.elapsed() > SNAPSHOT_SEEN {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -755,6 +924,7 @@ mod macos {
         tag: String,
         before: Vec<u32>,
         show_window: bool,
+        saved: (PathBuf, Uuid),
     ) {
         // The page parks only at the end. Asked before the host runs, it waits for it.
         transport.hold(App::Teams, true);
@@ -924,24 +1094,31 @@ mod macos {
         }
         assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
         println!("a rotating cookie the strict server accepts: ok");
+        // Nothing else takes a snapshot here: no sign-in, no MSAL cache yet, no park, and the
+        // storage check waits an hour.
+        let newest = format!("R{tag}-3");
+        let rotating = saved_cookie(&saved, &format!("rotating_{tag}"), &newest).await;
+        assert_eq!(rotating.as_deref(), Some(newest.as_str()));
+        println!(
+            "the memory-only store reports its cookie changes: the snapshot holds the newest \
+             rotation: ok"
+        );
         // MSAL's cache as Teams keeps it after "Keep me signed in": plain tokens.
         evaluate(&tab, &msal_cache(&tag)).await;
         println!("MSAL-like tokens in the app origin's local storage: ok");
 
         // A burst of renewals of one cookie: the snapshot waits until the store is quiet, and
-        // the last value is the one the store keeps.
+        // the saved one holds the last value.
         evaluate(
             &tab,
             "(async () => { for (let n = 1; n <= 8; n++) { await fetch('/burst?n=' + n); \
              await new Promise((done) => setTimeout(done, 60)); } })()",
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let cookies = call(&tab, "Storage.getCookies", json!({})).await;
-        let burst = find_cookie(&cookies, &format!("burst_{tag}")).expect("the burst cookie");
-        assert_eq!(burst["value"], json!(format!("B{tag}-8")), "{burst}");
-        assert_eq!(burst["session"], json!(false), "{burst}");
-        println!("after a burst of renewals the last value is kept: ok");
+        let last = format!("B{tag}-8");
+        let burst = saved_cookie(&saved, &format!("burst_{tag}"), &last).await;
+        assert_eq!(burst.as_deref(), Some(last.as_str()));
+        println!("after a burst of renewals the snapshot holds the last value: ok");
 
         // Another origin is a sign-in page to the view: evaluations do not run there. Its own
         // script keeps a value in its local storage, as Teams does behind the MCAS proxy.
@@ -987,6 +1164,10 @@ mod macos {
         println!("untranslated method refused: {refused}");
     }
 
+    /// The cookies of the run's first request for the app page and the local storage its page
+    /// saw, on two lines, once both are known; read once.
+    const FIRST_LOAD: &str = "/first-load";
+    const FIRST_LOAD_RESET: &str = "/first-load?reset";
     const ECHO: &str = "fetch('/echo').then((answer) => answer.text())";
     const ROTATE: &str = "fetch('/rotate').then((answer) => answer.text())";
     const CHECK: &str = "fetch('/check').then((answer) => answer.text())";
@@ -1024,7 +1205,30 @@ mod macos {
         let restored = case == RESTORED;
         let refresh_token =
             format!("JSON.parse(localStorage.getItem('{REFRESH_TOKEN_KEY}'))?.secret ?? null");
+        // What the first page had as it loaded: the request's cookies and its local storage.
+        let started = Instant::now();
+        let first_load = loop {
+            let report = http_get(port, FIRST_LOAD);
+            if let Some((cookies, storage)) = report.split_once('\n') {
+                break (cookies.to_owned(), storage.to_owned());
+            }
+            assert!(started.elapsed() < WAIT, "the first page did not report");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let written = format!("written_{tag}=W{tag}");
         if restored {
+            assert!(
+                first_load.0.contains(&written),
+                "{case}: the first request's cookies"
+            );
+            assert_eq!(
+                first_load.1,
+                format!("S{tag}"),
+                "{case}: the first page's storage"
+            );
+            println!(
+                "the first page loaded with the cookies and local storage of the snapshot: ok"
+            );
             assert!(logged("webkit: session restored,").is_some(), "restored");
             assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
             let sent = evaluate(&tab, ECHO).await;
@@ -1064,6 +1268,11 @@ mod macos {
             assert_eq!(evaluate(&tab, ROTATE).await, json!("rotated"));
             assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
         } else {
+            assert!(
+                !first_load.0.contains(&written),
+                "{case}: the first request's cookies"
+            );
+            assert_eq!(first_load.1, "none", "{case}: the first page's storage");
             let discarded = logged("cannot be opened, so the view signs in again");
             assert!(discarded.is_some(), "{case}: the snapshot is not used");
             assert!(logged("webkit: session restored,").is_none(), "{case}");
@@ -1225,6 +1434,8 @@ mod macos {
         rotation: u32,
         first_page_served: bool,
         seen: Option<String>,
+        app_cookies: Option<String>,
+        app_storage: Option<String>,
     }
 
     /// A tiny HTTP server with the pages above. One request per connection.
@@ -1282,15 +1493,47 @@ mod macos {
         };
         let (kind, extra, body) = match path {
             "/app" => {
-                let first = !std::mem::replace(&mut state.lock().unwrap().first_page_served, true);
+                let first = {
+                    let mut state = state.lock().unwrap();
+                    state.app_cookies.get_or_insert_with(|| cookie.clone());
+                    !std::mem::replace(&mut state.first_page_served, true)
+                };
                 if first {
                     std::thread::sleep(FIRST_PAGE_DELAY);
                 }
                 (
                     "text/html",
                     format!("Set-Cookie: kept_{tag}=K{tag}; Max-Age=7776000; HttpOnly; Path=/\r\n"),
-                    "<!doctype html><title>app</title><p>app</p>".to_owned(),
+                    format!(
+                        "<!doctype html><title>app</title><p>app</p><script>\
+                         fetch('/loaded?storage=' + encodeURIComponent(\
+                         JSON.parse(localStorage.getItem('{REFRESH_TOKEN_KEY}'))?.secret \
+                         ?? 'none'));</script>"
+                    ),
                 )
+            }
+            loaded if loaded.starts_with("/loaded?storage=") => {
+                let storage = loaded["/loaded?storage=".len()..].to_owned();
+                state.lock().unwrap().app_storage.get_or_insert(storage);
+                ("text/plain", String::new(), String::new())
+            }
+            FIRST_LOAD => {
+                let mut state = state.lock().unwrap();
+                let body = match (&state.app_cookies, &state.app_storage) {
+                    (Some(cookies), Some(storage)) => format!("{cookies}\n{storage}"),
+                    _ => String::new(),
+                };
+                if !body.is_empty() {
+                    state.app_cookies = None;
+                    state.app_storage = None;
+                }
+                ("text/plain", String::new(), body)
+            }
+            FIRST_LOAD_RESET => {
+                let mut state = state.lock().unwrap();
+                state.app_cookies = None;
+                state.app_storage = None;
+                ("text/plain", String::new(), String::new())
             }
             "/" => (
                 "text/html",
