@@ -16,6 +16,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::{env, path, process::Command};
 
+mod prebuilt;
+
 fn main() {
     if env::var("DOCS_RS").is_ok() {
         return;
@@ -112,7 +114,9 @@ fn main() {
     let webrtc_lib = webrtc_dir.join("lib");
 
     if !webrtc_dir.exists() {
-        webrtc_sys_build::download_webrtc().unwrap();
+        if let Err(error) = prebuilt::download(&webrtc_dir) {
+            panic!("libwebrtc was not downloaded: {error}");
+        }
     }
 
     builder.includes(&[

@@ -54,8 +54,24 @@ version = "0.3"
 [build-dependencies.pkg-config]
 version = "0.3.22"
 
+[build-dependencies.reqwest]
+version = "0.12"
+features = [
+    "rustls-tls-native-roots",
+    "blocking",
+]
+default-features = false
+
+[build-dependencies.sha2]
+version = "0.10"
+
 [build-dependencies.webrtc-sys-build]
 version = "0.3.19"
+
+[build-dependencies.zip]
+version = "0.6"
+features = ["deflate"]
+default-features = false
 
 [target.'cfg(target_os = "linux")'.build-dependencies.pkg-config]
 version = "0.3.22"

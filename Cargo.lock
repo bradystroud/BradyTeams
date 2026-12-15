@@ -11011,7 +11011,10 @@ dependencies = [
  "glob",
  "log",
  "pkg-config",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
  "webrtc-sys-build",
+ "zip",
 ]
 
 [[package]]
