@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use app_base::account_context::TeamsContext;
 use session::App;
@@ -14,6 +15,11 @@ use super::{
     BrowserHost, GUEST_RENEW_GAP, GUEST_SIGN_IN_MAX_TRIES, LoginLaunch, login_hint, unix_millis,
 };
 use crate::browser_sign_in::BrowserSignInState;
+
+/// How long a guest sign-in that shows no window may take to bring the guest org's token.
+const QUIET_GUEST_SIGN_IN_WAIT: Duration = Duration::from_secs(120);
+const GUEST_TOKEN_POLL: Duration = Duration::from_secs(3);
+const GUEST_TOKEN_CHECK_WAIT: Duration = Duration::from_secs(5);
 
 impl BrowserHost {
     pub(super) fn webkit(&self) -> Option<Arc<WebKitTransport>> {
@@ -96,7 +102,11 @@ impl BrowserHost {
 
     /// Opens the guest org's Teams in the view, which shows its sign-in (e.g. MFA) in the window:
     /// as with Chrome, a limited number of times per run. `false` when used up.
-    pub(super) fn webkit_guest_sign_in(&self, webkit: &WebKitTransport, tenant_id: &str) -> bool {
+    pub(super) fn webkit_guest_sign_in(
+        &self,
+        webkit: &Arc<WebKitTransport>,
+        tenant_id: &str,
+    ) -> bool {
         let Some(url) = browser::tenant_start_url(tenant_id) else {
             return false;
         };
@@ -121,11 +131,60 @@ impl BrowserHost {
             return false;
         }
         tries.store(tried + 1, Ordering::SeqCst);
+        let since = unix_millis();
         self.set_guest_sign_in_tenant(Some(tenant_id.to_owned()));
-        self.set_guest_sign_in_since(Some(unix_millis()));
+        self.set_guest_sign_in_since(Some(since));
         webkit.sign_in_at(url);
+        app_base::runtime::handle().spawn(self.clone().finish_quiet_guest_sign_in(
+            webkit.clone(),
+            tenant_id.to_owned(),
+            since,
+        ));
         true
     }
+
+    /// A guest org whose Teams signs in by itself never shows the window, so no window closes
+    /// on Teams to finish the sign-in. It finishes once the page holds a token the refused
+    /// guest call can use, the test the Chrome window uses, and a later one may renew it.
+    async fn finish_quiet_guest_sign_in(
+        self,
+        webkit: Arc<WebKitTransport>,
+        tenant: String,
+        since_ms: u64,
+    ) {
+        let Some(expression) = browser::guest_sign_in_expression(&tenant, since_ms) else {
+            return;
+        };
+        let deadline = Instant::now() + QUIET_GUEST_SIGN_IN_WAIT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(GUEST_TOKEN_POLL).await;
+            let same_sign_in = self.guest_sign_in_tenant().as_deref() == Some(tenant.as_str())
+                && self.guest_sign_in_since_ms() == since_ms;
+            if !same_sign_in {
+                return;
+            }
+            if webkit.state().borrow().window_visible {
+                continue;
+            }
+            if guest_token_ready(&webkit, &expression).await {
+                app_base::diagnostics::record("sign-in view: guest org signed in by itself");
+                self.webkit_sign_in_finished();
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the Teams page holds the guest token `expression` looks for. No page of the app,
+/// e.g. a sign-in page, is not ready.
+async fn guest_token_ready(webkit: &WebKitTransport, expression: &str) -> bool {
+    use session::Transport;
+    let Ok(Some((tab, _))) = webkit.open(App::Teams, false).await else {
+        return false;
+    };
+    tab.evaluate_within(expression, GUEST_TOKEN_CHECK_WAIT)
+        .await
+        .is_ok_and(|value| browser::guest_sign_in_ready(&value))
 }
 
 fn primary_app(context: TeamsContext) -> App {
