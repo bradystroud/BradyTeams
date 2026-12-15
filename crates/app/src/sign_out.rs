@@ -1,8 +1,9 @@
 //! Sign out from the account menu, as in Teams.
 //!
-//! The session lives in the sign-in browser profile (ADR 0003), and the account's chats, drafts
-//! and local settings live in the cache databases. Neither can be removed while this process
-//! holds them, so signing out leaves a marker file and restarts. The next start removes the
+//! The session lives in the sign-in browser profile (ADR 0003), on macOS also in the built-in
+//! view's WebKit data store (ADR 0043), and the account's chats, drafts and local settings live
+//! in the cache databases. None of them can be removed while this process holds them, so
+//! signing out leaves a marker file and restarts. The next start removes the
 //! profile and the account's files before it opens anything, then shows the sign-in as on a
 //! first start. During a call the app hangs up first, like quitting does.
 
@@ -173,7 +174,9 @@ fn marker_path(account: &Account) -> Option<PathBuf> {
 
 /// Runs at start, before the store, the orgs and the sign-in browser open: after a sign-out,
 /// removes the session and the account's files of both contexts. Linux and macOS find their
-/// sign-in browser profiles themselves, Windows the WebView2 folders.
+/// sign-in browser profiles themselves, Windows the WebView2 folders. macOS also removes the
+/// built-in view's data stores, which WebKit allows only while no view uses them: on the main
+/// thread, before the view starts.
 ///
 /// When something cannot be removed the marker stays, so the next start tries again (up to
 /// [`MAX_ATTEMPTS`] starts). Returns the text key of the notice the window shows then.
@@ -240,7 +243,22 @@ fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<Str
             .into_iter()
             .map(|(path, error)| format!("{}: {error}", path.display())),
     );
+    #[cfg(target_os = "macos")]
+    {
+        let stores = webkit_store_names(account).map(|name| webkit::data_store_id(&name));
+        if let Err(error) = webkit::remove_data_stores(&stores, REMOVE_WAIT) {
+            failed.push(format!("built-in sign-in view: {error}"));
+        }
+    }
     failed
+}
+
+/// The built-in view's data stores of both contexts, by the names their identifiers come from.
+#[cfg(target_os = "macos")]
+fn webkit_store_names(account: &Account) -> [String; 2] {
+    use app_base::account_context::TeamsContext;
+    [TeamsContext::Work, TeamsContext::Personal]
+        .map(|context| account.scoped(context.webkit_store_name()).into_owned())
 }
 
 /// Whether `path` is the cache database `cache` or one of its journal files.
@@ -840,6 +858,22 @@ mod tests {
             ]);
         }
         assert_eq!(names, expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn both_contexts_go_with_the_built_in_view_of_their_account() {
+        assert_eq!(
+            super::webkit_store_names(&store::account::Account::default()),
+            ["rusty-teams-webkit", "rusty-teams-webkit-personal"]
+        );
+        assert_eq!(
+            super::webkit_store_names(&store::account::Account::named("second").unwrap()),
+            [
+                "rusty-teams-webkit-second",
+                "rusty-teams-webkit-personal-second"
+            ]
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
