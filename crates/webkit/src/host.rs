@@ -247,6 +247,8 @@ struct Host {
     cookie_look_wanted: Cell<bool>,
     cookie_look_running: Cell<bool>,
     look_timer: RefCell<LookTimer>,
+    /// How long the changes of the look that runs next waited for it, for the diagnostics.
+    look_waited: Cell<Option<Duration>>,
 }
 
 fn launch(
@@ -331,6 +333,7 @@ fn launch(
         cookie_look_wanted: Cell::new(false),
         cookie_look_running: Cell::new(false),
         look_timer: RefCell::new(LookTimer::default()),
+        look_waited: Cell::new(None),
     });
     HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
     unsafe {
@@ -965,6 +968,12 @@ impl Host {
             self.popup_committed(web_view, &url);
             return;
         };
+        if let Some(host) = url::Url::parse(&url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+        {
+            (self.config.log)(&format!("webkit: page committed on {host}"));
+        }
         self.note_url(app, &url);
         self.publish(app, &command::frame_navigated(app, &url), None);
         let actions = self.flow.borrow_mut().commit(app, &url, Instant::now());
@@ -1273,9 +1282,12 @@ impl Host {
     }
 
     fn look_due(self: &Rc<Self>) {
-        let due = self.look_timer.borrow_mut().due(Instant::now());
+        let now = Instant::now();
+        let waited = self.look_timer.borrow().waited(now);
+        let due = self.look_timer.borrow_mut().due(now);
         match due {
             LookDue::Now => {
+                self.look_waited.set(waited);
                 self.cookie_look_wanted.set(true);
                 self.look_at_cookies();
             }
@@ -1320,6 +1332,7 @@ impl Host {
                     .find(|(facts, _)| same_cookie(facts, cookie))
                     .map(|(_, original)| CookieWrite::Delete(original.clone()))
             };
+            host.log_look(&changes.session);
             let mut writes: Vec<CookieWrite> =
                 changes.expired.iter().filter_map(original).collect();
             for cookie in &changes.session {
@@ -1339,6 +1352,10 @@ impl Host {
     /// answer: the session cookies end with the process anyway, and the vault keeps what the
     /// last look saw.
     fn drop_unlooked_cookies(&self) {
+        (self.config.log)(&format!(
+            "webkit: closing, cookie file {}",
+            cookie_file_state(self.config.data_store)
+        ));
         let unlooked = self.look_timer.borrow().waiting()
             || self.cookie_look_wanted.get()
             || self.cookie_look_running.get()
@@ -1360,7 +1377,35 @@ impl Host {
     }
 
     fn save_vault(&self) {
-        self.saver.save(self.vault.borrow().write());
+        let vault = self.vault.borrow();
+        (self.config.log)(&format!(
+            "webkit: cookie vault saved, {} cookies",
+            vault.len()
+        ));
+        self.saver.save(vault.write());
+    }
+
+    /// Logs a look that found persistent cookies, waited long for its turn, or found WebKit's
+    /// cookie file, which should not exist while the app runs: names and domains, never values.
+    fn log_look(&self, persistent: &[CookieFacts]) {
+        let waited = self.look_waited.take();
+        let file = cookie_file_state(self.config.data_store);
+        let late = waited.is_some_and(|waited| waited > LOOK_LATE);
+        if persistent.is_empty() && !late && file == ABSENT {
+            return;
+        }
+        let names: Vec<String> = persistent
+            .iter()
+            .map(|cookie| format!("{}@{}", cookie.name, cookie.domain))
+            .collect();
+        let waited = waited.map_or("-".to_owned(), |waited| {
+            format!("{} ms", waited.as_millis())
+        });
+        (self.config.log)(&format!(
+            "webkit: look after {waited}: {} persistent [{}], cookie file {file}",
+            persistent.len(),
+            names.join(", ")
+        ));
     }
 
     /// Writes `writes` to the store, then calls `then`.
@@ -1480,6 +1525,45 @@ fn session_copy(cookie: &CookieFacts, log: fn(&str)) -> Option<Retained<NSHTTPCo
         ));
     }
     copy
+}
+
+/// A look whose changes waited longer than this is logged: WebKit may write its cookie file 2
+/// seconds after a change.
+const LOOK_LATE: Duration = Duration::from_millis(1000);
+
+const ABSENT: &str = "absent";
+
+/// Whether WebKit's cookie file of the store exists, with its size and age: for the
+/// diagnostics only, never for a decision. WebKit keeps it under the bundle identifier, or the
+/// executable's name without a bundle.
+fn cookie_file_state(store: Uuid) -> String {
+    let name = NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+    let (Some(name), Some(home)) = (name, std::env::var_os("HOME")) else {
+        return "unknown".to_owned();
+    };
+    let file = std::path::Path::new(&home)
+        .join("Library/WebKit")
+        .join(name)
+        .join("WebsiteDataStore")
+        .join(store.to_string().to_uppercase())
+        .join("Cookies/Cookies.binarycookies");
+    let Ok(metadata) = std::fs::metadata(&file) else {
+        return ABSENT.to_owned();
+    };
+    let age = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map_or("?".to_owned(), |age| age.as_secs().to_string());
+    format!("{} bytes, written {age} s ago", metadata.len())
 }
 
 /// The same cookie, as in RFC 6265: same name, domain and path.

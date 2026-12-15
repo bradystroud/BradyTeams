@@ -76,7 +76,6 @@ impl Vault {
         serde_json::to_string(&saved).unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.cookies.len()
     }
@@ -240,6 +239,12 @@ impl LookTimer {
     /// A change waits for its look.
     pub(crate) fn waiting(&self) -> bool {
         self.first_change.is_some()
+    }
+
+    /// How long the oldest change has waited for its look.
+    pub(crate) fn waited(&self, now: Instant) -> Option<Duration> {
+        self.first_change
+            .map(|first| now.saturating_duration_since(first))
     }
 
     /// A change came; returns whether a timer must be set, after how long, because none runs.
