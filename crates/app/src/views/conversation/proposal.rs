@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use gpui_kit::*;
 use mcp::{Outcome, ReactionOutcome};
 
@@ -15,6 +15,13 @@ use crate::views::proposal_card::{
 };
 
 const QUOTE_CHARS: usize = 80;
+/// A card ignores Send until it has been pending this long. A new proposal replaces the card
+/// in place, and a click aimed at the previous text must not send the text that replaced it.
+const SETTLE_MILLISECONDS: i64 = 1000;
+
+fn settled(created_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    (now - created_at).num_milliseconds() >= SETTLE_MILLISECONDS
+}
 
 impl ConversationView {
     pub(super) fn render_proposal_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -35,17 +42,21 @@ impl ConversationView {
                 format!("{}: {excerpt}", preview.author)
             });
         let view = cx.entity();
-        let action = |handler: fn(&mut Self, &mut Window, &mut Context<Self>)| -> CardAction {
+        let action = |handler: fn(&mut Self, &str, &mut Window, &mut Context<Self>)| -> CardAction {
             let view = view.clone();
-            Rc::new(move |window, cx| view.update(cx, |this, cx| handler(this, window, cx)))
+            let shown = entry.proposal.id.clone();
+            Rc::new(move |window, cx| view.update(cx, |this, cx| handler(this, &shown, window, cx)))
         };
         let allow_view = view.clone();
+        let allow_shown = entry.proposal.id.clone();
         let actions = CardActions {
             send: action(Self::send_proposal),
             edit: action(Self::edit_proposal),
             discard: action(Self::discard_proposal),
             allow: Rc::new(move |minutes, window, cx| {
-                allow_view.update(cx, |this, cx| this.send_and_allow(minutes, window, cx))
+                allow_view.update(cx, |this, cx| {
+                    this.send_and_allow(&allow_shown, minutes, window, cx)
+                })
             }),
         };
         Some(proposal_card::render(&entry, quote, actions, Utc::now(), cx).into_any_element())
@@ -64,12 +75,21 @@ impl ConversationView {
         Some(proposal_card::free_writing_bar(agent, grant.until, stop).into_any_element())
     }
 
-    fn send_and_allow(&mut self, minutes: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
+    fn send_and_allow(
+        &mut self,
+        shown: &str,
+        minutes: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((conversation_id, entry)) = self.pending_proposal(shown, cx) else {
             return;
         };
+        if !settled(entry.proposal.created_at, Utc::now()) {
+            return;
+        }
         agent_api::allow_free_writing(&conversation_id, minutes, entry.proposal.agent.clone(), cx);
-        self.send_proposal(window, cx);
+        self.send_proposal(shown, window, cx);
     }
 
     pub(super) fn report_composer_activity(&self, event: &ComposerEvent, cx: &App) {
@@ -83,16 +103,20 @@ impl ConversationView {
         }
     }
 
-    fn pending_proposal(&self, cx: &App) -> Option<(String, ProposalEntry)> {
+    /// The pending proposal, when it is still the one whose card the click came from.
+    fn pending_proposal(&self, shown: &str, cx: &App) -> Option<(String, ProposalEntry)> {
         let conversation_id = self.conversation_id()?;
         let entry = agent_api::proposal(&conversation_id, cx)?;
-        Some((conversation_id, entry))
+        (entry.proposal.id == shown).then_some((conversation_id, entry))
     }
 
-    fn send_proposal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
+    fn send_proposal(&mut self, shown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((conversation_id, entry)) = self.pending_proposal(shown, cx) else {
             return;
         };
+        if !settled(entry.proposal.created_at, Utc::now()) {
+            return;
+        }
         let state = self.app.read(cx);
         let destination = Destination::of(Some(&conversation_id), &state.store);
         let refusal = if state.mode.read_only || state.mode.demo {
@@ -108,7 +132,7 @@ impl ConversationView {
         }
         if needs_upload(&entry, destination) {
             self.show_notice(&crate::i18n::tr("conversation.notice.large_images"), cx);
-            self.edit_proposal(window, cx);
+            self.edit_proposal(shown, window, cx);
             return;
         }
         let target = entry
@@ -136,8 +160,8 @@ impl ConversationView {
         agent_api::resolve_proposal(&conversation_id, Outcome::Sent, cx);
     }
 
-    fn edit_proposal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
+    fn edit_proposal(&mut self, shown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((conversation_id, entry)) = self.pending_proposal(shown, cx) else {
             return;
         };
         let reply_to = entry.proposal.reply_to_message_id.as_deref();
@@ -162,8 +186,8 @@ impl ConversationView {
         agent_api::resolve_proposal(&conversation_id, Outcome::Edited, cx);
     }
 
-    fn discard_proposal(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(conversation_id) = self.conversation_id() {
+    fn discard_proposal(&mut self, shown: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((conversation_id, _)) = self.pending_proposal(shown, cx) {
             agent_api::resolve_proposal(&conversation_id, Outcome::Discarded, cx);
         }
     }
@@ -266,5 +290,27 @@ impl ConversationView {
         }
         self.remeasure_rows_of(&changed, cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+
+    use super::{SETTLE_MILLISECONDS, settled};
+
+    #[test]
+    fn a_card_that_just_appeared_cannot_be_sent_yet() {
+        let now = Utc::now();
+        assert!(!settled(now, now));
+        assert!(!settled(now + Duration::seconds(5), now));
+        assert!(!settled(
+            now - Duration::milliseconds(SETTLE_MILLISECONDS - 1),
+            now
+        ));
+        assert!(settled(
+            now - Duration::milliseconds(SETTLE_MILLISECONDS),
+            now
+        ));
     }
 }

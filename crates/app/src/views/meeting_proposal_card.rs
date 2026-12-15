@@ -15,7 +15,7 @@ const CARD_MARGIN: f32 = 12.;
 const CARD_PADDING: f32 = 12.;
 const CARD_GAP: f32 = 6.;
 const CARD_RADIUS: f32 = 10.;
-const DESCRIPTION_LINES: usize = 3;
+const DESCRIPTION_MAX_HEIGHT: f32 = 180.;
 
 pub fn when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     let (start, end) = (start.with_timezone(&Local), end.with_timezone(&Local));
@@ -29,20 +29,14 @@ pub fn when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     format!("{} {} - {end_text}", day(start), start.format(clock))
 }
 
-fn description_excerpt(description: &str) -> Option<String> {
+/// The whole text, never an excerpt: Create sends all of it to the invitees.
+fn description_text(description: &str) -> Option<String> {
     let lines: Vec<&str> = description
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let mut excerpt = lines[..lines.len().min(DESCRIPTION_LINES)].join("\n");
-    if lines.len() > DESCRIPTION_LINES {
-        excerpt.push_str(" ...");
-    }
-    Some(excerpt)
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn card(proposal: &MeetingProposal, now: DateTime<Utc>) -> Div {
@@ -92,12 +86,15 @@ fn card(proposal: &MeetingProposal, now: DateTime<Utc>) -> Div {
                     &[("names", &draft.attendees.join(", "))],
                 )),
         )
-        .children(description_excerpt(&draft.description).map(|excerpt| {
+        .children(description_text(&draft.description).map(|description| {
             div()
+                .id("meeting-proposal-description")
+                .max_h(px(DESCRIPTION_MAX_HEIGHT))
+                .overflow_y_scroll()
                 .text_size(px(12.))
                 .text_color(theme::text_muted())
                 .whitespace_normal()
-                .child(excerpt)
+                .child(description)
         }))
         .child(
             h_flex()
@@ -134,14 +131,14 @@ pub fn meeting_proposal_cards(cx: &App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::description_excerpt;
+    use super::description_text;
 
     #[test]
-    fn long_descriptions_show_three_lines() {
-        assert_eq!(description_excerpt("  \n"), None);
-        assert_eq!(
-            description_excerpt("a\n\nb\nc\nd").as_deref(),
-            Some("a\nb\nc ...")
-        );
+    fn the_card_shows_every_line_that_will_be_sent() {
+        assert_eq!(description_text("  \n"), None);
+        let lines: Vec<String> = (1..=10).map(|line| format!("line {line}")).collect();
+        let shown = description_text(&lines.join("\n\n")).unwrap();
+        assert_eq!(shown.lines().count(), 10);
+        assert!(shown.ends_with("line 10"));
     }
 }
