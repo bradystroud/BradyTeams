@@ -233,18 +233,10 @@ pub fn is_public_link(url: &str) -> bool {
     })
 }
 
+/// Read with the parser that opens the link, so the host shown is the host a click reaches.
 fn link_host(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if host_port.starts_with('[') {
-        host_port
-    } else {
-        host_port.split(':').next()?
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
 }
 
@@ -490,6 +482,23 @@ mod tests {
         ] {
             assert!(is_public_link(url), "{url}");
         }
+    }
+
+    #[test]
+    fn the_domain_shown_is_the_host_the_link_opens() {
+        let preview = LinkPreview {
+            url: "https://evil.example\\@microsoft.com/x".to_owned(),
+            title: None,
+            description: None,
+            image_url: None,
+            image_width: None,
+            image_height: None,
+        };
+        assert_eq!(preview.domain(), "evil.example");
+        assert_eq!(
+            url::Url::parse(&preview.url).unwrap().host_str(),
+            Some("evil.example")
+        );
     }
 
     #[test]
