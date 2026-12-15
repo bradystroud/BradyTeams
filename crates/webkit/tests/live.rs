@@ -473,11 +473,7 @@ mod macos {
         transport.check().await.expect("host starts");
         // The page parks only at the end.
         transport.hold(App::Teams, true);
-        let (tab, events) = transport
-            .open(App::Teams, true)
-            .await
-            .unwrap()
-            .expect("a tab");
+        let (tab, events) = open(&transport, true).await;
         let mut events = events.expect("events");
         let started = Instant::now();
         assert_eq!(evaluate(&tab, "location.pathname").await, json!("/app"));
@@ -624,7 +620,9 @@ mod macos {
             )
             .await;
         assert!(matches!(refused, Err(Error::NoAppTab)), "{refused:?}");
-        println!("no evaluation on a page that is not the app: ok");
+        let opened = transport.open(App::Teams, false).await.unwrap();
+        assert!(opened.is_none(), "no tab while the view is not on the app");
+        println!("no evaluation and no new tab on a page that is not the app: ok");
 
         if show_window {
             let state = transport.state();
@@ -656,11 +654,7 @@ mod macos {
 
     async fn restored(transport: Arc<webkit::WebKitTransport>, tag: String) {
         transport.check().await.expect("host starts");
-        let (tab, _) = transport
-            .open(App::Teams, false)
-            .await
-            .unwrap()
-            .expect("a tab");
+        let (tab, _) = open(&transport, false).await;
         wait_for_load(&tab).await;
         let sent = evaluate(&tab, "fetch('/echo').then((answer) => answer.text())").await;
         let sent = sent.as_str().unwrap_or_default();
@@ -677,6 +671,21 @@ mod macos {
         let kept = find_cookie(&cookies, &format!("kept_{tag}")).expect("the restored cookie");
         assert_eq!(kept["session"], json!(false), "{kept}");
         println!("a new process got the persistent cookies back from the keychain: ok");
+    }
+
+    /// The app's tab, once the view is on the app.
+    async fn open(
+        transport: &webkit::WebKitTransport,
+        with_events: bool,
+    ) -> (TabControl, Option<TabEvents>) {
+        let started = Instant::now();
+        loop {
+            if let Some(opened) = transport.open(App::Teams, with_events).await.unwrap() {
+                return opened;
+            }
+            assert!(started.elapsed() < WAIT, "no tab");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn call(tab: &TabControl, method: &str, params: Value) -> Value {

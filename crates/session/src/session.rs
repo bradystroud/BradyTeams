@@ -598,10 +598,19 @@ impl Session {
         let outcome = control
             .evaluate_within(expression, self.config.evaluate_timeout + extra)
             .await;
-        if outcome.is_err() {
-            *slot = None;
+        match outcome {
+            Ok(value) => Ok(Some(value)),
+            // The tab left the app, e.g. for a sign-in page, and the script did not run: as with
+            // no tab, the caller waits for the app instead of failing a write that never left.
+            Err(Error::NoAppTab) => {
+                *slot = None;
+                Ok(None)
+            }
+            Err(error) => {
+                *slot = None;
+                Err(error)
+            }
         }
-        outcome.map(Some)
     }
 
     async fn drop_connection(&self, app: App) {
@@ -832,6 +841,26 @@ mod tests {
         let expressions = tab.expressions();
         assert_eq!(expressions.len(), 2);
         assert!(!forced_in(&expressions[1]), "the next request still forces");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_on_a_tab_that_left_the_app_waits_for_it_instead_of_failing() {
+        let tab = ScriptedTab::answering(Vec::new());
+        tab.push_no_app_tab();
+        tab.push(page_result(201, None));
+        let session = Session::with_transport(tab.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let request = Request {
+            method: Method::Post,
+            ..Request::get("https://graph.microsoft.com/v1.0/me/chats")
+        };
+        let answers = session
+            .batch(&[request], &Scope::graph("Chat.ReadWrite"))
+            .await
+            .unwrap();
+        assert_eq!(answers[0].status, 201);
+        assert_eq!(tab.expressions().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -84,6 +84,7 @@ pub struct HostConfig {
 /// The saved cookies are read first, off the main thread: the keychain may ask the user.
 pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
     let (state, receiver) = watch::channel(HostState::default());
+    let pages = config.pages.clone();
     let saver = VaultSaver::spawn(config.vault.clone(), config.log);
     let host_saver = saver.clone();
     std::thread::Builder::new()
@@ -97,7 +98,7 @@ pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
         })
         .expect("a thread to read the saved cookies");
     let post: Post = Arc::new(|request| DispatchQueue::main().exec_async(move || handle(request)));
-    Arc::new(WebKitTransport::new(post, receiver).with_saver(saver))
+    Arc::new(WebKitTransport::new(post, receiver, pages).with_saver(saver))
 }
 
 /// Closes every view and window, so the data store is no longer in use, and waits for the last

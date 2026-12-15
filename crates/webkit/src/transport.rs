@@ -12,6 +12,7 @@ use session::{
 };
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
+use crate::pages::Pages;
 use crate::saver::VaultSaver;
 
 const ENDPOINT_NAME: &str = "WebKit";
@@ -79,16 +80,18 @@ pub(crate) type Post = Arc<dyn Fn(UiRequest) + Send + Sync>;
 pub struct WebKitTransport {
     post: Post,
     state: watch::Receiver<HostState>,
+    pages: Pages,
     ready_wait: Duration,
     next_channel: AtomicU64,
     saver: Option<Arc<VaultSaver>>,
 }
 
 impl WebKitTransport {
-    pub(crate) fn new(post: Post, state: watch::Receiver<HostState>) -> Self {
+    pub(crate) fn new(post: Post, state: watch::Receiver<HostState>, pages: Pages) -> Self {
         WebKitTransport {
             post,
             state,
+            pages,
             ready_wait: READY_WAIT,
             next_channel: AtomicU64::new(1),
             saver: None,
@@ -164,9 +167,19 @@ impl Transport for WebKitTransport {
         })
     }
 
+    /// No tab while the view is not on the app, e.g. on a sign-in page: as with Chrome during a
+    /// sign-in, the session waits instead of sending its calls into a page that refuses them.
     fn open(&self, app: App, with_events: bool) -> BoxFuture<'_, Result<Option<OpenedTab>>> {
         Box::pin(async move {
-            if !self.state.borrow().ready {
+            let on_app = {
+                let state = self.state.borrow();
+                state.ready
+                    && state
+                        .urls
+                        .get(&app)
+                        .is_some_and(|url| self.pages.is_app_url(app, url))
+            };
+            if !on_app {
                 return Ok(None);
             }
             let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
@@ -236,11 +249,13 @@ mod tests {
         });
         let (state, receiver) = watch::channel(HostState::default());
         FakeHost {
-            transport: WebKitTransport::new(post, receiver),
+            transport: WebKitTransport::new(post, receiver, Pages::Teams),
             state,
             requests,
         }
     }
+
+    const TEAMS: &str = "https://teams.cloud.microsoft/v2/";
 
     fn ready(urls: &[(App, &str)]) -> HostState {
         HostState {
@@ -288,9 +303,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_view_off_the_app_has_no_tab() {
+        let host = fake_host();
+        let opens = |state: HostState| {
+            host.state.send_replace(state);
+            async {
+                host.transport
+                    .open(App::Teams, false)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        assert!(!opens(ready(&[])).await);
+        assert!(
+            !opens(ready(&[(
+                App::Teams,
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            )]))
+            .await
+        );
+        assert!(
+            !opens(ready(&[(
+                App::Teams,
+                "https://idp.contoso.example/adfs/ls/"
+            )]))
+            .await
+        );
+        assert!(opens(ready(&[(App::Teams, TEAMS)])).await);
+        assert!(
+            opens(ready(&[(
+                App::Teams,
+                "https://teams.cloud.microsoft/robots.txt"
+            )]))
+            .await
+        );
+    }
+
+    #[tokio::test]
     async fn calls_reach_the_main_thread_and_answers_come_back() {
         let mut host = fake_host();
-        host.state.send_replace(ready(&[]));
+        host.state.send_replace(ready(&[(App::Teams, TEAMS)]));
         let (control, events) = host
             .transport
             .open(App::Teams, false)
@@ -326,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_with_events_subscribes_first() {
         let mut host = fake_host();
-        host.state.send_replace(ready(&[]));
+        host.state.send_replace(ready(&[(App::Teams, TEAMS)]));
         let (_control, events) = host
             .transport
             .open(App::Teams, true)
@@ -346,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn every_channel_gets_its_own_number() {
         let mut host = fake_host();
-        host.state.send_replace(ready(&[]));
+        host.state.send_replace(ready(&[(App::Teams, TEAMS)]));
         let mut channels = Vec::new();
         for _ in 0..2 {
             host.transport.open(App::Teams, true).await.unwrap();
