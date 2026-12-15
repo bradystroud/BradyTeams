@@ -370,7 +370,8 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
 }
 
 /// The browser the Teams session runs in. Changing it restarts the app, which stops the old
-/// browser on the way out and starts the new one.
+/// browser on the way out and starts the new one. On macOS Automatic is the built-in WebKit
+/// view (ADR 0043).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sign_in_browser_row() -> AnyElement {
     use std::sync::LazyLock;
@@ -384,13 +385,19 @@ fn sign_in_browser_row() -> AnyElement {
 
     let saved = SignInBrowser::load();
     let automatic_label = match AUTOMATIC.as_deref() {
+        _ if cfg!(target_os = "macos") => tr("settings.general.sign_in_browser_built_in"),
         Some(name) => format!(
             "{} ({name})",
             tr("settings.general.sign_in_browser_automatic")
         ),
         None => tr("settings.general.sign_in_browser_automatic"),
     };
-    let options = std::iter::once((SignInBrowser::Automatic, automatic_label)).chain(
+    let detail = if cfg!(target_os = "macos") {
+        tr("settings.general.sign_in_browser_detail_macos")
+    } else {
+        tr("settings.general.sign_in_browser_detail")
+    };
+    let options = std::iter::once((SignInBrowser::Automatic, automatic_label.clone())).chain(
         INSTALLED.iter().map(|browser| {
             (
                 SignInBrowser::Program(browser.path.clone()),
@@ -418,11 +425,11 @@ fn sign_in_browser_row() -> AnyElement {
             })
         })
         .collect();
-    let current_label =
-        current_label.unwrap_or_else(|| tr("settings.general.sign_in_browser_automatic"));
+    // A chosen browser that is no longer installed counts as Automatic.
+    let current_label = current_label.unwrap_or(automatic_label);
     control_row(
         tr("settings.general.sign_in_browser"),
-        tr("settings.general.sign_in_browser_detail"),
+        detail,
         select("settings-sign-in-browser", current_label, false, choices),
     )
     .into_any_element()

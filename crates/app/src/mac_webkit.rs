@@ -1,0 +1,230 @@
+//! The built-in WebKit view as the Teams session browser on macOS (ADR 0043). The page runs in
+//! the app's own `WKWebView`, in a window that shows only while Microsoft asks the user to sign
+//! in; the splash and banner follow it as they follow the managed Chrome window.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use app_base::account_context::TeamsContext;
+use session::App;
+use tokio::sync::watch;
+use webkit::{HostState, WebKitTransport};
+
+use super::{
+    BrowserHost, GUEST_RENEW_GAP, GUEST_SIGN_IN_MAX_TRIES, LoginLaunch, login_hint, unix_millis,
+};
+use crate::browser_sign_in::BrowserSignInState;
+
+impl BrowserHost {
+    pub(super) fn webkit(&self) -> Option<Arc<WebKitTransport>> {
+        self.0.webkit.get().cloned()
+    }
+
+    pub(super) fn start_webkit(&self, store: Arc<store::Store>) -> Arc<dyn session::Transport> {
+        let (account, context) = (&self.0.account, self.0.context);
+        let app = primary_app(context);
+        let typed_email = self.0.typed_email.clone();
+        let transport = webkit::start(webkit::HostConfig {
+            data_store: webkit::data_store_id(&account.scoped(context.webkit_store_name())),
+            apps: match context {
+                TeamsContext::Work => &App::ALL,
+                TeamsContext::Personal => &App::PERSONAL,
+            },
+            window_title: format!(
+                "{} - {}",
+                app_base::app_name(),
+                app_base::ui_locale::tr("auth.sign_in")
+            ),
+            load_start_pages: true,
+            show_window: true,
+            // Personal Teams Free has never run parked on macOS.
+            park: context == TeamsContext::Work,
+            rules: webkit::Rules::default(),
+            trusted_origin: webkit::trusted_binding_origin,
+            open_external: Arc::new(open_in_default_browser),
+            login_hint: Arc::new(move || login_hint(&|key: &str| store.meta(key), &typed_email)),
+            log: |line| app_base::diagnostics::record(line),
+        });
+        let _ = self.0.webkit.set(transport.clone());
+        self.publish_sign_in(BrowserSignInState::Opening);
+        app_base::runtime::handle().spawn(self.clone().follow_webkit(transport.state(), app));
+        transport
+    }
+
+    /// Publishes the window's state to the splash and banner for as long as the view runs.
+    async fn follow_webkit(self, mut state: watch::Receiver<HostState>, app: App) {
+        let mut previous = HostState::default();
+        let mut shown_host = None;
+        loop {
+            let current = state.borrow_and_update().clone();
+            if let Some(sign_in) = sign_in_change(&previous, &current, app) {
+                if sign_in == BrowserSignInState::Finishing {
+                    self.webkit_sign_in_finished();
+                }
+                self.publish_sign_in(sign_in);
+            }
+            self.publish_sign_in_host(&mut shown_host, current.sign_in_host(app));
+            previous = current;
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn webkit_sign_in_finished(&self) {
+        if self.guest_sign_in_tenant().is_some()
+            && let Ok(mut slot) = self.0.guest_signed_in_at.lock()
+        {
+            *slot = Some(std::time::Instant::now());
+        }
+        self.set_guest_sign_in_tenant(None);
+        self.set_guest_sign_in_since(None);
+        self.set_login_launch(LoginLaunch::Idle);
+        self.trigger_live_retry();
+    }
+
+    /// Opens the guest org's Teams in the view, which shows its sign-in (e.g. MFA) in the window:
+    /// as with Chrome, a limited number of times per run. `false` when used up.
+    pub(super) fn webkit_guest_sign_in(&self, webkit: &WebKitTransport, tenant_id: &str) -> bool {
+        let Some(url) = browser::tenant_start_url(tenant_id) else {
+            return false;
+        };
+        if webkit.state().borrow().window_visible {
+            return true;
+        }
+        let renew = self
+            .0
+            .guest_signed_in_at
+            .lock()
+            .ok()
+            .is_some_and(|mut slot| {
+                slot.take_if(|signed_in| signed_in.elapsed() >= GUEST_RENEW_GAP)
+                    .is_some()
+            });
+        let tries = &self.0.guest_sign_in_tries;
+        if renew {
+            tries.store(0, Ordering::SeqCst);
+        }
+        let tried = tries.load(Ordering::SeqCst);
+        if tried >= GUEST_SIGN_IN_MAX_TRIES {
+            return false;
+        }
+        tries.store(tried + 1, Ordering::SeqCst);
+        self.set_guest_sign_in_tenant(Some(tenant_id.to_owned()));
+        self.set_guest_sign_in_since(Some(unix_millis()));
+        webkit.sign_in_at(url);
+        true
+    }
+}
+
+fn primary_app(context: TeamsContext) -> App {
+    match context {
+        TeamsContext::Work => App::Teams,
+        TeamsContext::Personal => App::Personal,
+    }
+}
+
+/// The view's links out of the sign-in are web pages only (`webkit::Rules`), which `open`
+/// hands to the default browser.
+fn open_in_default_browser(url: &str) {
+    if let Err(error) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+        app_base::diagnostics::record(format!("sign-in window: cannot open a link: {error}"));
+    }
+}
+
+/// What the splash and banner show when the view's state changes: the window open is a sign-in
+/// awaited; closing on Teams finishes it, closing anywhere else leaves the sign-in to the
+/// banner's button.
+fn sign_in_change(
+    previous: &HostState,
+    current: &HostState,
+    app: App,
+) -> Option<BrowserSignInState> {
+    if !current.ready {
+        return current
+            .failure
+            .as_ref()
+            .filter(|reason| previous.failure.as_ref() != Some(*reason))
+            .map(|reason| BrowserSignInState::Failed(reason.clone()));
+    }
+    match (previous.window_visible, current.window_visible) {
+        (false, true) => Some(BrowserSignInState::AwaitingSignIn),
+        (true, false) => {
+            let on_teams = current
+                .urls
+                .get(&app)
+                .is_some_and(|url| app.is_app_url(url));
+            Some(if on_teams {
+                BrowserSignInState::Finishing
+            } else {
+                BrowserSignInState::Idle
+            })
+        }
+        (false, false) if !previous.ready => Some(BrowserSignInState::Idle),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(ready: bool, visible: bool, url: &str) -> HostState {
+        HostState {
+            ready,
+            failure: None,
+            urls: [(App::Teams, url.to_owned())].into_iter().collect(),
+            window_visible: visible,
+        }
+    }
+
+    const TEAMS: &str = "https://teams.cloud.microsoft/";
+    const LOGIN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+
+    #[test]
+    fn a_view_that_starts_without_a_sign_in_leaves_the_splash_alone() {
+        let starting = HostState::default();
+        assert_eq!(
+            sign_in_change(&starting, &state(true, false, TEAMS), App::Teams),
+            Some(BrowserSignInState::Idle)
+        );
+        assert_eq!(
+            sign_in_change(
+                &state(true, false, TEAMS),
+                &state(true, false, LOGIN),
+                App::Teams
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_window_open_awaits_the_sign_in_and_closing_on_teams_finishes_it() {
+        let shown = state(true, true, LOGIN);
+        assert_eq!(
+            sign_in_change(&state(true, false, LOGIN), &shown, App::Teams),
+            Some(BrowserSignInState::AwaitingSignIn)
+        );
+        assert_eq!(
+            sign_in_change(&shown, &state(true, false, TEAMS), App::Teams),
+            Some(BrowserSignInState::Finishing)
+        );
+        assert_eq!(
+            sign_in_change(&shown, &state(true, false, LOGIN), App::Teams),
+            Some(BrowserSignInState::Idle)
+        );
+    }
+
+    #[test]
+    fn a_view_that_cannot_start_fails_once() {
+        let failed = HostState {
+            failure: Some("no data store".into()),
+            ..HostState::default()
+        };
+        assert_eq!(
+            sign_in_change(&HostState::default(), &failed, App::Teams),
+            Some(BrowserSignInState::Failed("no data store".into()))
+        );
+        assert_eq!(sign_in_change(&failed, &failed, App::Teams), None);
+    }
+}
