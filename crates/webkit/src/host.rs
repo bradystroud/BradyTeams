@@ -453,7 +453,13 @@ fn handle(request: UiRequest) {
         UiRequest::Close { channel } => host.close_channel(channel),
         UiRequest::Wake { app } => {
             let url = host.current_url(app);
-            let actions = host.flow.borrow_mut().wake(app, &url, Instant::now());
+            let loading = host
+                .view(app)
+                .is_some_and(|view| unsafe { view.web_view.isLoading() });
+            let actions = host
+                .flow
+                .borrow_mut()
+                .wake(app, &url, loading, Instant::now());
             host.apply(actions);
         }
         UiRequest::Hold { app, held } => host.flow.borrow_mut().gate().hold(app, held),

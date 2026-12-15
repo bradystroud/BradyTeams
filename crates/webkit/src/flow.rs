@@ -248,8 +248,8 @@ impl Flow {
     }
 
     /// The session needs a working app page: reload or load the app, unless a sign-in is under
-    /// way or the page only just loaded.
-    pub(crate) fn wake(&mut self, app: App, url: &str, now: Instant) -> Vec<Action> {
+    /// way or the page only just loaded. `loading` is the view loading a page right now.
+    pub(crate) fn wake(&mut self, app: App, url: &str, loading: bool, now: Instant) -> Vec<Action> {
         if self.pages.is_sign_in_page(app, url) {
             if self.visible || self.closed_by_user {
                 return Vec::new();
@@ -257,7 +257,13 @@ impl Flow {
             return vec![self.show_later(app)];
         }
         if self.before_first_page.contains(&app) {
-            return Vec::new();
+            // A first load that was cancelled (a -999 or a policy change) is not retried by
+            // anything else.
+            return if loading {
+                Vec::new()
+            } else {
+                vec![Action::Load(app, self.start(app, url))]
+            };
         }
         if self.pages.is_running_app(app, url) {
             let settling = self
@@ -486,14 +492,14 @@ mod tests {
         let now = Instant::now();
         let mut flow = running(now);
         flow.commit(App::Teams, LOGIN, now);
-        let actions = flow.wake(App::Teams, LOGIN, now);
+        let actions = flow.wake(App::Teams, LOGIN, false, now);
         assert!(!actions.contains(&Action::Show(App::Teams)), "{actions:?}");
         let generation = shown_later(&actions).expect("a later show");
         assert_eq!(
             flow.show_due(App::Teams, generation, LOGIN),
             [Action::Show(App::Teams)]
         );
-        assert!(flow.wake(App::Teams, LOGIN, now).is_empty());
+        assert!(flow.wake(App::Teams, LOGIN, false, now).is_empty());
     }
 
     #[test]
@@ -501,19 +507,36 @@ mod tests {
         let now = Instant::now();
         let mut flow = running(now);
         assert!(
-            flow.wake(App::Teams, TEAMS, now + Duration::from_secs(2))
+            flow.wake(App::Teams, TEAMS, false, now + Duration::from_secs(2))
                 .is_empty()
         );
         assert_eq!(
-            flow.wake(App::Teams, TEAMS, now + SETTLE_TIME),
+            flow.wake(App::Teams, TEAMS, false, now + SETTLE_TIME),
             [Action::Reload(App::Teams)]
         );
         assert_eq!(
-            flow.wake(App::Teams, PARK, now + Duration::from_secs(1)),
+            flow.wake(App::Teams, PARK, false, now + Duration::from_secs(1)),
             [Action::Load(App::Teams, Destination::Start { mcas: false })]
         );
         let mut starting = Flow::new(Pages::Teams, &App::ALL, true, true, None);
-        assert!(starting.wake(App::Teams, "", now).is_empty());
+        assert!(starting.wake(App::Teams, "", true, now).is_empty());
+    }
+
+    #[test]
+    fn a_wake_before_the_first_page_loads_it_when_nothing_loads() {
+        // The first load was cancelled; nothing else tries again.
+        let now = Instant::now();
+        let mut flow = flow();
+        assert_eq!(
+            flow.wake(App::Teams, "", false, now),
+            [Action::Load(App::Teams, Destination::Start { mcas: false })]
+        );
+        flow.sign_in_at(GUEST);
+        assert_eq!(
+            flow.wake(App::Teams, "", false, now),
+            [Action::Load(App::Teams, Destination::Guest(GUEST.into()))]
+        );
+        assert!(flow.wake(App::Teams, "", true, now).is_empty());
     }
 
     #[test]
@@ -526,7 +549,7 @@ mod tests {
         let generation = shown_later(&flow.commit(App::Teams, LOGIN, now)).unwrap();
         assert!(flow.show_due(App::Teams, generation, LOGIN).is_empty());
         assert!(flow.show_sign_in(false, LOGIN).is_empty());
-        assert!(flow.wake(App::Teams, LOGIN, now).is_empty());
+        assert!(flow.wake(App::Teams, LOGIN, false, now).is_empty());
         assert_eq!(flow.show_sign_in(true, LOGIN), [Action::Show(App::Teams)]);
         flow.closed_by_user();
         assert_eq!(flow.signed_in(TEAMS), [Action::Hide]);
