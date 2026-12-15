@@ -40,9 +40,13 @@ resvg = { version = "0.46", default-features = false, features = ["text"] }
 rodio = { version = "0.22", default-features = false, features = ["playback", "mp3"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"

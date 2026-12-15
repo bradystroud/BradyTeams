@@ -16,6 +16,13 @@ mod linux_sound;
 mod linux_tray;
 #[cfg(target_os = "macos")]
 mod macos_audio_device;
+#[cfg(target_os = "macos")]
+mod macos_notifications;
+#[cfg(target_os = "macos")]
+pub use macos_notifications::{
+    MAC_OPEN_ACTION, MacAccess, MacAction, MacCategory, MacEvent, MacNotification,
+    MacNotifications, bundle_identifier,
+};
 #[cfg(not(windows))]
 mod stub;
 #[cfg(target_os = "linux")]
