@@ -12,13 +12,11 @@ static PUBLIC_KEYS: OnceLock<Vec<[u8; PUBLIC_KEY_BYTES]>> = OnceLock::new();
 
 /// Takes comma-separated keys so a reserve key can sign when the main key is lost.
 /// A malformed key still makes signatures required, so every update is refused instead of accepted.
+/// It leaves no key at all: a placeholder such as all zeroes is a weak Ed25519 key that
+/// signatures can be forged for.
 pub fn set_public_keys(encoded: &str) -> Result<(), String> {
     let decoded = decode_public_keys(encoded);
-    let _ = PUBLIC_KEYS.set(
-        decoded
-            .clone()
-            .unwrap_or_else(|_| vec![[0; PUBLIC_KEY_BYTES]]),
-    );
+    let _ = PUBLIC_KEYS.set(decoded.clone().unwrap_or_default());
     decoded.map(|_| ())
 }
 
@@ -115,6 +113,14 @@ mod tests {
         std::fs::remove_file(signature_path(&file)).unwrap();
         assert!(verify_file_with_keys(&file, &[[1; 32]]).is_err());
         assert!(!crate::updater::self_update_allowed());
+    }
+
+    #[test]
+    fn without_a_usable_key_nothing_verifies() {
+        assert!(decode_public_keys("not a key").is_err());
+        let pair = key_pair();
+        let signature = STANDARD.encode(pair.sign(b"MZ release").as_ref());
+        assert!(verify_with_any(&[], b"MZ release", &signature).is_err());
     }
 
     #[test]
