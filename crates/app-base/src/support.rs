@@ -9,7 +9,7 @@ pub const CALL_DUMPS_DIR: &str = "call-dumps";
 pub const CRASH_LOG_FILE: &str = "crash.log";
 
 /// Upstream tracker — fork mirror has Issues disabled.
-pub const GITHUB_ISSUES_NEW: &str = "https://github.com/danieldaeschle/rusty-teams/issues/new";
+pub const GITHUB_ISSUES_NEW: &str = "https://github.com/bradystroud/BradyTeams/issues/new";
 
 /// Runtime facts for Help, `client.md`, clipboard, and issue drafts. English keys only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +389,7 @@ pub fn install_panic_diagnostics_hook() {
 }
 
 pub fn readme_text() -> &'static str {
-    "Attach the files in this folder to a GitHub issue on danieldaeschle/rusty-teams.\n\
+    "Attach the files in this folder to a GitHub issue on bradystroud/BradyTeams.\n\
      The app store, cookies, and tokens are not included.\n"
 }
 

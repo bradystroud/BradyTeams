@@ -19,7 +19,7 @@ use crate::updater::UpdatePaths;
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RELEASES_URL: &str =
-    "https://api.github.com/repos/danieldaeschle/rusty-teams/releases?per_page=10";
+    "https://api.github.com/repos/bradystroud/BradyTeams/releases?per_page=10";
 /// The release asset this platform installs, and the magic bytes it must start with.
 #[cfg(test)]
 fn asset_suffix_for(os: &str, arch: &str) -> &'static str {
@@ -135,7 +135,7 @@ pub fn is_newer(tag: &str, running_tag: &str) -> bool {
     )
 }
 
-const RELEASE_PAGE: &str = "https://github.com/danieldaeschle/rusty-teams/releases/tag/";
+const RELEASE_PAGE: &str = "https://github.com/bradystroud/BradyTeams/releases/tag/";
 
 /// The GitHub page for one tag. Installs that must not replace themselves open this.
 pub fn release_page_url(tag: &str) -> String {
@@ -502,7 +502,7 @@ mod tests {
     fn the_release_page_is_the_tag_url() {
         assert_eq!(
             release_page_url("v0.5.0"),
-            "https://github.com/danieldaeschle/rusty-teams/releases/tag/v0.5.0"
+            "https://github.com/bradystroud/BradyTeams/releases/tag/v0.5.0"
         );
     }
 

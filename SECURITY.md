@@ -2,7 +2,7 @@
 
 ## Report a vulnerability
 
-Report it privately: [Security > Report a vulnerability](https://github.com/danieldaeschle/rusty-teams/security/advisories/new).
+Report it privately: [Security > Report a vulnerability](https://github.com/bradystroud/BradyTeams/security/advisories/new).
 
 Do not open a public issue or pull request for it before a fix is released.
 
