@@ -132,6 +132,11 @@ impl TabControl {
         self.evaluate_within(expression, EVALUATE_TIMEOUT).await
     }
 
+    /// Both handles talk to the same tab connection.
+    pub fn is_same(&self, other: &TabControl) -> bool {
+        self.commands.same_channel(&other.commands)
+    }
+
     pub async fn evaluate_within(&self, expression: &str, timeout: Duration) -> Result<Value> {
         let params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true});
         let result = tokio::time::timeout(timeout, self.call("Runtime.evaluate", params))

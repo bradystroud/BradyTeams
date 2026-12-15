@@ -24,6 +24,7 @@ pub(crate) static FETCH_SCRIPT: LazyLock<String> =
 pub(crate) const NOT_GRANTED_PREFIX: &str = "the app is not granted";
 const MAX_DOWNLOAD_BYTES: u64 = 60 * 1024 * 1024;
 const DEFAULT_CONCURRENCY: usize = 6;
+const UNAUTHORIZED_RELOAD_GAP: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -96,6 +97,8 @@ pub struct Session {
     force_refresh: Arc<AtomicUsize>,
     /// Scope -> end of the cooldown after a token wait that found nothing.
     no_token_until: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Scope -> when a 401 last reloaded the pages for a new token.
+    unauthorized_reloads: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     /// Scope -> lock held by the one caller that reloads and waits for its token.
     token_waits: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     native: Option<Arc<NativeHttp>>,
@@ -133,6 +136,7 @@ impl Session {
             tabs,
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
+            unauthorized_reloads: Arc::default(),
             token_waits: Arc::default(),
         })
     }
@@ -147,7 +151,7 @@ impl Session {
     }
 
     /// Opens independent command connections to the same signed-in pages, on first use.
-    /// Clones of the returned session share its queue and still serialize with each other.
+    /// Clones of the returned session share these connections.
     pub fn with_independent_page_queue(&self) -> Session {
         Session {
             tabs: Self::page_connections(),
@@ -162,6 +166,7 @@ impl Session {
             native: native_http(&self.config),
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
+            unauthorized_reloads: Arc::default(),
             token_waits: Arc::default(),
             tenant: Some(tenant_id.to_ascii_lowercase().into()),
             ..self.clone()
@@ -259,8 +264,9 @@ impl Session {
                 trace.finish(&statuses, path == Path::Page);
                 trace.set_phase(Phase::RetryWait);
             }
-            let unauthorized_first_try =
-                attempt == 0 && answers.iter().any(|answer| answer.status == 401);
+            let unauthorized_first_try = attempt == 0
+                && answers.iter().any(|answer| answer.status == 401)
+                && self.may_reload_for_unauthorized(scope);
             if unauthorized_first_try {
                 // A CAE-revoked token stays unexpired in the app cache, so only a refresh-token grant replaces it.
                 forced.arm();
@@ -278,7 +284,8 @@ impl Session {
             let mut throttled_any = false;
             for (&index, answer) in pending.iter().zip(answers) {
                 throttled_any |= answer.status == 429;
-                let throttled = answer.status == 429 || (attempt == 0 && answer.status == 401);
+                let throttled =
+                    answer.status == 429 || (unauthorized_first_try && answer.status == 401);
                 results[index] = Some(answer);
                 if throttled {
                     retry.push(index);
@@ -317,6 +324,23 @@ impl Session {
             cancellation.done();
         }
         Ok(results.into_iter().flatten().collect())
+    }
+
+    /// A 401 may reload the pages for a new token once per scope in [`UNAUTHORIZED_RELOAD_GAP`].
+    /// A request the service refuses on every try, e.g. for a permission the account lacks,
+    /// would otherwise reload the pages each time and end every page request in progress.
+    fn may_reload_for_unauthorized(&self, scope: &Scope) -> bool {
+        let now = Instant::now();
+        let mut reloads = self.unauthorized_reloads.lock().unwrap();
+        let key = scope.to_string();
+        if reloads
+            .get(&key)
+            .is_some_and(|last| now.duration_since(*last) < UNAUTHORIZED_RELOAD_GAP)
+        {
+            return false;
+        }
+        reloads.insert(key, now);
+        true
     }
 
     /// Keeps the app tab where it is until the guard drops, e.g. for the length of a call.
@@ -587,14 +611,18 @@ impl Session {
         expression: &str,
         extra: Duration,
     ) -> Result<Option<Value>> {
-        let mut slot = self.tabs[&app].lock().await;
-        if slot.is_none() {
-            let Some((control, _)) = self.transport.open(app, false).await? else {
-                return Ok(None);
-            };
-            *slot = Some(control);
-        }
-        let control = slot.as_ref().expect("connection set above");
+        // The lock covers only finding or opening the connection. The evaluation runs without it,
+        // so page requests of one app run side by side instead of one after another.
+        let control = {
+            let mut slot = self.tabs[&app].lock().await;
+            if slot.is_none() {
+                let Some((control, _)) = self.transport.open(app, false).await? else {
+                    return Ok(None);
+                };
+                *slot = Some(control);
+            }
+            slot.clone().expect("connection set above")
+        };
         let outcome = control
             .evaluate_within(expression, self.config.evaluate_timeout + extra)
             .await;
@@ -603,13 +631,21 @@ impl Session {
             // The tab left the app, e.g. for a sign-in page, and the script did not run: as with
             // no tab, the caller waits for the app instead of failing a write that never left.
             Err(Error::NoAppTab) => {
-                *slot = None;
+                self.forget_connection(app, &control).await;
                 Ok(None)
             }
             Err(error) => {
-                *slot = None;
+                self.forget_connection(app, &control).await;
                 Err(error)
             }
+        }
+    }
+
+    /// Drops `control` from the slot, unless another evaluation already replaced it.
+    async fn forget_connection(&self, app: App, control: &TabControl) {
+        let mut slot = self.tabs[&app].lock().await;
+        if slot.as_ref().is_some_and(|held| held.is_same(control)) {
+            *slot = None;
         }
     }
 
