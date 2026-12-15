@@ -14,6 +14,7 @@ use crate::config::{Config, Engine};
 use crate::error::BrowserError;
 use crate::http;
 use crate::launch::{LaunchRequest, Launcher, Owner, SystemLauncher};
+use crate::pipe_transport::PipeHost;
 use crate::targets::{self, APPS, App, LoginState, Mode, Tab, VersionInfo};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -96,6 +97,9 @@ struct Inner {
     mcas: AtomicBool,
     /// Set for a Firefox browser, which speaks WebDriver BiDi instead of CDP.
     bidi: Option<Bidi>,
+    /// Set for a Chromium started on a DevTools pipe: it has no debugging port, and none of
+    /// the port's ownership checks apply.
+    pipe: Option<PipeHost>,
     /// How long the Teams page has fresh tokens but none for IC3, for the sign-in fallback.
     other_wait: std::sync::Mutex<Option<crate::sign_in_ready::OtherWait>>,
     /// The port's owner, kept while the port answers; this profile's browser only while its
@@ -244,10 +248,12 @@ impl Browser {
         apps: &'static [App],
     ) -> Browser {
         let bidi = (config.engine == Engine::Firefox).then(|| Bidi::new(config.port));
+        let pipe = config.debug_pipe().then(PipeHost::default);
         let mcas = AtomicBool::new(mcas_marker(&config).exists());
         Browser {
             inner: Arc::new(Inner {
                 bidi,
+                pipe,
                 config,
                 launcher,
                 timeouts,
@@ -287,6 +293,52 @@ impl Browser {
         self.inner.bidi.as_ref()
     }
 
+    /// The Chromium this browser starts on a DevTools pipe; `None` for one on a debugging port.
+    pub(crate) fn pipe(&self) -> Option<&PipeHost> {
+        self.inner.pipe.as_ref()
+    }
+
+    /// One DevTools command on the page `tab_id` of a Chromium browser.
+    async fn page_call(
+        &self,
+        tab_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        if let Some(pipe) = &self.inner.pipe {
+            return pipe.page_call(tab_id, method, params, timeout).await;
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{tab_id}",
+            self.inner.config.port
+        );
+        cdp_call(&url, method, params, timeout).await
+    }
+
+    /// The `/json/list` answer of a Chromium browser.
+    async fn list_body(&self) -> Result<Vec<u8>, BrowserError> {
+        if let Some(pipe) = &self.inner.pipe {
+            return pipe.list_body(HTTP_TIMEOUT).await;
+        }
+        let response =
+            http::request(self.inner.config.port, "GET", "/json/list", HTTP_TIMEOUT).await?;
+        Ok(response.body)
+    }
+
+    /// Closes the tab `id` of a Chromium browser.
+    async fn close_target(&self, id: &str) -> Result<(), BrowserError> {
+        if let Some(pipe) = &self.inner.pipe {
+            let params = json!({ "targetId": id });
+            let closed = pipe.call("Target.closeTarget", params, HTTP_TIMEOUT);
+            return closed.await.map(drop);
+        }
+        let path = format!("/json/close/{id}");
+        http::request(self.inner.config.port, "GET", &path, HTTP_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
     pub async fn status(&self) -> Result<Status, BrowserError> {
         if !self.is_running().await {
             return Ok(Status {
@@ -316,12 +368,11 @@ impl Browser {
         if let Some(bidi) = &self.inner.bidi {
             return bidi.started_on_teams(candidates.iter().map(|tab| tab.id.as_str()));
         }
-        let port = self.inner.config.port;
         let answers =
             futures_util::future::join_all(candidates.into_iter().map(|tab| async move {
-                let url = format!("ws://127.0.0.1:{port}/devtools/page/{}", tab.id);
-                let history =
-                    cdp_call(&url, "Page.getNavigationHistory", json!({}), CDP_TIMEOUT).await;
+                let history = self
+                    .page_call(&tab.id, "Page.getNavigationHistory", json!({}), CDP_TIMEOUT)
+                    .await;
                 history
                     .is_ok_and(|history| targets::started_on_teams(&history))
                     .then(|| tab.id.clone())
@@ -331,6 +382,9 @@ impl Browser {
     }
 
     pub async fn is_running(&self) -> bool {
+        if let Some(pipe) = &self.inner.pipe {
+            return pipe.is_running();
+        }
         let running = if self.inner.bidi.is_none() {
             self.version().await.is_some()
         } else {
@@ -359,12 +413,14 @@ impl Browser {
                 _ => RendererState::Hung,
             };
         }
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{}",
-            self.inner.config.port, tab.id
-        );
         let params = json!({ "expression": "1+1" });
-        match cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe).await {
+        let probe = self.page_call(
+            &tab.id,
+            "Runtime.evaluate",
+            params,
+            self.inner.timeouts.probe,
+        );
+        match probe.await {
             Ok(_) => RendererState::Ok,
             Err(_) => RendererState::Hung,
         }
@@ -384,9 +440,7 @@ impl Browser {
         let tabs = if let Some(bidi) = &self.inner.bidi {
             bidi.tabs().await?
         } else {
-            let response =
-                http::request(self.inner.config.port, "GET", "/json/list", HTTP_TIMEOUT).await?;
-            targets::parse_tabs(&response.body)?
+            targets::parse_tabs(&self.list_body().await?)?
         };
         self.note_mcas(&tabs);
         Ok(tabs)
@@ -465,12 +519,8 @@ impl Browser {
                 .await
                 .map_err(|_| BrowserError::Cdp("browsingContext.navigate timed out".into()))?;
         }
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{}",
-            self.inner.config.port, tab.id
-        );
-        cdp_call(
-            &url,
+        self.page_call(
+            &tab.id,
             "Page.navigate",
             json!({ "url": app.start_url(self.behind_mcas()) }),
             CDP_TIMEOUT,
@@ -506,16 +556,17 @@ impl Browser {
             );
             return matches!(evaluate.await, Ok(Ok(Value::Bool(true))));
         }
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{}",
-            self.inner.config.port, tab.id
-        );
         let params = json!({ "expression": expression, "returnByValue": true });
-        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
-            .await
-            .ok()
-            .and_then(|value| value.pointer("/result/value")?.as_bool())
-            .unwrap_or(false)
+        self.page_call(
+            &tab.id,
+            "Runtime.evaluate",
+            params,
+            self.inner.timeouts.probe,
+        )
+        .await
+        .ok()
+        .and_then(|value| value.pointer("/result/value")?.as_bool())
+        .unwrap_or(false)
     }
 
     /// True when the app tab is signed in. For Work: the Teams page holds a still-valid access
@@ -595,20 +646,21 @@ impl Browser {
                 _ => PageTokens::None,
             };
         }
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{}",
-            self.inner.config.port, tab.id
-        );
         let params = json!({
             "expression": expression,
             "returnByValue": true,
             "awaitPromise": true
         });
-        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
-            .await
-            .ok()
-            .and_then(|value| value.pointer("/result/value").cloned())
-            .map_or(PageTokens::None, |value| page_tokens(&value))
+        self.page_call(
+            &tab.id,
+            "Runtime.evaluate",
+            params,
+            self.inner.timeouts.probe,
+        )
+        .await
+        .ok()
+        .and_then(|value| value.pointer("/result/value").cloned())
+        .map_or(PageTokens::None, |value| page_tokens(&value))
     }
 
     async fn teams_page_flag(&self, expression: &str) -> bool {
@@ -631,16 +683,18 @@ impl Browser {
                 _ => return false,
             }
         } else {
-            let url = format!(
-                "ws://127.0.0.1:{}/devtools/page/{}",
-                self.inner.config.port, tab.id
-            );
             let params = json!({
                 "expression": expression,
                 "returnByValue": true,
                 "awaitPromise": true
             });
-            let Some(value) = cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
+            let Some(value) = self
+                .page_call(
+                    &tab.id,
+                    "Runtime.evaluate",
+                    params,
+                    self.inner.timeouts.probe,
+                )
                 .await
                 .ok()
                 .and_then(|value| value.pointer("/result/value").cloned())
@@ -661,18 +715,12 @@ impl Browser {
         if self.port_taken().await {
             return 0;
         }
-        let Ok(response) =
-            http::request(self.inner.config.port, "GET", "/json/list", HTTP_TIMEOUT).await
-        else {
+        let Ok(body) = self.list_body().await else {
             return 0;
         };
         let mut closed = 0;
-        for id in targets::tenant_login_tab_ids(&response.body, tenants) {
-            let path = format!("/json/close/{id}");
-            if http::request(self.inner.config.port, "GET", &path, HTTP_TIMEOUT)
-                .await
-                .is_ok()
-            {
+        for id in targets::tenant_login_tab_ids(&body, tenants) {
+            if self.close_target(&id).await.is_ok() {
                 closed += 1;
             }
         }
@@ -690,20 +738,21 @@ impl Browser {
             );
             return matches!(evaluate.await, Ok(Ok(Value::Bool(true))));
         }
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{}",
-            self.inner.config.port, tab.id
-        );
         let params = json!({
             "expression": expression,
             "returnByValue": true,
             "awaitPromise": true
         });
-        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
-            .await
-            .ok()
-            .and_then(|value| value.pointer("/result/value")?.as_bool())
-            .unwrap_or(false)
+        self.page_call(
+            &tab.id,
+            "Runtime.evaluate",
+            params,
+            self.inner.timeouts.probe,
+        )
+        .await
+        .ok()
+        .and_then(|value| value.pointer("/result/value")?.as_bool())
+        .unwrap_or(false)
     }
 
     pub async fn login_window(&self) -> Result<(), BrowserError> {
@@ -849,21 +898,25 @@ impl Browser {
             }
             return Ok(());
         }
-        let info = self
-            .version()
-            .await
-            .ok_or_else(|| BrowserError::NoBrowser(self.inner.config.port.to_string()))?;
-        let result = cdp_call(
-            &info.websocket_url,
-            "Target.getTargets",
-            json!({}),
-            CDP_TIMEOUT,
-        )
-        .await?;
+        let result = if let Some(pipe) = &self.inner.pipe {
+            pipe.call("Target.getTargets", json!({}), CDP_TIMEOUT)
+                .await?
+        } else {
+            let info = self
+                .version()
+                .await
+                .ok_or_else(|| BrowserError::NoBrowser(self.inner.config.port.to_string()))?;
+            cdp_call(
+                &info.websocket_url,
+                "Target.getTargets",
+                json!({}),
+                CDP_TIMEOUT,
+            )
+            .await?
+        };
         let attached = targets::attached_target_ids(&result);
         for id in targets::closable_tab_ids(&tabs, self.inner.apps, &attached) {
-            let path = format!("/json/close/{id}");
-            http::request(self.inner.config.port, "GET", &path, HTTP_TIMEOUT).await?;
+            self.close_target(&id).await?;
         }
         Ok(())
     }
@@ -877,6 +930,14 @@ impl Browser {
             return tokio::time::timeout(OPEN_TAB_TIMEOUT, bidi.open_tab(url))
                 .await
                 .map_err(|_| BrowserError::Cdp("opening the app tab timed out".into()))?;
+        }
+        if let Some(pipe) = &self.inner.pipe {
+            let created = pipe.call(
+                "Target.createTarget",
+                json!({ "url": url }),
+                OPEN_TAB_TIMEOUT,
+            );
+            return created.await.map(drop);
         }
         let path = format!("/json/new?{url}");
         let response =
@@ -901,12 +962,16 @@ impl Browser {
         start_urls: Vec<String>,
     ) -> Result<(), BrowserError> {
         let config = &self.inner.config;
-        tokio::time::sleep(self.jitter()).await;
-        if self.is_running().await {
-            if self.port_taken().await {
-                return Err(BrowserError::PortTaken(config.port));
+        // No other process can have started a browser on this one's pipe, so there is no
+        // launch to wait out and no listener to find first.
+        if self.inner.pipe.is_none() {
+            tokio::time::sleep(self.jitter()).await;
+            if self.is_running().await {
+                if self.port_taken().await {
+                    return Err(BrowserError::PortTaken(config.port));
+                }
+                return Err(BrowserError::PortBusy(config.port));
             }
-            return Err(BrowserError::PortBusy(config.port));
         }
         let hint = self.inner.login_hint.get().and_then(|hint| hint());
         let request = LaunchRequest {
@@ -914,7 +979,10 @@ impl Browser {
             start_urls: with_login_hint(start_urls, hint.as_deref()),
         };
         self.forget_owner();
-        self.inner.launcher.spawn(&request)?;
+        match &self.inner.pipe {
+            Some(pipe) => self.spawn_piped(pipe, &request).await?,
+            None => self.inner.launcher.spawn(&request)?,
+        }
         self.inner.launches.send_modify(|launches| *launches += 1);
         let mode = if headless {
             Mode::Headless
@@ -984,8 +1052,55 @@ impl Browser {
         !self.is_running().await
     }
 
+    /// Starts the browser on a pipe of its own. A browser left on the profile is stopped
+    /// first, never joined: it would take over the new start and answer on no pipe of ours.
+    async fn spawn_piped(
+        &self,
+        pipe: &PipeHost,
+        request: &LaunchRequest,
+    ) -> Result<(), BrowserError> {
+        self.stop_piped(pipe).await?;
+        pipe.started(self.inner.launcher.spawn_piped(request)?);
+        Ok(())
+    }
+
+    /// Stops the browser on the pipe and any other still running on its profile. The app
+    /// owns these processes, so one that does not quit when asked is killed.
+    async fn stop_piped(&self, pipe: &PipeHost) -> Result<(), BrowserError> {
+        if let Some(mut running) = pipe.take() {
+            let budget = self.inner.timeouts.msal_key;
+            let keep = keep_msal_cache_key_on_pipe(&running.pipe);
+            if tokio::time::timeout(budget, keep).await.is_err() {
+                log::warn!("MSAL cache key not kept within the {budget:?} stop budget");
+            }
+            let closing = running
+                .pipe
+                .dispatch(None, "Browser.close", json!({}), Box::new(|_| {}));
+            if closing.is_some() && !running.exited_within(self.inner.timeouts.stop).await {
+                log::warn!("the browser did not quit when asked");
+            }
+            running.pipe.close();
+        }
+        let launcher = self.inner.launcher.clone();
+        tokio::task::spawn_blocking(move || launcher.stop_profile_browsers())
+            .await
+            .map_err(|error| BrowserError::Cdp(error.to_string()))?
+    }
+
     async fn wait_until_running(&self) -> Result<(), BrowserError> {
         let timeouts = &self.inner.timeouts;
+        if let Some(pipe) = &self.inner.pipe {
+            let version = pipe.call("Browser.getVersion", json!({}), timeouts.start);
+            let answered = version.await.map(drop);
+            // A browser that does not answer must not count as running: the next start
+            // stops it and tries again.
+            if answered.is_err()
+                && let Some(silent) = pipe.take()
+            {
+                silent.pipe.close();
+            }
+            return answered;
+        }
         let deadline = tokio::time::Instant::now() + timeouts.start;
         while tokio::time::Instant::now() < deadline {
             // The owner is told only once the port answers; checked before, a listener that
@@ -1089,6 +1204,9 @@ impl Browser {
     /// True when another program answers on the port: it is never driven, adopted, closed or
     /// killed. A listener whose owner cannot be told is taken as this profile's browser.
     pub async fn port_taken(&self) -> bool {
+        if self.inner.pipe.is_some() {
+            return false;
+        }
         let port = self.inner.config.port;
         if !crate::launch::answers(port).await {
             self.forget_owner();
@@ -1119,6 +1237,9 @@ impl Browser {
     }
 
     async fn stop_locked(&self, kill_fallback: bool) -> Result<(), BrowserError> {
+        if let Some(pipe) = &self.inner.pipe {
+            return self.stop_piped(pipe).await;
+        }
         self.forget_owner();
         if !self.is_running().await || self.port_taken().await {
             return Ok(());
@@ -1206,6 +1327,26 @@ async fn keep_msal_cache_key(websocket_url: &str) {
         cdp_call(websocket_url, "Storage.setCookies", params, CDP_TIMEOUT)
             .await
             .map(|_| ())
+    }
+    .await;
+    if let Err(error) = outcome {
+        log::warn!("MSAL cache key not kept across the restart: {error}");
+    }
+}
+
+/// [`keep_msal_cache_key`] for a browser on a DevTools pipe.
+async fn keep_msal_cache_key_on_pipe(pipe: &crate::cdp_pipe::CdpPipe) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let outcome = async {
+        let cookies = pipe.call(None, "Storage.getCookies", json!({})).await?;
+        let Some(params) = session::msal_key::persisted_key_cookies(&cookies, now_secs) else {
+            return Ok(());
+        };
+        pipe.call(None, "Storage.setCookies", params)
+            .await
+            .map(drop)
     }
     .await;
     if let Err(error) = outcome {

@@ -467,8 +467,9 @@ impl BrowserHost {
             }
             Err(error) => {
                 log::warn!("Could not detect Chrome/Chromium on system: {error}");
-                self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
-                return Arc::new(session::CdpTransport::new(&endpoint(candidates[0])));
+                let reason = describe_browser_error(&error);
+                self.publish_sign_in(BrowserSignInState::Failed(reason.clone()));
+                return Arc::new(NoBrowser { reason });
             }
         };
         let endpoint = &endpoint(browser.config().port);
@@ -799,6 +800,10 @@ fn with_own_port(
     config: browser::Config,
     candidates: &[u16],
 ) -> browser::Config {
+    // A browser on a DevTools pipe has no port to pick or to find a running browser on.
+    if config.debug_pipe() {
+        return config;
+    }
     let launcher = browser::SystemLauncher::new(config.clone());
     let fallbacks = account.fallback_ports(browser::DEFAULT_PORT);
     let port = browser::own_port_with_fallbacks(&launcher, candidates, &fallbacks)
@@ -822,6 +827,43 @@ pub(crate) fn account_browser_config(
 
 fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
+}
+
+/// The transport when no sign-in browser is installed. The app drives only a browser it
+/// started itself, so it does not fall back to whatever listens on the default debugging port.
+struct NoBrowser {
+    reason: String,
+}
+
+impl NoBrowser {
+    fn error<T>(&self) -> session::Result<T> {
+        Err(session::Error::NoBrowser {
+            endpoint: "sign-in browser".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+}
+
+impl session::Transport for NoBrowser {
+    fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+        Box::pin(async move { self.error() })
+    }
+
+    fn open(
+        &self,
+        _app: session::App,
+        _with_events: bool,
+    ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+        Box::pin(async move { self.error() })
+    }
+
+    fn wake(&self, _app: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+        Box::pin(async move { self.error() })
+    }
+
+    fn diagnose(&self) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+        Box::pin(async move { self.error() })
+    }
 }
 
 struct LinuxTransport {

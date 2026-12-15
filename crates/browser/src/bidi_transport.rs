@@ -21,10 +21,14 @@ const ENDPOINT_NAME: &str = "WebDriver BiDi";
 
 static NEXT_CHANNEL: AtomicU64 = AtomicU64::new(1);
 
-/// The transport that fits the browser: BiDi for Firefox, the CDP endpoint otherwise.
+/// The transport that fits the browser: BiDi for Firefox, the DevTools pipe for a Chromium
+/// started on one, the CDP endpoint otherwise.
 pub fn session_transport(browser: &Browser, endpoint: &str) -> Arc<dyn Transport> {
-    match browser.bidi() {
-        Some(bidi) => Arc::new(BidiTransport::new(bidi.clone())),
+    if let Some(bidi) = browser.bidi() {
+        return Arc::new(BidiTransport::new(bidi.clone()));
+    }
+    match browser.pipe() {
+        Some(pipe) => Arc::new(crate::pipe_transport::PipeTransport::new(pipe.clone())),
         None => Arc::new(session::CdpTransport::new(endpoint)),
     }
 }

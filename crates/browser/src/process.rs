@@ -320,6 +320,48 @@ fn exited_by(pid: &str, deadline: Instant) -> Result<bool, BrowserError> {
     }
 }
 
+/// How long a browser left on the profile gets to quit after SIGTERM, and again after SIGKILL.
+const PROFILE_EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// The main processes of the Chromium browsers started on `profile`, from a
+/// `ps -axww -o pid=,command=` listing. Renderers and other helpers carry `--type=`.
+fn parse_profile_browser_pids(listing: &str, profile: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.trim_start().split_once(char::is_whitespace))
+        .filter(|(_, command)| {
+            command_runs_chromium_profile(command, profile) && !command.contains(" --type=")
+        })
+        .map(|(pid, _)| pid.to_owned())
+        .filter(|pid| pid.parse::<u32>().is_ok())
+        .collect()
+}
+
+/// Stops every Chromium still running on `profile`: SIGTERM, then SIGKILL. The app starts its
+/// Chromium on a DevTools pipe and never joins a running one. A browser left on the profile,
+/// by a run that was killed or by a version that used a debugging port, would swallow the
+/// next start and keep the old session.
+pub(crate) fn stop_profile_browsers(platform: Platform, profile: &str) -> Result<(), BrowserError> {
+    if !matches!(platform, Platform::Linux | Platform::Macos) {
+        return Ok(());
+    }
+    let listing = run("ps", &["-axww", "-o", "pid=,command="])?;
+    for pid in parse_profile_browser_pids(&listing, profile) {
+        log::info!("stopping a browser left on the profile (pid {pid})");
+        let now = Instant::now();
+        if stop_pid(platform, &pid, now, now + PROFILE_EXIT_WAIT).is_ok() {
+            continue;
+        }
+        kill_pid(platform, &pid)?;
+        if !exited_by(&pid, Instant::now() + PROFILE_EXIT_WAIT)? {
+            return Err(BrowserError::Cdp(format!(
+                "pid {pid} did not exit after SIGKILL"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn kill_listener(platform: Platform, port: u16) -> Result<(), BrowserError> {
     let pid = browser_listener_pid(platform, port)?;
     kill_pid(platform, &pid)
@@ -533,6 +575,26 @@ mod tests {
             "/app/chromium/chrome --remote-debugging-port=9222",
             profile
         ));
+    }
+
+    #[test]
+    fn only_the_main_process_of_a_browser_on_the_profile_is_stopped() {
+        let profile = "/Users/joe/Library/Application Support/RustyTeams/rusty-teams-chrome";
+        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let listing = format!(
+            "  501 {chrome} --remote-debugging-pipe --user-data-dir={profile} --no-first-run --headless=new\n\
+             \x20 502 {chrome} Helper (Renderer) --type=renderer --user-data-dir={profile} --lang=en\n\
+             \x20 503 {chrome} --remote-debugging-port=9222 --user-data-dir={profile}\n\
+             \x20 504 {chrome} --user-data-dir={profile}-work --no-first-run\n\
+             \x20 505 {chrome}\n\
+             \x20 506 /usr/bin/grep --user-data-dir={profile}x\n\
+             junk --user-data-dir={profile}\n"
+        );
+        assert_eq!(
+            parse_profile_browser_pids(&listing, profile),
+            ["501", "503"]
+        );
+        assert!(parse_profile_browser_pids("", profile).is_empty());
     }
 
     #[test]

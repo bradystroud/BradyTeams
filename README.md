@@ -137,7 +137,7 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
                                      | DevTools protocol (CDP)
 +------------------------------------v-------------------------------------+
 |  Hidden browser page on teams.cloud.microsoft, own profile               |
-|  webview: WebView2 (Windows)   or   browser: Chrome with a debug port    |
+|  webview: WebView2 (Windows)   or   browser: Chrome, debug pipe or port  |
 +------------------------------------|-------------------------------------+
                                      | HTTPS with the page's own MSAL tokens
                Graph  |  chat service (ic3)  |  presence  |  Trouter socket
@@ -147,6 +147,7 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
 <summary><b>Sign-in and tokens</b></summary>
 
 1. A hidden browser page loads Teams web with its own profile. On Windows this is WebView2, so single sign-on with the Windows account usually just works. On Linux, an identity broker on the session bus (Intune broker or Himmelblau) provides SSO, so device-based conditional access passes.
+   On macOS a Chromium browser takes its commands over a pipe that only the app holds (ADR 0041). On Linux, and with a Firefox-based browser on macOS, it listens on a debugging port on 127.0.0.1 that other programs on the machine can reach.
 2. If Teams asks for a login, the login window shows itself. Afterwards the page stays parked in the background.
 3. A small script (`crates/session/assets/fetch.js`) picks the matching token from the page's MSAL cache and refreshes it when needed.
 4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile: its MSAL cache is on disk and its cache-key cookie is kept for 90 days (`crates/session/src/msal_key.rs`). `TEAMS_PAGE_FETCH=1` sends everything through the page instead.

@@ -3,6 +3,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+
 use crate::config::{Config, Engine, Platform};
 use crate::error::BrowserError;
 
@@ -12,9 +15,32 @@ pub struct LaunchRequest {
     pub start_urls: Vec<String>,
 }
 
+/// A Chromium started with its DevTools on a pipe pair instead of a debugging port.
+pub struct PipedBrowser {
+    /// What the browser writes.
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+    /// What the browser reads. The browser quits when this end closes.
+    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Turns true once the browser process is gone.
+    pub exited: watch::Receiver<bool>,
+}
+
 pub trait Launcher: Send + Sync {
     fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError>;
     fn kill_listener(&self, port: u16) -> Result<(), BrowserError>;
+
+    /// Starts a Chromium that takes DevTools commands from this process only: it opens no
+    /// debugging port. Called on the runtime.
+    fn spawn_piped(&self, _request: &LaunchRequest) -> Result<PipedBrowser, BrowserError> {
+        Err(BrowserError::Cdp(
+            "a browser on a DevTools pipe cannot be started here".into(),
+        ))
+    }
+
+    /// Stops every browser still running on this profile and returns once they are gone.
+    fn stop_profile_browsers(&self) -> Result<(), BrowserError> {
+        Ok(())
+    }
 
     /// Lets the browser on `port` quit cleanly and returns once it is gone.
     fn terminate_listener(&self, port: u16) -> Result<(), BrowserError> {
@@ -99,6 +125,8 @@ pub(crate) async fn answers(port: u16) -> bool {
 }
 
 pub struct ArgumentSpec<'a> {
+    /// DevTools on the pipe the browser inherits; `port` is then unused.
+    pub pipe: bool,
     pub port: u16,
     pub profile: &'a str,
     pub headless: bool,
@@ -120,8 +148,13 @@ const HEADLESS_MEMORY_FLAGS: [&str; 10] = [
 ];
 
 pub fn chrome_arguments(spec: &ArgumentSpec) -> Vec<String> {
+    let debugging = if spec.pipe {
+        "--remote-debugging-pipe".to_owned()
+    } else {
+        format!("--remote-debugging-port={}", spec.port)
+    };
     let mut arguments = vec![
-        format!("--remote-debugging-port={}", spec.port),
+        debugging,
         format!("--user-data-dir={}", spec.profile),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -286,8 +319,9 @@ impl SystemLauncher {
     }
 }
 
-impl Launcher for SystemLauncher {
-    fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError> {
+impl SystemLauncher {
+    /// The browser's command line, not yet started. `pipe` is for Chromium only.
+    fn command(&self, request: &LaunchRequest, pipe: bool) -> Result<Command, BrowserError> {
         let executable = self.config.executable()?;
         let arguments = match self.config.engine {
             Engine::Chromium => {
@@ -296,6 +330,7 @@ impl Launcher for SystemLauncher {
                     chrome_major(self.config.platform, &executable),
                 );
                 chrome_arguments(&ArgumentSpec {
+                    pipe,
                     port: self.config.port,
                     profile: &self.config.profile,
                     headless: request.headless,
@@ -306,6 +341,7 @@ impl Launcher for SystemLauncher {
             Engine::Firefox => {
                 write_firefox_prefs(&self.config.profile)?;
                 firefox_arguments(&ArgumentSpec {
+                    pipe: false,
                     port: self.config.port,
                     profile: &self.config.profile,
                     headless: request.headless,
@@ -325,11 +361,40 @@ impl Launcher for SystemLauncher {
             command.current_dir("/mnt/c");
         }
         detach(&mut command);
-        let mut child = command.spawn()?;
+        Ok(command)
+    }
+}
+
+impl Launcher for SystemLauncher {
+    fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError> {
+        let mut child = self.command(request, false)?.spawn()?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn spawn_piped(&self, request: &LaunchRequest) -> Result<PipedBrowser, BrowserError> {
+        let mut command = self.command(request, true)?;
+        let pipes = debug_pipe::Pipes::new()?;
+        pipes.hand_to(&mut command);
+        let mut child = command.spawn()?;
+        let (reader, writer) = pipes.into_app_ends()?;
+        let (gone, exited) = watch::channel(false);
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            gone.send_replace(true);
+        });
+        Ok(PipedBrowser {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            exited,
+        })
+    }
+
+    fn stop_profile_browsers(&self) -> Result<(), BrowserError> {
+        crate::process::stop_profile_browsers(self.config.platform, &self.config.profile)
     }
 
     fn kill_listener(&self, port: u16) -> Result<(), BrowserError> {
@@ -364,6 +429,124 @@ impl Launcher for SystemLauncher {
             self.config.engine,
             &self.config.profile,
         )
+    }
+}
+
+#[cfg(unix)]
+mod debug_pipe {
+    //! The two pipes of `--remote-debugging-pipe`: Chromium reads commands on file descriptor
+    //! 3 and writes answers on 4.
+
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    use tokio::net::unix::pipe::{Receiver, Sender};
+
+    const BROWSER_READS: i32 = 3;
+    const BROWSER_WRITES: i32 = 4;
+
+    pub(super) struct Pipes {
+        app_reads: OwnedFd,
+        app_writes: OwnedFd,
+        browser_reads: OwnedFd,
+        browser_writes: OwnedFd,
+    }
+
+    /// A copy of `descriptor` numbered above the two the browser reads and writes on, so
+    /// moving one of them into place in the child cannot overwrite the other. Closes on exec.
+    fn clear_of_targets(descriptor: OwnedFd) -> io::Result<OwnedFd> {
+        // SAFETY: `descriptor` is open; F_DUPFD_CLOEXEC only makes a new descriptor for it.
+        let copy = unsafe {
+            libc::fcntl(
+                descriptor.as_raw_fd(),
+                libc::F_DUPFD_CLOEXEC,
+                BROWSER_WRITES + 1,
+            )
+        };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `copy` was just made and nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+
+    impl Pipes {
+        /// Every end closes on exec, so no other child of the app inherits one.
+        pub(super) fn new() -> io::Result<Pipes> {
+            let (browser_reads, app_writes) = io::pipe()?;
+            let (app_reads, browser_writes) = io::pipe()?;
+            Ok(Pipes {
+                app_reads: app_reads.into(),
+                app_writes: app_writes.into(),
+                browser_reads: clear_of_targets(browser_reads.into())?,
+                browser_writes: clear_of_targets(browser_writes.into())?,
+            })
+        }
+
+        /// Makes the child of `command` start with the browser's ends on 3 and 4.
+        pub(super) fn hand_to(&self, command: &mut Command) {
+            let reads = self.browser_reads.as_raw_fd();
+            let writes = self.browser_writes.as_raw_fd();
+            // SAFETY: the closure runs in the forked child before exec and only calls dup2,
+            // which is async-signal-safe. `Pipes` outlives the spawn, so both descriptors are
+            // open in the child. dup2 clears close-on-exec on the copies.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(reads, BROWSER_READS) == -1
+                        || libc::dup2(writes, BROWSER_WRITES) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        /// The app's ends, after the spawn. The browser's ends close here: the app's read end
+        /// then sees the end of the stream as soon as the browser is gone.
+        pub(super) fn into_app_ends(self) -> io::Result<(Receiver, Sender)> {
+            Ok((
+                Receiver::from_owned_fd(self.app_reads)?,
+                Sender::from_owned_fd(self.app_writes)?,
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::*;
+
+        #[test]
+        fn the_browsers_ends_never_sit_on_the_numbers_they_move_to() {
+            let pipes = Pipes::new().unwrap();
+            assert!(pipes.browser_reads.as_raw_fd() > BROWSER_WRITES);
+            assert!(pipes.browser_writes.as_raw_fd() > BROWSER_WRITES);
+        }
+
+        /// `cat <&3 >&4` stands in for the browser: what the app writes comes back, and the
+        /// stream ends when the app lets go of its write end.
+        #[tokio::test]
+        async fn a_child_reads_on_3_and_writes_on_4() {
+            let pipes = Pipes::new().unwrap();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "cat <&3 >&4"]);
+            pipes.hand_to(&mut command);
+            let mut child = command.spawn().unwrap();
+            let (mut reader, mut writer) = pipes.into_app_ends().unwrap();
+            writer.write_all(b"{\"id\":1}\0").await.unwrap();
+            let mut answer = [0u8; 9];
+            reader.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"{\"id\":1}\0");
+            drop(writer);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            assert!(child.wait().unwrap().success());
+        }
     }
 }
 
@@ -492,6 +675,7 @@ mod tests {
 
     fn spec<'a>(headless: bool, urls: &'a [String]) -> ArgumentSpec<'a> {
         ArgumentSpec {
+            pipe: false,
             port: 9222,
             profile: r"C:\p\rusty-teams-chrome",
             headless,
@@ -535,6 +719,24 @@ mod tests {
                 .any(|argument| argument.contains("headless") || argument.contains("user-agent"))
         );
         assert_eq!(&arguments[4..], ["https://a/", "https://b/"]);
+    }
+
+    #[test]
+    fn a_piped_chromium_gets_no_debugging_port() {
+        let urls = vec!["https://teams.cloud.microsoft/".to_owned()];
+        for headless in [true, false] {
+            let arguments = chrome_arguments(&ArgumentSpec {
+                pipe: true,
+                ..spec(headless, &urls)
+            });
+            assert_eq!(arguments[0], "--remote-debugging-pipe");
+            assert!(
+                !arguments
+                    .iter()
+                    .any(|argument| argument.contains("remote-debugging-port"))
+            );
+            assert_eq!(arguments[1], r"--user-data-dir=C:\p\rusty-teams-chrome");
+        }
     }
 
     #[test]

@@ -5,11 +5,13 @@ mod broker;
 #[cfg(target_os = "linux")]
 mod broker_sso;
 mod browser;
+mod cdp_pipe;
 mod config;
 mod error;
 mod host;
 mod http;
 mod launch;
+mod pipe_transport;
 mod process;
 mod sign_in_choice;
 mod sign_in_ready;
@@ -27,9 +29,10 @@ pub use config::{
 };
 pub use error::BrowserError;
 pub use launch::{
-    ArgumentSpec, LaunchRequest, Launcher, Owner, SystemLauncher, chrome_arguments,
+    ArgumentSpec, LaunchRequest, Launcher, Owner, PipedBrowser, SystemLauncher, chrome_arguments,
     firefox_arguments, own_port, own_port_with_fallbacks, user_agent,
 };
+pub use pipe_transport::PipeTransport;
 pub use sign_in_choice::{InstalledBrowser, SignInBrowser, automatic_browser, installed_browsers};
 pub use targets::{APPS, App, LoginState, Mode, PERSONAL_APPS, Tab};
 pub use watchdog::{BrowserEvent, Watchdog, WatchdogConfig};

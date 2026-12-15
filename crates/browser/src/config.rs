@@ -357,6 +357,15 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether the browser takes DevTools commands on a pipe that only the app holds, instead
+    /// of on a loopback port that any local program can connect to. Chromium on macOS does.
+    /// Firefox has no such mode for WebDriver BiDi. On Linux the identity broker and parking
+    /// still read the port, a Flatpak browser starts through `flatpak-spawn`, and under WSL
+    /// the browser is a Windows process: those keep the port.
+    pub fn debug_pipe(&self) -> bool {
+        self.engine == Engine::Chromium && self.platform == Platform::Macos
+    }
+
     pub fn with_port(mut self, port: u16) -> Config {
         self.port = port;
         self
