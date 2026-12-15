@@ -21,6 +21,8 @@ pub(crate) struct ParkGate {
     holds: HashMap<App, usize>,
     in_flight: HashMap<App, usize>,
     command_waits: HashMap<App, usize>,
+    /// Counts the documents of each app, so an answer from an old one is not counted.
+    pages: HashMap<App, u64>,
 }
 
 impl ParkGate {
@@ -32,18 +34,27 @@ impl ParkGate {
         self.holds.get(&app).copied().unwrap_or(0) > 0
     }
 
-    pub(crate) fn command_started(&mut self, app: App) {
+    /// Returns the page the evaluation runs on, for [`Self::command_finished`].
+    pub(crate) fn command_started(&mut self, app: App) -> u64 {
         adjust(&mut self.in_flight, app, true);
+        self.page(app)
     }
 
-    pub(crate) fn command_finished(&mut self, app: App) {
-        adjust(&mut self.in_flight, app, false);
+    pub(crate) fn command_finished(&mut self, app: App, page: u64) {
+        if page == self.page(app) {
+            adjust(&mut self.in_flight, app, false);
+        }
     }
 
     /// A new document ends every evaluation of the old one, whose answers may never come.
     pub(crate) fn page_changed(&mut self, app: App) {
         self.in_flight.remove(&app);
         self.command_waits.remove(&app);
+        *self.pages.entry(app).or_default() += 1;
+    }
+
+    fn page(&self, app: App) -> u64 {
+        self.pages.get(&app).copied().unwrap_or_default()
     }
 
     pub(crate) fn decide(&mut self, app: App) -> ParkDecision {
@@ -92,25 +103,27 @@ mod tests {
     #[test]
     fn a_running_call_delays_the_park_a_few_times_only() {
         let mut gate = ParkGate::default();
-        gate.command_started(App::Teams);
+        let page = gate.command_started(App::Teams);
         for _ in 0..MAX_COMMAND_WAITS {
             assert_eq!(gate.decide(App::Teams), ParkDecision::Wait);
         }
         assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
-        gate.command_finished(App::Teams);
+        gate.command_finished(App::Teams, page);
         assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
     }
 
     #[test]
     fn a_new_page_forgets_the_calls_of_the_old_one() {
         let mut gate = ParkGate::default();
-        gate.command_started(App::Teams);
+        let old = gate.command_started(App::Teams);
         assert_eq!(gate.decide(App::Teams), ParkDecision::Wait);
         gate.page_changed(App::Teams);
         assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
-        // The old page's answer arriving late does not count below zero.
-        gate.command_finished(App::Teams);
-        gate.command_started(App::Teams);
+        // The new page's call stays counted when the old page's answer arrives late.
+        let new = gate.command_started(App::Teams);
+        gate.command_finished(App::Teams, old);
         assert_eq!(gate.decide(App::Teams), ParkDecision::Wait);
+        gate.command_finished(App::Teams, new);
+        assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
     }
 }

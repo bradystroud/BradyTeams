@@ -653,7 +653,7 @@ impl Host {
         expression: &str,
         command: TabCommand,
     ) {
-        self.flow.borrow_mut().gate().command_started(app);
+        let page = self.flow.borrow_mut().gate().command_started(app);
         let origins = self.config.pages.app_origins(app);
         let body = NSString::from_str(&command::expression_body(expression, &origins));
         let reply = Cell::new(Some(command));
@@ -662,7 +662,7 @@ impl Host {
                 return;
             };
             if let Some(host) = host() {
-                host.flow.borrow_mut().gate().command_finished(app);
+                host.flow.borrow_mut().gate().command_finished(app, page);
             }
             let outcome = match unsafe { error.as_ref() } {
                 Some(error) => Err(script_failure(error)),
