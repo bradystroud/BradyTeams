@@ -650,6 +650,10 @@ impl Host {
                     let actions = host.flow.borrow_mut().start_retry_due(app);
                     host.apply(actions);
                 }),
+                Action::SaveSession => {
+                    self.saver.signed_in();
+                    self.take_snapshot();
+                }
                 Action::RememberMcas(behind) => {
                     (self.config.log)(if behind {
                         "webkit: the app runs behind the MCAS proxy; starts go there"
@@ -1028,7 +1032,6 @@ impl Host {
         } else if self.config.pages.is_running_app(app, &url) {
             if self.sign_in_seen.replace(false) {
                 // A quit cannot take a snapshot, so the new session is saved soon.
-                self.saver.signed_in();
                 after(AFTER_SIGN_IN, |host| host.take_snapshot());
             }
             if !self.msal_counted.get() {

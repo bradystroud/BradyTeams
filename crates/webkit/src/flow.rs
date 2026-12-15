@@ -59,6 +59,10 @@ pub(crate) enum Action {
     /// The app runs behind the MCAS proxy (`true`) or on its own host (`false`): later starts,
     /// in this run and the next, go there.
     RememberMcas(bool),
+    /// The session is online, so the view holds a session whose token works: it may replace a
+    /// saved one, and is saved now. No page sequence proves that: a sign-in page that returns
+    /// to the app with an error looks like one that signed in.
+    SaveSession,
 }
 
 pub(crate) struct Flow {
@@ -350,8 +354,8 @@ impl Flow {
     pub(crate) fn signed_in(&mut self, url: &str) -> Vec<Action> {
         self.closed_by_user = false;
         match self.primary {
-            Some(app) if self.pages.is_sign_in_page(app, url) => Vec::new(),
-            _ => vec![self.hide()],
+            Some(app) if self.pages.is_sign_in_page(app, url) => vec![Action::SaveSession],
+            _ => vec![Action::SaveSession, self.hide()],
         }
     }
 
@@ -578,12 +582,28 @@ mod tests {
         assert!(flow.wake(App::Teams, LOGIN, false, now).is_empty());
         assert_eq!(flow.show_sign_in(true, LOGIN), [Action::Show(App::Teams)]);
         flow.closed_by_user();
-        assert_eq!(flow.signed_in(TEAMS), [Action::Hide]);
+        assert_eq!(flow.signed_in(TEAMS), [Action::SaveSession, Action::Hide]);
         let generation = shown_later(&flow.commit(App::Teams, LOGIN, now)).unwrap();
         assert_eq!(
             flow.show_due(App::Teams, generation, LOGIN),
             [Action::Show(App::Teams)]
         );
+    }
+
+    #[test]
+    fn only_the_session_online_saves_the_session() {
+        let now = Instant::now();
+        let mut flow = running(now);
+        let saves = |actions: &[Action]| actions.contains(&Action::SaveSession);
+        assert!(!saves(&flow.commit(App::Teams, LOGIN, now)));
+        // The identity provider sends the user back to the app with an error, signed out.
+        let error = "https://teams.cloud.microsoft/v2/#error=access_denied";
+        assert!(!saves(&flow.commit(App::Teams, error, now)));
+        assert!(!saves(&flow.finish(App::Teams, error)));
+        assert!(saves(&flow.signed_in(TEAMS)));
+        // Single sign-on with no sign-in page, and a session online while a sign-in shows.
+        assert!(saves(&running(now).signed_in(TEAMS)));
+        assert!(saves(&running(now).signed_in(LOGIN)));
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //! A snapshot is written only after a read succeeded. A Keychain that could not be read (locked,
 //! or the user refused or did not answer its prompt) may still hold the key of a valid session,
 //! which an unread write would replace: the snapshots wait, and the vault is read again now and
-//! then. A read that then finds a saved session keeps it until this run signs in
-//! ([`SnapshotSaver::signed_in`]): the view started without it, so until then it holds only a
-//! sign-in page's cookies, which must not replace a good session.
+//! then. A read that then finds a saved session keeps it until the session is online
+//! ([`SnapshotSaver::signed_in`]): the view started without it, so until a token from it works,
+//! it may hold only a sign-in page's cookies, which must not replace a good session.
 //!
 //! A snapshot like the one written last is not written again; one whose write failed is.
 
@@ -40,7 +40,7 @@ pub(crate) struct SnapshotSaver {
     pending: Arc<AtomicUsize>,
     /// The newest snapshot taken was not saved: its write failed, or it is held back.
     unsaved: Arc<AtomicBool>,
-    /// This run reached its app after a sign-in page.
+    /// The session got a working token from the view in this run.
     signed_in: Arc<AtomicBool>,
 }
 
@@ -103,8 +103,8 @@ impl SnapshotSaver {
         !self.unsaved.load(Ordering::SeqCst)
     }
 
-    /// The view reached its app after a sign-in page: its session is newer than any saved one,
-    /// read late or not. The snapshots sent from now on may replace it.
+    /// The session is online, with a token from the view: the view's session is newer than any
+    /// saved one, read late or not. The snapshots sent from now on may replace it.
     pub(crate) fn signed_in(&self) {
         self.signed_in.store(true, Ordering::SeqCst);
     }
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_session_read_late_stays_until_this_run_signs_in() {
+    fn a_saved_session_read_late_stays_until_the_session_is_online() {
         // The Keychain prompt was refused at start, so the view started signed out.
         let vault = FakeVault::reading(vec![Err(locked()), Ok(Some("good"))]);
         let (saver, first) = start(&vault, Duration::from_millis(30));
@@ -379,13 +379,16 @@ mod tests {
         save(&saver, "sign-in page");
         std::thread::sleep(Duration::from_millis(200));
         save(&saver, "sign-in page, later");
-        // The key reads now, but the good session is not replaced by a signed-out one.
+        // The key reads now, but the good session is not replaced by a signed-out one, not even
+        // once the identity provider sent the view back to the app with an error.
+        assert!(!saver.flush(Duration::from_millis(300)));
+        save(&saver, "the app, back from the sign-in with an error");
         assert!(!saver.flush(Duration::from_millis(300)));
         assert!(vault.saved().is_empty());
         saver.signed_in();
-        save(&saver, "signed in");
+        save(&saver, "online");
         assert!(saver.flush(WAIT));
-        assert_eq!(vault.saved(), ["signed in"]);
+        assert_eq!(vault.saved(), ["online"]);
     }
 
     #[test]
