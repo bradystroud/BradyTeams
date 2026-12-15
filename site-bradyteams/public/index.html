@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BradyTeams: a native Microsoft Teams client in Rust</title>
+<meta name="description" content="BradyTeams is a native desktop client for Microsoft Teams, written in Rust and drawn on the GPU. Chats, channels and calls, a local MCP server for coding agents, and the new bteams CLI. Free and MIT licensed.">
+<link rel="canonical" href="https://bradyteams.stroud.dev/">
+<meta name="theme-color" content="#2f6bea">
+<meta property="og:title" content="BradyTeams">
+<meta property="og:description" content="A native Microsoft Teams client, written in Rust. Your agents can read along. You still press Send.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://bradyteams.stroud.dev/">
+<meta property="og:image" content="https://bradyteams.stroud.dev/assets/img/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="assets/img/logo.svg">
+<link rel="icon" type="image/png" sizes="64x64" href="assets/img/favicon-64.png">
+<link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,400..800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<script src="assets/js/theme.js"></script>
+<link rel="stylesheet" href="assets/css/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="hero">
+  <nav class="nav wrap" aria-label="Primary">
+    <a class="brand" href="#main" aria-label="BradyTeams home">
+      <img src="assets/img/logo.svg" width="36" height="36" alt="">
+      <span>BradyTeams</span>
+    </a>
+    <div class="nav-links">
+      <a href="#features">Features</a>
+      <a href="#agents">Agents and CLI</a>
+      <a href="#screens">Screenshots</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/bradystroud/BradyTeams">GitHub</a>
+    </div>
+    <button class="theme" id="theme" type="button" aria-label="Switch to dark theme">
+      <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
+  </nav>
+
+  <div class="wrap hero-body">
+    <div class="bubble bubble-top">
+      <h1>Microsoft Teams, as a native app.</h1>
+      <p class="lead">BradyTeams is a desktop client for Teams chat, channels and calls. It is written in Rust, drawn on the GPU, and opens from a local cache before the network answers. Your coding agents can read along. Nothing is sent without you.</p>
+      <div class="actions">
+        <a class="btn btn-primary" id="hero-download" href="https://github.com/bradystroud/BradyTeams/releases">Download</a>
+        <a class="btn btn-quiet" href="https://github.com/bradystroud/BradyTeams">Source on GitHub</a>
+      </div>
+      <p class="fine">Windows, Linux and macOS. Free and MIT licensed. No admin approval needed.</p>
+    </div>
+    <figure class="bubble bubble-shot">
+      <img src="assets/img/chat-1600.webp" srcset="assets/img/chat-900.webp 900w, assets/img/chat-1600.webp 1600w" sizes="(min-width:1180px) 1100px, 94vw" width="1600" height="1058" alt="BradyTeams with demo data: the chat list on the left, the Release planning group chat with reactions, and a reply proposed by Claude waiting above the composer with Send, Edit and Discard buttons." fetchpriority="high">
+    </figure>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="section" id="features" aria-labelledby="features-h">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="features-h">Everything you open Teams for.</h2>
+      <p>Chats, channels, calls and meetings, built to match the Teams web client, then made fast.</p>
+    </div>
+    <ul class="features">
+      <li>
+        <h3>Works in your company tenant</h3>
+        <p>No app registration and no admin consent. It runs on the same Teams web app your account can already use.</p>
+      </li>
+      <li>
+        <h3>Opens straight away</h3>
+        <p>The window draws from a local SQLite cache, then the Teams realtime socket pushes messages, typing, presence and read receipts.</p>
+      </li>
+      <li>
+        <h3>Chats and channels like Teams</h3>
+        <p>Pinned chats, folders, hidden teams, channel posts with inline replies, channel tabs and shared files, all synced with Teams.</p>
+      </li>
+      <li>
+        <h3>A composer that keeps up</h3>
+        <p>Markdown as you type, @mentions, emoji shortcodes, GIFs, Adaptive Cards, scheduled send, and drafts that survive a restart.</p>
+      </li>
+      <li>
+        <h3>Calls and meetings</h3>
+        <p>1:1 and group calls, video, screen sharing, live captions, and organizer controls to admit, mute, spotlight and remove.</p>
+      </li>
+      <li>
+        <h3>Find anything</h3>
+        <p><kbd>Ctrl</kbd> <kbd>K</kbd> jumps to any chat, channel or person. Search runs offline over your cache and on the server over full history.</p>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<section class="section agents" id="agents" aria-labelledby="agents-h">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="agents-h">Your agents read Teams. You still press Send.</h2>
+      <p>BradyTeams is the one program that holds your Teams sign-in. Agents and scripts ask it, and it decides what they may see and do.</p>
+    </div>
+
+    <ol class="flow" aria-label="How a request travels">
+      <li><strong>Claude Code, Codex, a script</strong><span>asks over MCP or with <code>bteams</code></span></li>
+      <li><strong>BradyTeams, running</strong><span>holds the sign-in and your access rules</span></li>
+      <li><strong>Teams</strong><span>sees one client: yours</span></li>
+    </ol>
+
+    <div class="agents-grid">
+      <div class="agents-copy">
+        <h3>A local MCP server</h3>
+        <ul class="ticks">
+          <li>Off until you switch it on in Settings&nbsp;&gt;&nbsp;MCP.</li>
+          <li>One-click setup for Claude Code, Codex CLI, Copilot CLI, VS Code and Cursor.</li>
+          <li>You pick which chats and channels agents can see. The rest are invisible to them, search included.</li>
+          <li>Agents propose replies and reactions. The proposal waits above the composer until you send, edit or discard it.</li>
+          <li>Hand any message to a coding agent from its hover toolbar, and follow the run from the chat.</li>
+        </ul>
+
+        <h3>The <code>bteams</code> CLI <span class="new">New, in progress</span></h3>
+        <p>Teams from your shell. <code>bteams</code> talks to the running app, so there is no second sign-in and no token in your scripts.</p>
+        <dl class="commands">
+          <div><dt>bteams chats</dt><dd>List your chats</dd></div>
+          <div><dt>bteams find &lt;query&gt;</dt><dd>Find a chat, channel or person</dd></div>
+          <div><dt>bteams read &lt;chat&gt;</dt><dd>Print recent messages</dd></div>
+          <div><dt>bteams send &lt;chat&gt; &lt;text&gt;</dt><dd>Send a message</dd></div>
+          <div><dt>bteams react &lt;chat&gt; &lt;message-id&gt; &lt;emoji&gt;</dt><dd>React to a message</dd></div>
+          <div><dt>bteams search &lt;query&gt;</dt><dd>Search message history</dd></div>
+          <div><dt>bteams watch</dt><dd>Stream new messages as they arrive</dd></div>
+        </dl>
+      </div>
+
+      <figure class="term" aria-label="Example bteams session with demo data">
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>zsh — bteams</span><span class="new">Preview</span></div>
+<pre id="term" tabindex="0"><span class="l c">bteams chats</span>
+<span class="l o"><b>Release planning</b>    1:52 pm   Proposal from Claude</span>
+<span class="l o"><b>Wiki Cloud</b>          1:45 pm   Mara Lindqvist edited your page</span>
+<span class="l o"><b>Atlas core team</b>     1:12 pm   Priya: Who is taking the review?  <em>5 new</em></span>
+<span class="l o"> </span>
+<span class="l c">bteams read "Release planning"</span>
+<span class="l o"><i>m41</i>  Dana Demo      1:51 pm  👍 🎉</span>
+<span class="l o"><i>m42</i>  Lea Schneider  1:52 pm  1. Freeze the branch</span>
+<span class="l o">                              2. Tag the release</span>
+<span class="l o">                              3. Publish the notes</span>
+<span class="l o"> </span>
+<span class="l c">bteams react "Release planning" m42 👍</span>
+<span class="l o ok">Reacted 👍 to Lea Schneider's message</span>
+<span class="l o"> </span>
+<span class="l c">bteams watch</span>
+<span class="l o dim">Watching the chats your access rules allow. Ctrl+C stops.</span>
+<span class="l o">1:54 pm  <b>Atlas core team</b>  Priya Nair: Review is mine</span><span class="cursor" aria-hidden="true"></span></pre>
+        <figcaption>Demo data. Output may change while the CLI is built.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="screens" aria-labelledby="screens-h">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="screens-h">See it.</h2>
+      <p>Captured from BradyTeams in demo mode, in its own azure color scheme. Ocean, Forest, Plum, Graphite, Ember and a Teams purple are one click away.</p>
+    </div>
+    <div class="gallery">
+      <figure class="shot shot-wide">
+        <a href="assets/img/chat-1600.webp"><img src="assets/img/chat-900.webp" srcset="assets/img/chat-900.webp 900w, assets/img/chat-1600.webp 1600w" sizes="(min-width:1180px) 1100px, 94vw" width="1600" height="1058" loading="lazy" alt="A group chat with reactions, agent run status chips and a proposed reply from Claude."></a>
+        <figcaption>A proposed reply from Claude waits for you to send, edit or discard it.</figcaption>
+      </figure>
+      <figure class="shot">
+        <a href="assets/img/switcher-1600.webp"><img src="assets/img/switcher-900.webp" srcset="assets/img/switcher-900.webp 900w, assets/img/switcher-1600.webp 1600w" sizes="(min-width:900px) 540px, 94vw" width="1600" height="1058" loading="lazy" alt="The Ctrl+K switcher listing chats to jump to."></a>
+        <figcaption><kbd>Ctrl</kbd> <kbd>K</kbd> jumps to any chat, channel, person or message.</figcaption>
+      </figure>
+      <figure class="shot">
+        <a href="assets/img/channels-1600.webp"><img src="assets/img/channels-900.webp" srcset="assets/img/channels-900.webp 900w, assets/img/channels-1600.webp 1600w" sizes="(min-width:900px) 540px, 94vw" width="1600" height="1058" loading="lazy" alt="The Teams list with pinned channels, teams and per-channel notification bells."></a>
+        <figcaption>Teams and channels, with pins and per-channel notifications.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="download" aria-labelledby="download-h">
+  <div class="wrap download">
+    <div>
+      <h2 id="download-h">Get BradyTeams.</h2>
+      <p>Builds are published on GitHub Releases. Download the one for your system and sign in with your work account.</p>
+      <ul class="platforms">
+        <li data-os="windows"><strong>Windows</strong><span>x64 and ARM64. Sign-in through WebView2, so single sign-on usually just works.</span></li>
+        <li data-os="mac"><strong>macOS</strong><span>Apple Silicon, macOS 14 or later. Signs in through your browser in the background.</span></li>
+        <li data-os="linux"><strong>Linux</strong><span>Signs in through a Chromium- or Firefox-based browser in the background.</span></li>
+      </ul>
+      <div class="actions">
+        <a class="btn btn-primary" id="dl-main" href="https://github.com/bradystroud/BradyTeams/releases">Open releases</a>
+      </div>
+    </div>
+    <div class="build">
+      <h3>Or build it yourself</h3>
+      <p>No release for your platform yet? Build from source with Rust. <code>--demo</code> starts with demo data and no account.</p>
+      <figure class="term term-small">
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>Terminal</span><button class="copy" id="copy" type="button">Copy</button></div>
+<pre id="build-cmd" tabindex="0"><span class="l c">git clone https://github.com/bradystroud/BradyTeams.git</span>
+<span class="l c">cd BradyTeams</span>
+<span class="l c">cargo run --release -p app</span></pre>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="section credit" id="credit" aria-labelledby="credit-h">
+  <div class="wrap credit-grid">
+    <div>
+      <h2 id="credit-h">Built on Rusty Teams.</h2>
+      <p>BradyTeams is Brady Stroud's fork of <a href="https://github.com/danieldaeschle/rusty-teams">Rusty Teams</a> by Daniel Däschle. The client, the sync engine, calls and the MCP server are his work and his contributors'. If you want the original, go there.</p>
+      <p>Both are open source under the <a href="https://github.com/bradystroud/BradyTeams/blob/main/LICENSE">MIT licence</a>.</p>
+    </div>
+    <div>
+      <h3>What the fork changes</h3>
+      <ul class="ticks">
+        <li>A new name, logo and default azure color scheme, with Ocean, Forest, Plum and Graphite added.</li>
+        <li>Every message sits down the left, like Teams.</li>
+        <li>Google Calendar, CalDAV and the Microsoft Copilot pane start switched off. Turn them on in Settings&nbsp;&gt;&nbsp;General&nbsp;&gt;&nbsp;Features.</li>
+        <li>The <code>bteams</code> CLI, being built now.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap foot">
+    <a class="brand" href="#main"><img src="assets/img/logo.svg" width="28" height="28" alt=""><span>BradyTeams</span></a>
+    <nav aria-label="Footer">
+      <a href="https://github.com/bradystroud/BradyTeams">GitHub</a>
+      <a href="https://github.com/bradystroud/BradyTeams/releases">Releases</a>
+      <a href="https://github.com/bradystroud/BradyTeams/blob/main/ROADMAP.md">Roadmap</a>
+      <a href="https://github.com/danieldaeschle/rusty-teams">Rusty Teams</a>
+      <a href="https://github.com/bradystroud/BradyTeams/blob/main/LICENSE">MIT licence</a>
+    </nav>
+    <p class="legal">Unofficial. Not affiliated with or endorsed by Microsoft. Microsoft Teams is a trademark of Microsoft.</p>
+  </div>
+</footer>
+
+<script src="assets/js/site.js" defer></script>
+</body>
+</html>
