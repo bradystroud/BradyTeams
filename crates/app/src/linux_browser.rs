@@ -17,6 +17,9 @@ use crate::linux_park::{self, ParkClock};
 mod mac_webkit;
 
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
+/// The keychain may be slow to answer; quitting waits this long at most for the last cookies.
+#[cfg(target_os = "macos")]
+const COOKIE_FLUSH_WAIT: Duration = Duration::from_secs(3);
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(100);
 const CHECK_WAIT: Duration = Duration::from_millis(250);
@@ -280,7 +283,9 @@ impl BrowserHost {
                 Err(error) => {
                     log::warn!("browser login window failed: {error}");
                     host.set_login_launch(LoginLaunch::Idle);
-                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 }
             }
         });
@@ -347,7 +352,9 @@ impl BrowserHost {
                     host.set_guest_sign_in_tenant(None);
                     host.set_guest_sign_in_since(None);
                     host.set_login_launch(LoginLaunch::Idle);
-                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 }
             }
         });
@@ -463,7 +470,9 @@ impl BrowserHost {
                 };
                 if let Err(error) = hidden {
                     log::error!("Failed to switch Chrome to headless: {error}");
-                    self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 } else {
                     if let Some(realm) = guest {
                         self.set_guest_session_tenant(Some(realm));
@@ -638,6 +647,12 @@ impl BrowserHost {
     }
 
     pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(webkit) = self.webkit()
+            && !webkit.flush_cookies(COOKIE_FLUSH_WAIT)
+        {
+            app_base::diagnostics::record("sign-in view: cookies not saved before quitting");
+        }
         let Some(browser) = self.browser() else {
             return;
         };

@@ -35,6 +35,8 @@ mod settings;
 mod sign_out;
 mod video_player;
 mod views;
+#[cfg(target_os = "macos")]
+mod webkit_store;
 mod window_corners;
 mod window_placement;
 

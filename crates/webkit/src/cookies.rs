@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 use session::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SameSite {
     Lax,
     Strict,

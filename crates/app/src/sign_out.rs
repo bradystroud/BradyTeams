@@ -245,20 +245,15 @@ fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<Str
     );
     #[cfg(target_os = "macos")]
     {
-        let stores = webkit_store_names(account).map(|name| webkit::data_store_id(&name));
-        if let Err(error) = webkit::remove_data_stores(&stores, REMOVE_WAIT) {
-            failed.push(format!("built-in sign-in view: {error}"));
-        }
+        let generation = crate::webkit_store::generation(account);
+        let stores = crate::webkit_store::store_ids(account, generation);
+        failed.extend(
+            webkit::remove_data_stores(&stores, REMOVE_WAIT)
+                .into_iter()
+                .map(|(store, error)| format!("built-in sign-in view store {store}: {error}")),
+        );
     }
     failed
-}
-
-/// The built-in view's data stores of both contexts, by the names their identifiers come from.
-#[cfg(target_os = "macos")]
-fn webkit_store_names(account: &Account) -> [String; 2] {
-    use app_base::account_context::TeamsContext;
-    [TeamsContext::Work, TeamsContext::Personal]
-        .map(|context| account.scoped(context.webkit_store_name()).into_owned())
 }
 
 /// Whether `path` is the cache database `cache` or one of its journal files.
@@ -858,22 +853,6 @@ mod tests {
             ]);
         }
         assert_eq!(names, expected);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn both_contexts_go_with_the_built_in_view_of_their_account() {
-        assert_eq!(
-            super::webkit_store_names(&store::account::Account::default()),
-            ["rusty-teams-webkit", "rusty-teams-webkit-personal"]
-        );
-        assert_eq!(
-            super::webkit_store_names(&store::account::Account::named("second").unwrap()),
-            [
-                "rusty-teams-webkit-second",
-                "rusty-teams-webkit-personal-second"
-            ]
-        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

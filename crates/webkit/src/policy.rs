@@ -1,22 +1,43 @@
 //! What the built-in view may load, which pages may call a binding, and how it presents itself.
 //! Pure, so it is tested on every platform.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use session::App;
 use session::trusted_url::{MICROSOFT_HOSTS, is_trusted_https_url};
 use url::Url;
 use uuid::Uuid;
 
-/// Namespace of the data store identifiers; the name inside it is the account's store name.
+/// Namespace of the data store identifiers.
 const DATA_STORE_NAMESPACE: Uuid = Uuid::from_u128(0x6f1d_4c2e_9a7b_4e0f_b3d8_52c1_7e90_a4b6);
+/// Links the view opens in the default browser: at most this many within [`EXTERNAL_WINDOW`],
+/// and never two within [`EXTERNAL_GAP`], so a page cannot flood the desktop with windows.
+const EXTERNAL_LIMIT: usize = 5;
+const EXTERNAL_WINDOW: Duration = Duration::from_secs(60);
+const EXTERNAL_GAP: Duration = Duration::from_secs(1);
 /// The Safari version reported when the installed Safari cannot be read.
 const FALLBACK_SAFARI_VERSION: &str = "26.0";
 /// Safari's WebKit build token: frozen in every Safari user agent since Safari 11.
 const SAFARI_BUILD: &str = "605.1.15";
 
-/// The fixed identifier of an account's persistent `WKWebsiteDataStore`: the same on every start,
-/// different for every account and context, and never Safari's default store.
-pub fn data_store_id(store_name: &str) -> Uuid {
-    Uuid::new_v5(&DATA_STORE_NAMESPACE, store_name.as_bytes())
+/// The identifier of an account's persistent `WKWebsiteDataStore` for one context (`work`,
+/// `personal`): the same on every start, different for every account and context, and never
+/// Safari's default store. Each sign-out moves the account to the next `generation`, so a store
+/// the sign-out could not remove is never opened again. The parts are joined with NUL, which no
+/// account name holds, so no two accounts share a name.
+pub fn data_store_id(context: &str, account: Option<&str>, generation: u64) -> Uuid {
+    let name = format!(
+        "webkit\0{context}\0{}\0{generation}",
+        account.unwrap_or_default()
+    );
+    Uuid::new_v5(&DATA_STORE_NAMESPACE, name.as_bytes())
+}
+
+/// The keychain entry, in the app's secrets service, that keeps the persistent cookies of the
+/// store `id` ([`crate::CookieVault`]).
+pub fn vault_entry(id: &Uuid) -> String {
+    format!("webkit-cookies.{id}")
 }
 
 /// What WebKit appends to its own user agent, so the view reads as the desktop Safari of this
@@ -99,25 +120,53 @@ pub(crate) enum Popup {
     Refuse,
 }
 
-/// A `window.open` or `target=_blank` of the view. A sign-in popup may start blank and navigate
-/// afterwards; its later navigations go through [`navigation`] like the view's own.
-pub(crate) fn popup(url: &str, rules: Rules) -> Popup {
-    if url.is_empty() || url == "about:blank" {
+/// A `window.open` or `target=_blank` of the view or a popup. Only a main frame on a Microsoft
+/// origin (`from_microsoft`) gets a popup of its own, which may start blank and navigate
+/// afterwards ([`popup_navigation`]). A link the user clicked to another web page opens in the
+/// default browser; anything else is refused.
+pub(crate) fn popup(url: &str, from_microsoft: bool, link_click: bool, rules: Rules) -> Popup {
+    let parsed = Url::parse(url).ok();
+    let web = parsed
+        .as_ref()
+        .is_some_and(|url| matches!(url.scheme(), "https" | "http"));
+    let blank = url.is_empty() || url == "about:blank";
+    if from_microsoft && (blank || is_microsoft(url) || is_local(parsed.as_ref(), rules)) {
         return Popup::Embed;
     }
-    let Ok(parsed) = Url::parse(url) else {
-        return Popup::Refuse;
-    };
-    match parsed.scheme() {
-        "https" if is_microsoft(url) => Popup::Embed,
-        "http" if rules.allow_loopback_http && is_loopback(&parsed) => Popup::Embed,
-        "https" | "http" => Popup::OpenExternally(parsed.to_string()),
+    match parsed {
+        Some(parsed) if web && link_click => Popup::OpenExternally(parsed.to_string()),
         _ => Popup::Refuse,
     }
 }
 
+/// A main-frame navigation inside a popup. A popup shares the view's session and its single
+/// sign-on, so it only shows Microsoft pages, as the Windows embed does.
+pub(crate) fn popup_navigation(url: &str, link_click: bool, rules: Rules) -> Navigation {
+    let parsed = Url::parse(url).ok();
+    if url == "about:blank" || is_microsoft(url) || is_local(parsed.as_ref(), rules) {
+        return Navigation::Allow;
+    }
+    match parsed {
+        Some(parsed) if link_click && matches!(parsed.scheme(), "https" | "http") => {
+            Navigation::OpenExternally(parsed.to_string())
+        }
+        _ => Navigation::Cancel,
+    }
+}
+
+/// Whether a frame of this origin may open a popup that shares the session.
+pub(crate) fn is_microsoft_origin(origin: &str, rules: Rules) -> bool {
+    let parsed = Url::parse(origin).ok();
+    is_local(parsed.as_ref(), rules)
+        || parsed.is_some_and(|url| url.port().is_none()) && is_microsoft(origin)
+}
+
 fn is_microsoft(url: &str) -> bool {
     is_trusted_https_url(url, &MICROSOFT_HOSTS)
+}
+
+fn is_local(url: Option<&Url>, rules: Rules) -> bool {
+    rules.allow_loopback_http && url.is_some_and(|url| url.scheme() == "http" && is_loopback(url))
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -133,10 +182,32 @@ pub(crate) fn origin_url(protocol: &str, host: &str, port: i64) -> String {
     }
 }
 
-/// Whether a binding call from a main frame of `origin` reaches the session: only Microsoft pages
-/// over plain HTTPS, by the same host rules that decide where tokens may go.
-pub fn trusted_binding_origin(origin: &str) -> bool {
-    is_microsoft(origin)
+/// Rations the links the view hands to the default browser.
+#[derive(Debug, Default)]
+pub(crate) struct ExternalOpens {
+    recent: VecDeque<Instant>,
+}
+
+impl ExternalOpens {
+    /// Whether a link may open now; counts it when it may.
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|opened| now.duration_since(*opened) >= EXTERNAL_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        let too_soon = self
+            .recent
+            .back()
+            .is_some_and(|opened| now.duration_since(*opened) < EXTERNAL_GAP);
+        if too_soon || self.recent.len() >= EXTERNAL_LIMIT {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -151,13 +222,26 @@ mod tests {
     };
 
     #[test]
-    fn every_account_and_context_has_its_own_fixed_store() {
-        let work = data_store_id("rusty-teams-webkit");
-        assert_eq!(work, data_store_id("rusty-teams-webkit"));
-        assert_ne!(work, data_store_id("rusty-teams-webkit-personal"));
-        assert_ne!(work, data_store_id("rusty-teams-webkit-second"));
+    fn every_account_context_and_generation_has_its_own_fixed_store() {
+        let work = data_store_id("work", None, 0);
+        assert_eq!(work, data_store_id("work", None, 0));
+        assert_ne!(work, data_store_id("personal", None, 0));
+        assert_ne!(work, data_store_id("work", Some("second"), 0));
+        assert_ne!(work, data_store_id("work", None, 1));
         assert!(!work.is_nil());
         assert_eq!(work.get_version_num(), 5);
+    }
+
+    #[test]
+    fn an_account_named_like_a_context_has_a_store_of_its_own() {
+        assert_ne!(
+            data_store_id("work", Some("personal"), 0),
+            data_store_id("personal", None, 0)
+        );
+        assert_ne!(
+            data_store_id("work", Some("1"), 0),
+            data_store_id("work", None, 1)
+        );
     }
 
     #[test]
@@ -272,52 +356,112 @@ mod tests {
         );
     }
 
+    const LOGIN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?x=1";
+
     #[test]
-    fn only_microsoft_or_blank_popups_stay_in_the_app() {
-        assert_eq!(popup("", PRODUCTION), Popup::Embed);
-        assert_eq!(popup("about:blank", PRODUCTION), Popup::Embed);
+    fn only_a_microsoft_page_gets_a_popup_and_only_for_microsoft_or_blank() {
+        assert_eq!(popup("", true, false, PRODUCTION), Popup::Embed);
+        assert_eq!(popup("about:blank", true, false, PRODUCTION), Popup::Embed);
+        assert_eq!(popup(LOGIN, true, false, PRODUCTION), Popup::Embed);
+        assert_eq!(popup(LOGIN, false, false, PRODUCTION), Popup::Refuse);
+        assert_eq!(popup("about:blank", false, true, PRODUCTION), Popup::Refuse);
         assert_eq!(
-            popup(
-                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?x=1",
-                PRODUCTION
-            ),
-            Popup::Embed
-        );
-        assert_eq!(
-            popup("https://www.example.com/terms", PRODUCTION),
-            Popup::OpenExternally("https://www.example.com/terms".into())
+            popup(LOGIN, false, true, PRODUCTION),
+            Popup::OpenExternally(LOGIN.into())
         );
         assert_eq!(
             popup(
                 "https://login.microsoftonline.com.evil.example/",
+                true,
+                false,
                 PRODUCTION
             ),
-            Popup::OpenExternally("https://login.microsoftonline.com.evil.example/".into())
+            Popup::Refuse
         );
-        assert_eq!(popup("file:///etc/passwd", PRODUCTION), Popup::Refuse);
-        assert_eq!(popup("msteams:/l/chat/0/0", PRODUCTION), Popup::Refuse);
+        assert_eq!(
+            popup("file:///etc/passwd", true, true, PRODUCTION),
+            Popup::Refuse
+        );
+        assert_eq!(
+            popup("msteams:/l/chat/0/0", true, true, PRODUCTION),
+            Popup::Refuse
+        );
     }
 
     #[test]
-    fn bindings_answer_only_microsoft_https_origins() {
-        assert!(trusted_binding_origin(&origin_url(
-            "https",
-            "teams.cloud.microsoft",
-            0
-        )));
-        assert!(trusted_binding_origin(&origin_url(
-            "https",
-            "teams.cloud.microsoft.mcas.ms",
-            0
-        )));
-        for origin in [
-            origin_url("https", "teams.cloud.microsoft", 8443),
-            origin_url("http", "teams.cloud.microsoft", 0),
-            origin_url("https", "teams.cloud.microsoft.evil.example", 0),
-            origin_url("https", "", 0),
-            origin_url("file", "", 0),
-        ] {
-            assert!(!trusted_binding_origin(&origin), "{origin}");
+    fn a_link_opens_in_the_default_browser_only_when_the_user_clicked_it() {
+        assert_eq!(
+            popup("https://www.example.com/terms", true, true, PRODUCTION),
+            Popup::OpenExternally("https://www.example.com/terms".into())
+        );
+        assert_eq!(
+            popup("https://www.example.com/terms", true, false, PRODUCTION),
+            Popup::Refuse
+        );
+    }
+
+    #[test]
+    fn a_popup_stays_on_microsoft_hosts() {
+        assert_eq!(
+            popup_navigation(LOGIN, false, PRODUCTION),
+            Navigation::Allow
+        );
+        assert_eq!(
+            popup_navigation("about:blank", false, PRODUCTION),
+            Navigation::Allow
+        );
+        assert_eq!(
+            popup_navigation("https://adfs.contoso.example/adfs/ls/", false, PRODUCTION),
+            Navigation::Cancel
+        );
+        assert_eq!(
+            popup_navigation("https://www.example.com/help", true, PRODUCTION),
+            Navigation::OpenExternally("https://www.example.com/help".into())
+        );
+        assert_eq!(
+            popup_navigation("http://127.0.0.1:9/p", false, PRODUCTION),
+            Navigation::Cancel
+        );
+        assert_eq!(
+            popup_navigation("http://127.0.0.1:9/p", false, LOCAL_TEST),
+            Navigation::Allow
+        );
+    }
+
+    #[test]
+    fn popups_come_only_from_microsoft_origins() {
+        assert!(is_microsoft_origin(
+            &origin_url("https", "login.microsoftonline.com", 0),
+            PRODUCTION
+        ));
+        assert!(!is_microsoft_origin(
+            &origin_url("https", "login.microsoftonline.com", 8443),
+            PRODUCTION
+        ));
+        assert!(!is_microsoft_origin(
+            &origin_url("https", "adfs.contoso.example", 0),
+            PRODUCTION
+        ));
+        assert!(!is_microsoft_origin(
+            &origin_url("http", "127.0.0.1", 9),
+            PRODUCTION
+        ));
+        assert!(is_microsoft_origin(
+            &origin_url("http", "127.0.0.1", 9),
+            LOCAL_TEST
+        ));
+    }
+
+    #[test]
+    fn links_to_the_default_browser_are_rationed() {
+        let mut opens = ExternalOpens::default();
+        let start = Instant::now();
+        assert!(opens.allow(start));
+        assert!(!opens.allow(start + Duration::from_millis(500)));
+        for second in 1..EXTERNAL_LIMIT as u64 {
+            assert!(opens.allow(start + Duration::from_secs(second)));
         }
+        assert!(!opens.allow(start + Duration::from_secs(30)));
+        assert!(opens.allow(start + EXTERNAL_WINDOW + Duration::from_secs(1)));
     }
 }

@@ -1,12 +1,13 @@
 //! The main-thread side of the built-in view: one `WKWebView` per app in a window that shows only
-//! for a sign-in, answering the transport's requests with WebKit calls.
+//! for a sign-in, answering the transport's requests with WebKit calls. What happens when is
+//! decided by [`Flow`]; this module carries it out.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime, GlobalQueueIdentifier};
@@ -20,35 +21,41 @@ use objc2_foundation::{
     NSArray, NSBundle, NSDate, NSDictionary, NSError, NSHTTPCookie, NSHTTPCookieDomain,
     NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookieOriginURL, NSHTTPCookiePath,
     NSHTTPCookieSameSiteLax, NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict,
-    NSHTTPCookieSecure, NSHTTPCookieValue, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
-    NSURL, NSURLRequest, ns_string,
+    NSHTTPCookieSecure, NSHTTPCookieValue, NSObjectProtocol, NSPoint, NSRect, NSSet, NSSize,
+    NSString, NSURL, NSURLRequest, ns_string,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKErrorCode, WKErrorDomain, WKInactiveSchedulingPolicy, WKNavigation,
+    WKContentWorld, WKErrorCode, WKErrorDomain, WKFrameInfo, WKHTTPCookieStore,
+    WKHTTPCookieStoreObserver, WKInactiveSchedulingPolicy, WKMediaCaptureType, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
-    WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
-    WKWindowFeatures,
+    WKPermissionDecision, WKScriptMessage, WKScriptMessageHandler, WKSecurityOrigin, WKUIDelegate,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeCookies, WKWindowFeatures,
 };
 use serde_json::{Value, json};
-use session::{App, Error, TabCommand, TabEvent, is_mcas_url};
+use session::{App, Error, TabCommand, TabEvent};
 use tokio::sync::{mpsc::UnboundedSender, watch};
 use uuid::Uuid;
 
 use crate::command::{self, Evaluation, Operation};
 use crate::cookies::{self, CookieFacts, CookieSpec, CookieTarget, SameSite};
-use crate::park::{ParkDecision, ParkGate};
-use crate::policy::{self, Navigation, Popup, Rules};
+use crate::flow::{Action, Destination, Flow, LOGIN_SHOW_DELAY, START_RETRY_DELAY};
+use crate::pages::Pages;
+use crate::policy::{self, ExternalOpens, Navigation, Popup, Rules};
+use crate::saver::VaultSaver;
 use crate::transport::{HostState, Post, UiRequest, WebKitTransport};
+use crate::vault::{CookieVault, Vault};
 
-/// A sign-in page that only flashes past during single sign-on never shows the window.
-const LOGIN_SHOW_DELAY: Duration = Duration::from_secs(4);
-/// How long the loaded app runs before it moves to its park page.
-const PARK_DELAY: Duration = Duration::from_secs(60);
 const WINDOW_WIDTH: f64 = 560.;
 const WINDOW_HEIGHT: f64 = 720.;
 const SAFARI_PATH: &str = "/Applications/Safari.app";
 const JS_EXCEPTION_MESSAGE: &str = "WKJavaScriptExceptionMessage";
+/// How long [`shut_down`] waits for the last cookies to reach the keychain.
+const VAULT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+/// A load the view itself replaced or a policy decision stopped; neither is a failed page.
+const NSURL_ERROR_CANCELLED: isize = -999;
+const FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE: isize = 102;
+const WEBKIT_ERROR_DOMAIN: &str = "WebKitErrorDomain";
 
 pub struct HostConfig {
     /// Identifier of the account's persistent data store ([`crate::data_store_id`]).
@@ -56,15 +63,16 @@ pub struct HostConfig {
     /// The apps that get a view, as `session::App::ALL` or `session::App::PERSONAL`.
     pub apps: &'static [App],
     pub window_title: String,
-    /// Off in tests, which load their own pages.
+    pub pages: Pages,
+    /// Off in tests that load their own first page.
     pub load_start_pages: bool,
     /// Off in tests that must not put a window on screen.
     pub show_window: bool,
-    /// Moves an idle app to its park page.
-    pub park: bool,
+    /// How long the loaded app runs before it moves to its park page; `None` never parks.
+    pub park: Option<Duration>,
     pub rules: Rules,
-    /// Origins whose main frame may call a binding ([`crate::trusted_binding_origin`]).
-    pub trusted_origin: fn(&str) -> bool,
+    /// Keeps the store's persistent cookies, which never go to WebKit's cookie file.
+    pub vault: Arc<dyn CookieVault>,
     /// Opens a link that leaves the sign-in in the user's default browser.
     pub open_external: Arc<dyn Fn(&str) + Send + Sync>,
     /// The user name the start page passes on to Microsoft's sign-in, when it is known.
@@ -73,21 +81,39 @@ pub struct HostConfig {
 }
 
 /// Starts the host on the main thread, once its run loop runs, and returns the transport to it.
+/// The saved cookies are read first, off the main thread: the keychain may ask the user.
 pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
     let (state, receiver) = watch::channel(HostState::default());
-    DispatchQueue::main().exec_async(move || launch(config, state));
+    let saver = VaultSaver::spawn(config.vault.clone(), config.log);
+    let host_saver = saver.clone();
+    std::thread::Builder::new()
+        .name("webkit-cookie-restore".into())
+        .spawn(move || {
+            let saved = config.vault.load().unwrap_or_else(|error| {
+                (config.log)(&format!("webkit: saved cookies not readable: {error}"));
+                None
+            });
+            DispatchQueue::main().exec_async(move || launch(config, state, saved, host_saver));
+        })
+        .expect("a thread to read the saved cookies");
     let post: Post = Arc::new(|request| DispatchQueue::main().exec_async(move || handle(request)));
-    Arc::new(WebKitTransport::new(post, receiver))
+    Arc::new(WebKitTransport::new(post, receiver).with_saver(saver))
 }
 
-/// Closes every view and window, so the data store is no longer in use. Main thread only.
+/// Closes every view and window, so the data store is no longer in use, and waits for the last
+/// cookies to reach the keychain. Main thread only.
 pub fn shut_down() {
     let Some(host) = HOST.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
     for popup in host.popups.borrow_mut().drain(..) {
+        detach_popup(&popup);
         popup.window.close();
     }
+    unsafe {
+        host.cookie_store()
+            .removeObserver(ProtocolObject::from_ref(&*host.delegate))
+    };
     for view in host.views.values() {
         unsafe {
             view.web_view.stopLoading();
@@ -99,6 +125,15 @@ pub fn shut_down() {
         view.window.setDelegate(None);
         view.window.setContentView(None);
         view.window.close();
+    }
+    for (_, waiting) in host.waiting.borrow_mut().drain() {
+        for (_, command) in waiting {
+            command.respond(Err(Error::NoAppTab));
+        }
+    }
+    host.saver.close();
+    if !host.saver.flush(VAULT_FLUSH_WAIT) {
+        (host.config.log)("webkit: the last cookies did not reach the keychain in time");
     }
     host.state.send_modify(|state| {
         state.ready = false;
@@ -141,37 +176,48 @@ struct Script {
     source: String,
 }
 
+enum CookieWrite {
+    Set(Retained<NSHTTPCookie>),
+    Delete(Retained<NSHTTPCookie>),
+}
+
+/// Runs once, after the last write of a batch.
+type AfterWrites = Rc<Cell<Option<Box<dyn FnOnce(Rc<Host>)>>>>;
+
 struct Host {
     mtm: MainThreadMarker,
     config: HostConfig,
     state: watch::Sender<HostState>,
+    store: Retained<WKWebsiteDataStore>,
     views: HashMap<App, View>,
     delegate: Retained<Delegate>,
     page_world: Retained<WKContentWorld>,
+    flow: RefCell<Flow>,
     channels: RefCell<HashMap<u64, Channel>>,
     scripts: RefCell<BTreeMap<u64, Script>>,
     next_script: Cell<u64>,
     /// Channels per message handler, which exists while one of them holds the binding.
     handlers: RefCell<HashMap<(App, String), usize>>,
-    park_gate: RefCell<ParkGate>,
-    park_generation: Cell<u64>,
-    login_generation: Cell<u64>,
-    /// Like a closed sign-in browser, a window the user closed opens again only when asked to,
-    /// or once the session was online again.
-    closed_by_user: Cell<bool>,
-    /// The next sign-in page shows at once, not after [`LOGIN_SHOW_DELAY`].
-    show_on_login: Cell<bool>,
-    /// A sign-in page loaded while the window showed: back on the app, it may hide.
-    login_seen: Cell<bool>,
-    /// The guest org's Teams, which a reload or wake keeps instead of the home org's.
-    guest_start: RefCell<Option<String>>,
     popups: RefCell<Vec<PopupView>>,
-    /// Evaluations that came before the app's first page committed. Until then the view holds
-    /// an empty document, where the page's storage is out of reach.
-    before_first_page: RefCell<HashMap<App, Vec<(u64, TabCommand)>>>,
+    /// Evaluations that came before the app's first page committed.
+    waiting: RefCell<HashMap<App, Vec<(u64, TabCommand)>>>,
+    external: RefCell<ExternalOpens>,
+    vault: RefCell<Vault>,
+    saver: Arc<VaultSaver>,
+    /// Until the saved cookies are back in the store, a look at it would forget them.
+    cookies_restored: Cell<bool>,
+    /// Cookie writes of the host still in flight; the store is looked at once they are done.
+    cookie_writes: Cell<usize>,
+    cookie_look_wanted: Cell<bool>,
+    cookie_look_running: Cell<bool>,
 }
 
-fn launch(config: HostConfig, state: watch::Sender<HostState>) {
+fn launch(
+    config: HostConfig,
+    state: watch::Sender<HostState>,
+    saved: Option<String>,
+    saver: Arc<VaultSaver>,
+) {
     let Some(mtm) = MainThreadMarker::new() else {
         state.send_modify(|state| state.failure = Some("not on the main thread".into()));
         return;
@@ -183,28 +229,22 @@ fn launch(config: HostConfig, state: watch::Sender<HostState>) {
     let application_name = NSString::from_str(&policy::safari_application_name(
         installed_safari_version().as_deref(),
     ));
-    let (apps, load_start_pages) = (config.apps, config.load_start_pages);
     let mut views = HashMap::new();
     for &app in config.apps {
         let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
             configuration.setWebsiteDataStore(&store);
             configuration.setApplicationNameForUserAgent(Some(&application_name));
+            let preferences = configuration.preferences();
             // A hidden view is "inactive"; suspending it would stall every page call until shown.
-            configuration
-                .preferences()
-                .setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
+            preferences.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
+            // A popup needs a user's click; a page cannot open one by itself.
+            preferences.setJavaScriptCanOpenWindowsAutomatically(false);
         }
         let controller = unsafe { configuration.userContentController() };
         let web_view = new_web_view(mtm, &configuration, &delegate);
         let window = new_window(mtm, &config.window_title, &delegate);
         window.setContentView(Some(&web_view));
-        if config.load_start_pages {
-            load(
-                &web_view,
-                &policy::start_url(app, false, (config.login_hint)().as_deref()),
-            );
-        }
         views.insert(
             app,
             View {
@@ -214,36 +254,45 @@ fn launch(config: HostConfig, state: watch::Sender<HostState>) {
             },
         );
     }
+    let vault = saved
+        .map(|text| Vault::read(&text, unix_now()))
+        .unwrap_or_default();
+    let flow = Flow::new(
+        config.pages.clone(),
+        config.apps,
+        config.load_start_pages,
+        config.show_window,
+        config.park,
+    );
     let host = Rc::new(Host {
         mtm,
         config,
         state,
+        store,
         views,
         delegate,
         page_world,
+        flow: RefCell::new(flow),
         channels: RefCell::new(HashMap::new()),
         scripts: RefCell::new(BTreeMap::new()),
         next_script: Cell::new(1),
         handlers: RefCell::new(HashMap::new()),
-        park_gate: RefCell::new(ParkGate::default()),
-        park_generation: Cell::new(0),
-        login_generation: Cell::new(0),
-        closed_by_user: Cell::new(false),
-        show_on_login: Cell::new(false),
-        login_seen: Cell::new(false),
-        guest_start: RefCell::new(None),
         popups: RefCell::new(Vec::new()),
-        before_first_page: RefCell::new(if load_start_pages {
-            apps.iter().map(|&app| (app, Vec::new())).collect()
-        } else {
-            HashMap::new()
-        }),
+        waiting: RefCell::new(HashMap::new()),
+        external: RefCell::new(ExternalOpens::default()),
+        vault: RefCell::new(vault),
+        saver,
+        cookies_restored: Cell::new(false),
+        cookie_writes: Cell::new(0),
+        cookie_look_wanted: Cell::new(false),
+        cookie_look_running: Cell::new(false),
     });
     HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
-    host.state.send_modify(|state| {
-        state.ready = true;
-        state.failure = None;
-    });
+    unsafe {
+        host.cookie_store()
+            .addObserver(ProtocolObject::from_ref(&*host.delegate))
+    };
+    host.restore_cookies();
 }
 
 fn new_web_view(
@@ -317,6 +366,31 @@ fn url_of(web_view: &WKWebView) -> String {
         .unwrap_or_default()
 }
 
+fn request_url(action: &WKNavigationAction) -> String {
+    unsafe { action.request() }
+        .URL()
+        .and_then(|url| url.absoluteString())
+        .map(|url| url.to_string())
+        .unwrap_or_default()
+}
+
+fn origin_of(origin: &WKSecurityOrigin) -> String {
+    unsafe {
+        policy::origin_url(
+            &origin.protocol().to_string(),
+            &origin.host().to_string(),
+            origin.port() as i64,
+        )
+    }
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or_default()
+}
+
 fn handle(request: UiRequest) {
     let Some(host) = host() else {
         if let UiRequest::Call { command, .. } = request {
@@ -330,10 +404,13 @@ fn handle(request: UiRequest) {
             channel,
             command,
         } => {
-            if command.method == "Runtime.evaluate"
-                && let Some(waiting) = host.before_first_page.borrow_mut().get_mut(&app)
+            if command.method == "Runtime.evaluate" && host.flow.borrow().waits_for_first_page(app)
             {
-                waiting.push((channel, command));
+                host.waiting
+                    .borrow_mut()
+                    .entry(app)
+                    .or_default()
+                    .push((channel, command));
                 return;
             }
             host.call(app, channel, command)
@@ -345,24 +422,33 @@ fn handle(request: UiRequest) {
             entry.sink = Some(sink);
         }
         UiRequest::Close { channel } => host.close_channel(channel),
-        UiRequest::Wake { app } => host.wake(app),
-        UiRequest::Hold { app, held } => host.park_gate.borrow_mut().hold(app, held),
-        UiRequest::ShowSignIn { force } => host.show_sign_in(force),
-        UiRequest::SignedIn => host.signed_in(),
-        UiRequest::DismissSignIn => host.closed_by_user(),
-        UiRequest::SignInAt { url } => host.sign_in_at(&url),
+        UiRequest::Wake { app } => {
+            let url = host.current_url(app);
+            let actions = host.flow.borrow_mut().wake(app, &url, Instant::now());
+            host.apply(actions);
+        }
+        UiRequest::Hold { app, held } => host.flow.borrow_mut().gate().hold(app, held),
+        UiRequest::ShowSignIn { force } => {
+            let url = host.primary_url();
+            let actions = host.flow.borrow_mut().show_sign_in(force, &url);
+            host.apply(actions);
+        }
+        UiRequest::SignedIn => {
+            let url = host.primary_url();
+            let actions = host.flow.borrow_mut().signed_in(&url);
+            host.apply(actions);
+        }
+        UiRequest::DismissSignIn => {
+            let actions = host.flow.borrow_mut().closed_by_user();
+            host.apply(actions);
+        }
+        UiRequest::SignInAt { url } => {
+            if policy::navigation(&url, true, false, host.config.rules) == Navigation::Allow {
+                let actions = host.flow.borrow_mut().sign_in_at(&url);
+                host.apply(actions);
+            }
+        }
     }
-}
-
-fn is_running_app(app: App, url: &str) -> bool {
-    app.is_app_url(url) && !app.is_park_url(url)
-}
-
-/// The view only ever loads its app; any other web page in it is part of a sign-in, Microsoft's
-/// or that of the identity provider the tenant federates to.
-fn is_sign_in_page(app: App, url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
-        && !app.is_app_url(url)
 }
 
 impl Host {
@@ -383,8 +469,100 @@ impl Host {
             .unwrap_or_default()
     }
 
-    fn primary(&self) -> Option<App> {
-        self.config.apps.first().copied()
+    fn primary_url(&self) -> String {
+        let primary = self.flow.borrow().primary();
+        primary.map(|app| self.current_url(app)).unwrap_or_default()
+    }
+
+    fn cookie_store(&self) -> Retained<WKHTTPCookieStore> {
+        unsafe { self.store.httpCookieStore() }
+    }
+
+    /// Carries out what the flow decided.
+    fn apply(self: &Rc<Self>, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Show(app) => self.show_window(app),
+                Action::Hide => self.hide_window(),
+                Action::ShowLater { app, generation } => after(LOGIN_SHOW_DELAY, move |host| {
+                    let url = host.current_url(app);
+                    let actions = host.flow.borrow_mut().show_due(app, generation, &url);
+                    host.apply(actions);
+                }),
+                Action::Load(app, destination) => {
+                    let url = self.destination_url(app, destination);
+                    if let Some(view) = self.view(app) {
+                        load(&view.web_view, &url);
+                    }
+                }
+                Action::Reload(app) => {
+                    if let Some(view) = self.view(app) {
+                        unsafe { view.web_view.reload() };
+                    }
+                }
+                Action::ParkLater {
+                    app,
+                    generation,
+                    delay,
+                } => after(delay, move |host| {
+                    let url = host.current_url(app);
+                    let actions = host.flow.borrow_mut().park_due(app, generation, &url);
+                    host.apply(actions);
+                }),
+                Action::ClosePopups => self.close_popups(),
+                Action::RunWaiting(app) => {
+                    let waiting = self.waiting.borrow_mut().remove(&app);
+                    for (channel, command) in waiting.into_iter().flatten() {
+                        if !command.is_closed() {
+                            self.call(app, channel, command);
+                        }
+                    }
+                }
+                Action::FailWaiting(app) => {
+                    let waiting = self.waiting.borrow_mut().remove(&app);
+                    for (_, command) in waiting.into_iter().flatten() {
+                        command.respond(Err(Error::NoAppTab));
+                    }
+                }
+                Action::RetryStartLater(app) => after(START_RETRY_DELAY, move |host| {
+                    let actions = host.flow.borrow_mut().start_retry_due(app);
+                    host.apply(actions);
+                }),
+            }
+        }
+    }
+
+    fn destination_url(&self, app: App, destination: Destination) -> String {
+        let pages = &self.config.pages;
+        match destination {
+            Destination::Start { mcas } => {
+                pages.start_url(app, mcas, (self.config.login_hint)().as_deref())
+            }
+            Destination::Guest(url) => url,
+            Destination::Park { mcas } => pages.park_url(app, mcas),
+        }
+    }
+
+    fn show_window(&self, app: App) {
+        let Some(view) = self.view(app) else {
+            return;
+        };
+        if !view.window.isVisible() {
+            view.window.center();
+        }
+        view.window.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(self.mtm).activate();
+        self.state
+            .send_if_modified(|state| !std::mem::replace(&mut state.window_visible, true));
+    }
+
+    fn hide_window(&self) {
+        for view in self.views.values() {
+            view.window.orderOut(None);
+        }
+        self.close_popups();
+        self.state
+            .send_if_modified(|state| std::mem::replace(&mut state.window_visible, false));
     }
 
     fn call(self: &Rc<Self>, app: App, channel: u64, command: TabCommand) {
@@ -407,11 +585,19 @@ impl Host {
         let web_view = view.web_view.clone();
         match operation {
             Operation::Acknowledge => command.respond(Ok(json!({}))),
-            Operation::Evaluate(Evaluation::Expression(expression)) => {
-                self.evaluate(app, &web_view, &expression, command)
-            }
-            Operation::Evaluate(Evaluation::Script(source)) => {
-                self.run_script(&web_view, &source, Some(command))
+            Operation::Evaluate(evaluation) => {
+                // As on the Chrome path, the session's calls reach the app's page only.
+                if !self.config.pages.is_app_url(app, &url_of(&web_view)) {
+                    return command.respond(Err(Error::NoAppTab));
+                }
+                match evaluation {
+                    Evaluation::Expression(expression) => {
+                        self.evaluate(app, &web_view, &expression, command)
+                    }
+                    Evaluation::Script(source) => {
+                        self.run_script(&web_view, &source, Some(command))
+                    }
+                }
             }
             Operation::AddBinding(name) => self.add_binding(app, channel, &name, command),
             Operation::AddScript(source) => {
@@ -454,8 +640,8 @@ impl Host {
                     .unwrap_or_default();
                 command.respond(Ok(command::targets(app, &url_of(&web_view), &title)));
             }
-            Operation::GetCookies => get_cookies(&web_view, command),
-            Operation::SetCookies(specs) => set_cookies(&web_view, &specs, command),
+            Operation::GetCookies => self.get_cookies(command),
+            Operation::SetCookies(specs) => self.set_cookies(&specs, command),
         }
     }
 
@@ -466,15 +652,16 @@ impl Host {
         expression: &str,
         command: TabCommand,
     ) {
-        self.park_gate.borrow_mut().command_started(app);
-        let body = NSString::from_str(&command::expression_body(expression));
+        self.flow.borrow_mut().gate().command_started(app);
+        let origins = self.config.pages.app_origins(app);
+        let body = NSString::from_str(&command::expression_body(expression, &origins));
         let reply = Cell::new(Some(command));
         let block = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
             let Some(command) = reply.take() else {
                 return;
             };
             if let Some(host) = host() {
-                host.park_gate.borrow_mut().command_finished(app);
+                host.flow.borrow_mut().gate().command_finished(app);
             }
             let outcome = match unsafe { error.as_ref() } {
                 Some(error) => Err(script_failure(error)),
@@ -487,6 +674,9 @@ impl Host {
                 command.respond(match outcome {
                     Ok(text) => command::expression_value(text.as_deref())
                         .map(|value| command::evaluate_answer(Ok(value))),
+                    Err(ScriptFailure::Thrown(text)) if command::is_not_app_page(&text) => {
+                        Err(Error::NoAppTab)
+                    }
                     Err(ScriptFailure::Thrown(text)) => Ok(command::evaluate_answer(Err(text))),
                     Err(ScriptFailure::Unreportable) => {
                         Ok(command::evaluate_answer(Ok(Value::Null)))
@@ -679,186 +869,52 @@ impl Host {
         });
     }
 
-    fn on_commit(self: &Rc<Self>, app: App, url: &str) {
-        self.note_url(app, url);
-        self.publish(app, &command::frame_navigated(app, url), None);
-        let waiting = self.before_first_page.borrow_mut().remove(&app);
-        for (channel, command) in waiting.into_iter().flatten() {
-            self.call(app, channel, command);
-        }
-        if is_sign_in_page(app, url) {
-            self.login_seen.set(true);
-            if self.show_on_login.replace(false) && !self.closed_by_user.get() {
-                self.show(app);
-            } else {
-                self.show_after_delay(app);
-            }
-        } else if app.is_app_url(url) && self.login_seen.replace(false) {
-            self.hide();
-        }
+    fn on_commit(self: &Rc<Self>, web_view: &WKWebView) {
+        let url = url_of(web_view);
+        let Some(app) = self.app_of(web_view) else {
+            self.popup_committed(web_view, &url);
+            return;
+        };
+        self.note_url(app, &url);
+        self.publish(app, &command::frame_navigated(app, &url), None);
+        let actions = self.flow.borrow_mut().commit(app, &url, Instant::now());
+        self.apply(actions);
     }
 
     fn on_finish(self: &Rc<Self>, app: App, url: &str) {
         self.note_url(app, url);
-        if self.config.park && is_running_app(app, url) {
-            self.schedule_park(app, PARK_DELAY);
-        }
+        let actions = self.flow.borrow_mut().finish(app, url);
+        self.apply(actions);
     }
 
-    fn show_after_delay(self: &Rc<Self>, app: App) {
-        let generation = self.login_generation.get() + 1;
-        self.login_generation.set(generation);
-        after(LOGIN_SHOW_DELAY, move |host| {
-            if host.login_generation.get() == generation
-                && is_sign_in_page(app, &host.current_url(app))
-                && !host.window_visible()
-                && !host.closed_by_user.get()
-            {
-                host.show(app);
-            }
-        });
-    }
-
-    fn window_visible(&self) -> bool {
-        self.views.values().any(|view| view.window.isVisible())
-    }
-
-    fn show(&self, app: App) {
-        let Some(view) = self.view(app).filter(|_| self.config.show_window) else {
+    fn on_load_failed(self: &Rc<Self>, web_view: &WKWebView, error: &NSError) {
+        let Some(app) = self.app_of(web_view) else {
             return;
         };
-        if !view.window.isVisible() {
-            view.window.center();
-            self.login_seen
-                .set(is_sign_in_page(app, &url_of(&view.web_view)));
-        }
-        view.window.makeKeyAndOrderFront(None);
-        NSApplication::sharedApplication(self.mtm).activate();
-        self.state
-            .send_if_modified(|state| !std::mem::replace(&mut state.window_visible, true));
-    }
-
-    fn hide(&self) {
-        for view in self.views.values() {
-            view.window.orderOut(None);
-        }
-        self.login_seen.set(false);
-        self.show_on_login.set(false);
-        self.state
-            .send_if_modified(|state| std::mem::replace(&mut state.window_visible, false));
-    }
-
-    fn closed_by_user(&self) {
-        self.closed_by_user.set(true);
-        self.hide();
-    }
-
-    /// The session is online: the window may open by itself again, and hides unless it shows a
-    /// sign-in still going on, e.g. a guest org's.
-    fn signed_in(&self) {
-        self.closed_by_user.set(false);
-        let on_sign_in = self
-            .primary()
-            .is_some_and(|app| is_sign_in_page(app, &self.current_url(app)));
-        if !on_sign_in {
-            self.hide();
-        }
-    }
-
-    /// `force` is the user asking for the window; without it a closed window stays closed and a
-    /// sign-in page shows only once it stays longer than single sign-on takes.
-    fn show_sign_in(self: &Rc<Self>, force: bool) {
-        let Some(app) = self.primary() else {
-            return;
-        };
-        if force {
-            self.closed_by_user.set(false);
-        } else if self.closed_by_user.get() {
-            return;
-        }
-        let url = self.current_url(app);
-        if is_sign_in_page(app, &url) {
-            match force {
-                true => self.show(app),
-                false => self.show_after_delay(app),
-            }
-            return;
-        }
-        if force {
-            self.show(app);
-            if !is_running_app(app, &url)
-                && let Some(view) = self.view(app)
-            {
-                load(&view.web_view, &self.start_url(app, &url));
-            }
-        }
-    }
-
-    fn sign_in_at(self: &Rc<Self>, url: &str) {
-        let Some(view) = self.primary().and_then(|app| self.view(app)) else {
-            return;
-        };
-        if policy::navigation(url, true, false, self.config.rules) == Navigation::Allow {
-            self.closed_by_user.set(false);
-            self.show_on_login.set(true);
-            *self.guest_start.borrow_mut() = Some(url.to_owned());
-            load(&view.web_view, url);
-        }
-    }
-
-    /// Where `app` starts again on the origin of `like`: the guest org while one is open.
-    fn start_url(&self, app: App, like: &str) -> String {
-        if Some(app) == self.primary()
-            && let Some(guest) = self.guest_start.borrow().clone()
+        let code = error.code();
+        if code == NSURL_ERROR_CANCELLED
+            || (code == FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE
+                && error.domain().to_string() == WEBKIT_ERROR_DOMAIN)
         {
-            return guest;
+            return;
         }
-        policy::start_url(
-            app,
-            is_mcas_url(like),
-            (self.config.login_hint)().as_deref(),
-        )
+        (self.config.log)(&format!(
+            "webkit: {app} page did not load: {}",
+            error.localizedDescription()
+        ));
+        let actions = self.flow.borrow_mut().load_failed(app);
+        self.apply(actions);
     }
 
-    fn wake(self: &Rc<Self>, app: App) {
-        let Some(view) = self.view(app) else {
+    fn on_process_ended(self: &Rc<Self>, web_view: &WKWebView) {
+        let Some(app) = self.app_of(web_view) else {
             return;
         };
-        let url = url_of(&view.web_view);
-        if is_sign_in_page(app, &url) {
-            if !self.window_visible() && !self.closed_by_user.get() {
-                self.show(app);
-            }
-            return;
-        }
-        if is_running_app(app, &url) {
-            unsafe { view.web_view.reload() };
-        } else {
-            load(&view.web_view, &self.start_url(app, &url));
-        }
-    }
-
-    fn schedule_park(self: &Rc<Self>, app: App, delay: Duration) {
-        let generation = self.park_generation.get() + 1;
-        self.park_generation.set(generation);
-        after(delay, move |host| {
-            if host.park_generation.get() != generation {
-                return;
-            }
-            let url = host.current_url(app);
-            if !is_running_app(app, &url) || host.window_visible() {
-                return;
-            }
-            let decision = host.park_gate.borrow_mut().decide(app);
-            match decision {
-                ParkDecision::Park => {
-                    if let Some(view) = host.view(app) {
-                        load(&view.web_view, app.park_url(is_mcas_url(&url)));
-                    }
-                }
-                ParkDecision::Wait => host.schedule_park(app, PARK_DELAY),
-            }
-        });
+        (self.config.log)(&format!(
+            "webkit: {app} page process ended, loading it again"
+        ));
+        let actions = self.flow.borrow_mut().process_ended(app, &url_of(web_view));
+        self.apply(actions);
     }
 
     fn on_script_message(&self, message: &WKScriptMessage) {
@@ -872,15 +928,8 @@ impl Host {
         if !unsafe { frame.isMainFrame() } {
             return;
         }
-        let origin = unsafe { frame.securityOrigin() };
-        let origin = unsafe {
-            policy::origin_url(
-                &origin.protocol().to_string(),
-                &origin.host().to_string(),
-                origin.port() as i64,
-            )
-        };
-        if !(self.config.trusted_origin)(&origin) {
+        let origin = origin_of(&*unsafe { frame.securityOrigin() });
+        if !self.config.pages.trusted_binding_origin(app, &origin) {
             return;
         }
         let name = unsafe { message.name() }.to_string();
@@ -892,23 +941,36 @@ impl Host {
         self.publish(app, &event, Some(&name));
     }
 
-    fn decide_navigation(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
-        let request = unsafe { action.request() };
-        let url = request
-            .URL()
-            .and_then(|url| url.absoluteString())
-            .map(|url| url.to_string())
-            .unwrap_or_default();
+    fn decide_navigation(
+        &self,
+        web_view: &WKWebView,
+        action: &WKNavigationAction,
+    ) -> WKNavigationActionPolicy {
+        let url = request_url(action);
         let main_frame =
             unsafe { action.targetFrame() }.is_none_or(|frame| unsafe { frame.isMainFrame() });
         let link_click = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
-        match policy::navigation(&url, main_frame, link_click, self.config.rules) {
+        let rules = self.config.rules;
+        let navigation = if main_frame && self.app_of(web_view).is_none() {
+            policy::popup_navigation(&url, link_click, rules)
+        } else {
+            policy::navigation(&url, main_frame, link_click, rules)
+        };
+        match navigation {
             Navigation::Allow => WKNavigationActionPolicy::Allow,
             Navigation::Cancel => WKNavigationActionPolicy::Cancel,
             Navigation::OpenExternally(url) => {
-                (self.config.open_external)(&url);
+                self.open_external(&url);
                 WKNavigationActionPolicy::Cancel
             }
+        }
+    }
+
+    fn open_external(&self, url: &str) {
+        if self.external.borrow_mut().allow(Instant::now()) {
+            (self.config.open_external)(url);
+        } else {
+            (self.config.log)("webkit: a link was not opened, too many in a short time");
         }
     }
 
@@ -917,15 +979,17 @@ impl Host {
         configuration: &WKWebViewConfiguration,
         action: &WKNavigationAction,
     ) -> Option<Retained<WKWebView>> {
-        let url = unsafe { action.request() }
-            .URL()
-            .and_then(|url| url.absoluteString())
-            .map(|url| url.to_string())
-            .unwrap_or_default();
-        match policy::popup(&url, self.config.rules) {
+        let url = request_url(action);
+        let from_microsoft = unsafe { action.sourceFrame() }.is_some_and(|frame| {
+            let main_frame = unsafe { frame.isMainFrame() };
+            let origin = origin_of(&*unsafe { frame.securityOrigin() });
+            main_frame && policy::is_microsoft_origin(&origin, self.config.rules)
+        });
+        let link_click = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
+        match policy::popup(&url, from_microsoft, link_click, self.config.rules) {
             Popup::Embed => {
                 let web_view = new_web_view(self.mtm, configuration, &self.delegate);
-                let window = new_window(self.mtm, &self.config.window_title, &self.delegate);
+                let window = new_window(self.mtm, &self.popup_title(&url), &self.delegate);
                 window.setContentView(Some(&web_view));
                 window.makeKeyAndOrderFront(None);
                 self.popups.borrow_mut().push(PopupView {
@@ -935,28 +999,313 @@ impl Host {
                 Some(web_view)
             }
             Popup::OpenExternally(url) => {
-                (self.config.open_external)(&url);
+                self.open_external(&url);
                 None
             }
             Popup::Refuse => None,
         }
     }
 
-    fn close_popup(&self, matches: impl Fn(&PopupView) -> bool) -> bool {
+    /// A popup names the host of its page, so the user sees where they type.
+    fn popup_title(&self, url: &str) -> String {
+        match url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+        {
+            Some(host) => format!("{} ({host})", self.config.window_title),
+            None => self.config.window_title.clone(),
+        }
+    }
+
+    fn popup_committed(&self, web_view: &WKWebView, url: &str) {
+        let popups = self.popups.borrow();
+        if let Some(popup) = popups
+            .iter()
+            .find(|popup| std::ptr::eq(&*popup.web_view, web_view))
+        {
+            popup
+                .window
+                .setTitle(&NSString::from_str(&self.popup_title(url)));
+        }
+    }
+
+    /// Takes the popup out; `close` closes its window, unless AppKit is closing it already.
+    fn close_popup(&self, matches: impl Fn(&PopupView) -> bool, close: bool) -> bool {
         let mut popups = self.popups.borrow_mut();
         let Some(index) = popups.iter().position(matches) else {
             return false;
         };
         let popup = popups.remove(index);
         drop(popups);
-        unsafe {
-            popup.web_view.setNavigationDelegate(None);
-            popup.web_view.setUIDelegate(None);
+        detach_popup(&popup);
+        if close {
+            popup.window.close();
         }
-        popup.window.setDelegate(None);
-        popup.window.close();
+        // The window may be inside its own close right now; it is released on a later turn.
+        after(Duration::ZERO, move |_| drop(popup));
         true
     }
+
+    fn close_popups(&self) {
+        let popups: Vec<PopupView> = self.popups.borrow_mut().drain(..).collect();
+        for popup in popups {
+            detach_popup(&popup);
+            popup.window.close();
+            after(Duration::ZERO, move |_| drop(popup));
+        }
+    }
+
+    /// Puts the saved cookies back into the store as session cookies, then starts the pages.
+    fn restore_cookies(self: &Rc<Self>) {
+        let block = RcBlock::new(|cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let Some(host) = host() else {
+                return;
+            };
+            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| facts_of(&cookie))
+                .collect();
+            let restore = host.vault.borrow().restore(&present);
+            let count = restore.len();
+            let on_disk = present.iter().any(|cookie| cookie.expires.is_some());
+            host.write_cookies(session_writes(&restore), move |host| match on_disk {
+                true => host.sweep_cookie_file(count),
+                false => host.restored(count),
+            });
+        });
+        unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    /// The store started with persistent cookies, which WebKit read from its cookie file: left
+    /// by a build without the vault, or written before they became session cookies. WebKit
+    /// rewrites that file only when a persistent cookie remains, so converting them is not
+    /// enough: they move into the vault, the store's cookie data goes, file included, and the
+    /// session copies come back, all before a page loads.
+    fn sweep_cookie_file(self: &Rc<Self>, restored: usize) {
+        let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let Some(this) = host() else {
+                return;
+            };
+            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| facts_of(&cookie))
+                .collect();
+            let moved = present
+                .iter()
+                .filter(|cookie| cookie.expires.is_some())
+                .count();
+            if this.vault.borrow_mut().sync(&present, unix_now()).changed {
+                this.save_vault();
+            }
+            let removed = RcBlock::new(move || {
+                let Some(host) = host() else {
+                    return;
+                };
+                let writes = session_writes(&host.vault.borrow().restore(&[]));
+                host.write_cookies(writes, move |host| {
+                    (host.config.log)(&format!(
+                        "webkit: cookies moved from the cookie file to the keychain: {moved}"
+                    ));
+                    host.restored(restored);
+                });
+            });
+            let cookie_data = NSSet::from_slice(&[unsafe { WKWebsiteDataTypeCookies }]);
+            unsafe {
+                this.store
+                    .removeDataOfTypes_modifiedSince_completionHandler(
+                        &cookie_data,
+                        &NSDate::distantPast(),
+                        &removed,
+                    )
+            };
+        });
+        unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    fn restored(self: &Rc<Self>, count: usize) {
+        (self.config.log)(&format!("webkit: {count} saved cookies restored"));
+        self.cookies_restored.set(true);
+        self.cookies_changed();
+        if self.config.load_start_pages {
+            let actions: Vec<Action> = self
+                .config
+                .apps
+                .iter()
+                .map(|&app| Action::Load(app, self.flow.borrow().start(app, "")))
+                .collect();
+            self.apply(actions);
+        }
+        self.state.send_modify(|state| {
+            state.ready = true;
+            state.failure = None;
+        });
+    }
+
+    /// Something in the store changed: a response or the page set a cookie, or the host did.
+    fn cookies_changed(self: &Rc<Self>) {
+        self.cookie_look_wanted.set(true);
+        self.look_at_cookies();
+    }
+
+    /// Moves the store's persistent cookies into the vault and stores them again as session
+    /// cookies, which WebKit keeps off its cookie file. WebKit writes that file a moment after a
+    /// change, so this runs at once; one look at a time, and none while the host's own writes
+    /// are in flight, since the store would not hold them yet.
+    fn look_at_cookies(self: &Rc<Self>) {
+        if !self.cookies_restored.get()
+            || self.cookie_writes.get() > 0
+            || self.cookie_look_running.get()
+            || !self.cookie_look_wanted.get()
+        {
+            return;
+        }
+        self.cookie_look_wanted.set(false);
+        self.cookie_look_running.set(true);
+        let block = RcBlock::new(|cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let Some(host) = host() else {
+                return;
+            };
+            host.cookie_look_running.set(false);
+            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| facts_of(&cookie))
+                .collect();
+            let changes = host.vault.borrow_mut().sync(&present, unix_now());
+            if changes.changed {
+                host.save_vault();
+            }
+            let session = changes.session.iter().map(|cookie| (cookie, false));
+            let expired = changes.expired.iter().map(|cookie| (cookie, true));
+            let writes = session
+                .chain(expired)
+                .filter_map(|(cookie, delete)| {
+                    let cookie = ns_cookie(&session_spec(cookie))?;
+                    Some(match delete {
+                        true => CookieWrite::Delete(cookie),
+                        false => CookieWrite::Set(cookie),
+                    })
+                })
+                .collect();
+            host.write_cookies(writes, |host| host.look_at_cookies());
+        });
+        unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    fn save_vault(&self) {
+        self.saver.save(self.vault.borrow().write());
+    }
+
+    /// Writes `writes` to the store, then calls `then`.
+    fn write_cookies(
+        self: &Rc<Self>,
+        writes: Vec<CookieWrite>,
+        then: impl FnOnce(Rc<Host>) + 'static,
+    ) {
+        if writes.is_empty() {
+            then(self.clone());
+            return;
+        }
+        let store = self.cookie_store();
+        self.cookie_writes
+            .set(self.cookie_writes.get() + writes.len());
+        let left = Rc::new(Cell::new(writes.len()));
+        let then: AfterWrites = Rc::new(Cell::new(Some(Box::new(then))));
+        for write in writes {
+            let (left, then) = (left.clone(), then.clone());
+            let block = RcBlock::new(move || {
+                let Some(host) = host() else {
+                    return;
+                };
+                host.cookie_writes
+                    .set(host.cookie_writes.get().saturating_sub(1));
+                left.set(left.get().saturating_sub(1));
+                if left.get() == 0
+                    && let Some(then) = then.take()
+                {
+                    then(host.clone());
+                }
+                host.look_at_cookies();
+            });
+            match write {
+                CookieWrite::Set(cookie) => unsafe {
+                    store.setCookie_completionHandler(&cookie, Some(&block))
+                },
+                CookieWrite::Delete(cookie) => unsafe {
+                    store.deleteCookie_completionHandler(&cookie, Some(&block))
+                },
+            }
+        }
+    }
+
+    /// `Storage.getCookies`: the store's cookies, with the expiry the vault keeps for them.
+    fn get_cookies(&self, command: TabCommand) {
+        let reply = Cell::new(Some(command));
+        let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let Some(command) = reply.take() else {
+                return;
+            };
+            let Some(host) = host() else {
+                return command.respond(Err(Error::NoAppTab));
+            };
+            let vault = host.vault.borrow();
+            let facts: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| {
+                    let mut facts = facts_of(&cookie);
+                    facts.expires = facts.expires.or_else(|| vault.expiry(&facts));
+                    facts
+                })
+                .collect();
+            command.respond(Ok(cookies::cdp_cookies(&facts)));
+        });
+        unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    /// `Storage.setCookies`: an expiry goes to the vault, the cookie into the store as a
+    /// session cookie.
+    fn set_cookies(self: &Rc<Self>, specs: &[CookieSpec], command: TabCommand) {
+        let mut writes = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let session = CookieSpec {
+                expires: None,
+                ..spec.clone()
+            };
+            match ns_cookie(&session) {
+                Some(cookie) => writes.push(CookieWrite::Set(cookie)),
+                None => {
+                    return command.respond(Err(Error::Cdp(format!(
+                        "cookie {} was not accepted",
+                        spec.name
+                    ))));
+                }
+            }
+        }
+        let mut changed = false;
+        for spec in specs {
+            changed |= self.vault.borrow_mut().write_spec(spec);
+        }
+        if changed {
+            self.save_vault();
+        }
+        self.write_cookies(writes, move |_| command.respond(Ok(json!({}))));
+    }
+}
+
+fn session_writes(cookies: &[CookieFacts]) -> Vec<CookieWrite> {
+    cookies
+        .iter()
+        .filter_map(|cookie| ns_cookie(&session_spec(cookie)))
+        .map(CookieWrite::Set)
+        .collect()
+}
+
+fn detach_popup(popup: &PopupView) {
+    unsafe {
+        popup.web_view.stopLoading();
+        popup.web_view.setNavigationDelegate(None);
+        popup.web_view.setUIDelegate(None);
+    }
+    popup.window.setDelegate(None);
 }
 
 /// Runs `work` on the main thread after `delay`, if the host still runs then.
@@ -971,10 +1320,10 @@ fn after(delay: Duration, work: impl FnOnce(Rc<Host>) + 'static) {
     });
 }
 
-/// Work created on the main thread that only ever runs on the main queue.
+/// Work created on the main thread that only ever runs, or is dropped, on the main queue.
 struct MainThreadWork(Box<dyn FnOnce(Rc<Host>)>);
 
-// SAFETY: built on the main thread and run only by the main queue, so it never runs elsewhere.
+// SAFETY: built on the main thread and run or dropped only by the main queue.
 unsafe impl Send for MainThreadWork {}
 
 fn off_main_thread(work: impl FnOnce() + Send + 'static) {
@@ -1013,25 +1362,6 @@ fn script_failure(error: &NSError) -> ScriptFailure {
     ScriptFailure::Failed(error.localizedDescription().to_string())
 }
 
-fn get_cookies(web_view: &WKWebView, command: TabCommand) {
-    let store = unsafe {
-        web_view
-            .configuration()
-            .websiteDataStore()
-            .httpCookieStore()
-    };
-    let reply = Cell::new(Some(command));
-    let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-        let Some(command) = reply.take() else {
-            return;
-        };
-        let cookies = unsafe { cookies.as_ref() };
-        let facts: Vec<CookieFacts> = cookies.iter().map(|cookie| facts_of(&cookie)).collect();
-        command.respond(Ok(cookies::cdp_cookies(&facts)));
-    });
-    unsafe { store.getAllCookies(&block) };
-}
-
 fn facts_of(cookie: &NSHTTPCookie) -> CookieFacts {
     let same_site = cookie.sameSitePolicy().and_then(|policy| {
         if &*policy == unsafe { NSHTTPCookieSameSiteLax } {
@@ -1060,41 +1390,25 @@ fn facts_of(cookie: &NSHTTPCookie) -> CookieFacts {
     }
 }
 
-fn set_cookies(web_view: &WKWebView, specs: &[CookieSpec], command: TabCommand) {
-    let mut built = Vec::with_capacity(specs.len());
-    for spec in specs {
-        match ns_cookie(spec) {
-            Some(cookie) => built.push(cookie),
-            None => {
-                return command.respond(Err(Error::Cdp(format!(
-                    "cookie {} was not accepted",
-                    spec.name
-                ))));
-            }
+/// The cookie as the store keeps it: without an expiry, so WebKit never writes it to disk.
+fn session_spec(cookie: &CookieFacts) -> CookieSpec {
+    let target = if cookie.domain.starts_with('.') {
+        CookieTarget::Domain(cookie.domain.clone())
+    } else {
+        CookieTarget::Host {
+            origin_url: format!("https://{}/", cookie.domain),
+            host: cookie.domain.clone(),
         }
-    }
-    if built.is_empty() {
-        return command.respond(Ok(json!({})));
-    }
-    let store = unsafe {
-        web_view
-            .configuration()
-            .websiteDataStore()
-            .httpCookieStore()
     };
-    let left = Rc::new(Cell::new(built.len()));
-    let reply = Rc::new(Cell::new(Some(command)));
-    for cookie in built {
-        let (left, reply) = (left.clone(), reply.clone());
-        let block = RcBlock::new(move || {
-            left.set(left.get().saturating_sub(1));
-            if left.get() == 0
-                && let Some(command) = reply.take()
-            {
-                command.respond(Ok(json!({})));
-            }
-        });
-        unsafe { store.setCookie_completionHandler(&cookie, Some(&block)) };
+    CookieSpec {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        target,
+        path: cookie.path.clone(),
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: cookie.same_site,
+        expires: None,
     }
 }
 
@@ -1160,12 +1474,12 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             action: &WKNavigationAction,
             decision: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             let policy = match host() {
-                Some(host) => host.decide_navigation(action),
+                Some(host) => host.decide_navigation(web_view, action),
                 None => WKNavigationActionPolicy::Cancel,
             };
             decision.call((policy,));
@@ -1181,12 +1495,22 @@ define_class!(
             note_url(web_view);
         }
 
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn did_fail_provisional(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            if let Some(host) = host() {
+                host.on_load_failed(web_view, error);
+            }
+        }
+
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            if let Some(host) = host()
-                && let Some(app) = host.app_of(web_view)
-            {
-                host.on_commit(app, &url_of(web_view));
+            if let Some(host) = host() {
+                host.on_commit(web_view);
             }
         }
 
@@ -1199,13 +1523,22 @@ define_class!(
             }
         }
 
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn did_fail(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            if let Some(host) = host() {
+                host.on_load_failed(web_view, error);
+            }
+        }
+
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn content_process_terminated(&self, web_view: &WKWebView) {
-            if let Some(host) = host()
-                && let Some(app) = host.app_of(web_view)
-            {
-                (host.config.log)(&format!("webkit: {app} page process ended, reloading"));
-                unsafe { web_view.reload() };
+            if let Some(host) = host() {
+                host.on_process_ended(web_view);
             }
         }
     }
@@ -1225,8 +1558,21 @@ define_class!(
         #[unsafe(method(webViewDidClose:))]
         fn did_close(&self, web_view: &WKWebView) {
             if let Some(host) = host() {
-                host.close_popup(|popup| std::ptr::eq(&*popup.web_view, web_view));
+                host.close_popup(|popup| std::ptr::eq(&*popup.web_view, web_view), true);
             }
+        }
+
+        // Teams calls run natively; the sign-in never needs the camera or microphone.
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media_capture(
+            &self,
+            _web_view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            _kind: WKMediaCaptureType,
+            decision: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decision.call((WKPermissionDecision::Deny,));
         }
     }
 
@@ -1243,16 +1589,28 @@ define_class!(
         }
     }
 
+    unsafe impl WKHTTPCookieStoreObserver for Delegate {
+        #[unsafe(method(cookiesDidChangeInCookieStore:))]
+        fn cookies_did_change(&self, _store: &WKHTTPCookieStore) {
+            if let Some(host) = host() {
+                host.cookies_changed();
+            }
+        }
+    }
+
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, window: &NSWindow) -> bool {
             // The view windows only hide, so their pages keep running; a popup really closes.
             match host() {
                 Some(host) => {
-                    if !host.close_popup(|popup| std::ptr::eq(&*popup.window, window)) {
-                        host.closed_by_user();
+                    let popup =
+                        host.close_popup(|popup| std::ptr::eq(&*popup.window, window), false);
+                    if !popup {
+                        let actions = host.flow.borrow_mut().closed_by_user();
+                        host.apply(actions);
                     }
-                    false
+                    popup
                 }
                 None => true,
             }

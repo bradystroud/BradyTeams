@@ -6,6 +6,9 @@ use session::{App, Error, Result};
 
 use crate::cookies::{self, CookieSpec};
 
+/// What the guard of [`expression_body`] throws when the main frame is not the app.
+const NOT_APP_PAGE: &str = "rusty-teams: the main frame is not the app";
+
 /// One CDP method as the web view host carries it out.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Operation {
@@ -96,12 +99,35 @@ fn is_binding_name(name: &str) -> bool {
 /// The body of the async function that `callAsyncJavaScript` runs for an expression. The value is
 /// serialised in the page and wrapped in an array, so `undefined` and values JSON cannot carry
 /// come back as `null`, as CDP's `returnByValue` reports them.
-pub(crate) fn expression_body(expression: &str) -> String {
+///
+/// It first throws unless the main frame is on one of `app_origins`: the session's calls are
+/// meant for the app, as the Chrome path finds the app's tab first, never for a sign-in page.
+/// `location` cannot be shadowed by a page, and plain string comparisons cannot be patched.
+pub(crate) fn expression_body(expression: &str, app_origins: &[String]) -> String {
     let mut expression = expression.trim_end();
     while let Some(rest) = expression.strip_suffix(';') {
         expression = rest.trim_end();
     }
-    format!("return JSON.stringify([await (\n{expression}\n)]);")
+    let elsewhere = app_origins
+        .iter()
+        .map(|origin| format!("location.origin !== {}", Value::from(origin.as_str())))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let elsewhere = if elsewhere.is_empty() {
+        "true".to_owned()
+    } else {
+        elsewhere
+    };
+    let thrown = Value::from(NOT_APP_PAGE);
+    format!(
+        "if ({elsewhere}) throw new Error({thrown});\n\
+         return JSON.stringify([await (\n{expression}\n)]);"
+    )
+}
+
+/// Whether a thrown message is the guard of [`expression_body`].
+pub(crate) fn is_not_app_page(message: &str) -> bool {
+    message.contains(NOT_APP_PAGE)
 }
 
 /// The value inside the array [`expression_body`] returns.
@@ -274,14 +300,33 @@ mod tests {
         }
     }
 
+    fn origins() -> Vec<String> {
+        vec![
+            "https://teams.cloud.microsoft".into(),
+            "https://teams.microsoft.com".into(),
+        ]
+    }
+
     #[test]
     fn an_expression_is_awaited_and_its_trailing_semicolons_go() {
-        assert_eq!(
-            expression_body("(() => 1)();  ;\n"),
-            "return JSON.stringify([await (\n(() => 1)()\n)]);"
+        assert!(
+            expression_body("(() => 1)();  ;\n", &origins())
+                .ends_with("\nreturn JSON.stringify([await (\n(() => 1)()\n)]);")
         );
         // A comment on the last line must not swallow the closing parenthesis.
-        assert!(expression_body("x // note").ends_with("x // note\n)]);"));
+        assert!(expression_body("x // note", &origins()).ends_with("x // note\n)]);"));
+    }
+
+    #[test]
+    fn an_expression_runs_only_on_the_apps_origins() {
+        let body = expression_body("1", &origins());
+        assert!(body.starts_with(
+            "if (location.origin !== \"https://teams.cloud.microsoft\" && \
+             location.origin !== \"https://teams.microsoft.com\") throw new Error("
+        ));
+        assert!(is_not_app_page(&format!("Error: {NOT_APP_PAGE}")));
+        assert!(!is_not_app_page("Error: boom"));
+        assert!(expression_body("1", &[]).starts_with("if (true) throw"));
     }
 
     #[test]

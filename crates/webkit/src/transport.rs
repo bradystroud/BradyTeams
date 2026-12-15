@@ -12,6 +12,8 @@ use session::{
 };
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
+use crate::saver::VaultSaver;
+
 const ENDPOINT_NAME: &str = "WebKit";
 const READY_WAIT: Duration = Duration::from_secs(30);
 
@@ -79,6 +81,7 @@ pub struct WebKitTransport {
     state: watch::Receiver<HostState>,
     ready_wait: Duration,
     next_channel: AtomicU64,
+    saver: Option<Arc<VaultSaver>>,
 }
 
 impl WebKitTransport {
@@ -88,7 +91,19 @@ impl WebKitTransport {
             state,
             ready_wait: READY_WAIT,
             next_channel: AtomicU64::new(1),
+            saver: None,
         }
+    }
+
+    pub(crate) fn with_saver(mut self, saver: Arc<VaultSaver>) -> Self {
+        self.saver = Some(saver);
+        self
+    }
+
+    /// Waits up to `wait` for the persistent cookies to reach the keychain, e.g. before the app
+    /// quits. `false` when a write is still going on.
+    pub fn flush_cookies(&self, wait: Duration) -> bool {
+        self.saver.as_ref().is_none_or(|saver| saver.flush(wait))
     }
 
     /// The host's state, for the sign-in banner and splash.

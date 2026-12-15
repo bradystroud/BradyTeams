@@ -15,10 +15,6 @@ const WORK_CHROME_PROFILE: &str = "rusty-teams-chrome";
 const WORK_FIREFOX_PROFILE: &str = "rusty-teams-firefox";
 const PERSONAL_CHROME_PROFILE: &str = "rusty-teams-chrome-personal";
 const PERSONAL_FIREFOX_PROFILE: &str = "rusty-teams-firefox-personal";
-/// The names of the built-in WebKit view's data stores on macOS, one per context. WebKit keys a
-/// store by UUID, which the `webkit` crate derives from the account-scoped name.
-const WORK_WEBKIT_STORE: &str = "rusty-teams-webkit";
-const PERSONAL_WEBKIT_STORE: &str = "rusty-teams-webkit-personal";
 /// Windows has no managed Chromium profile: a WebView2 user data folder marks a Work install
 /// from before the email-prompt cold start. Must match `WEBVIEW_FOLDER` in `crates/app`.
 #[cfg(windows)]
@@ -76,13 +72,6 @@ impl TeamsContext {
         match self {
             TeamsContext::Work => WORK_FIREFOX_PROFILE,
             TeamsContext::Personal => PERSONAL_FIREFOX_PROFILE,
-        }
-    }
-
-    pub fn webkit_store_name(self) -> &'static str {
-        match self {
-            TeamsContext::Work => WORK_WEBKIT_STORE,
-            TeamsContext::Personal => PERSONAL_WEBKIT_STORE,
         }
     }
 

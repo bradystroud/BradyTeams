@@ -24,8 +24,10 @@ impl BrowserHost {
         let (account, context) = (&self.0.account, self.0.context);
         let app = primary_app(context);
         let typed_email = self.0.typed_email.clone();
+        let generation = crate::webkit_store::generation(account);
+        let data_store = crate::webkit_store::store_id(account, context, generation);
         let transport = webkit::start(webkit::HostConfig {
-            data_store: webkit::data_store_id(&account.scoped(context.webkit_store_name())),
+            data_store,
             apps: match context {
                 TeamsContext::Work => &App::ALL,
                 TeamsContext::Personal => &App::PERSONAL,
@@ -35,12 +37,13 @@ impl BrowserHost {
                 app_base::app_name(),
                 app_base::ui_locale::tr("auth.sign_in")
             ),
+            pages: webkit::Pages::Teams,
             load_start_pages: true,
             show_window: true,
             // Personal Teams Free has never run parked on macOS.
-            park: context == TeamsContext::Work,
+            park: (context == TeamsContext::Work).then_some(crate::linux_park::PARK_DELAY),
             rules: webkit::Rules::default(),
-            trusted_origin: webkit::trusted_binding_origin,
+            vault: Arc::new(crate::webkit_store::KeychainVault::new(&data_store)),
             open_external: Arc::new(open_in_default_browser),
             login_hint: Arc::new(move || login_hint(&|key: &str| store.meta(key), &typed_email)),
             log: |line| app_base::diagnostics::record(line),

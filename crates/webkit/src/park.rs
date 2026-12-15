@@ -40,6 +40,12 @@ impl ParkGate {
         adjust(&mut self.in_flight, app, false);
     }
 
+    /// A new document ends every evaluation of the old one, whose answers may never come.
+    pub(crate) fn page_changed(&mut self, app: App) {
+        self.in_flight.remove(&app);
+        self.command_waits.remove(&app);
+    }
+
     pub(crate) fn decide(&mut self, app: App) -> ParkDecision {
         if self.held(app) {
             return ParkDecision::Wait;
@@ -93,5 +99,18 @@ mod tests {
         assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
         gate.command_finished(App::Teams);
         assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
+    }
+
+    #[test]
+    fn a_new_page_forgets_the_calls_of_the_old_one() {
+        let mut gate = ParkGate::default();
+        gate.command_started(App::Teams);
+        assert_eq!(gate.decide(App::Teams), ParkDecision::Wait);
+        gate.page_changed(App::Teams);
+        assert_eq!(gate.decide(App::Teams), ParkDecision::Park);
+        // The old page's answer arriving late does not count below zero.
+        gate.command_finished(App::Teams);
+        gate.command_started(App::Teams);
+        assert_eq!(gate.decide(App::Teams), ParkDecision::Wait);
     }
 }
