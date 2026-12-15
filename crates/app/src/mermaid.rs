@@ -322,6 +322,12 @@ fn svg_options() -> &'static usvg::Options<'static> {
         usvg::Options {
             font_family: FONT_FAMILY.to_owned(),
             fontdb: Arc::new(fonts),
+            // The diagram source is a file someone sent; an <image href> in the drawing must
+            // never read a local or network path.
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
             ..usvg::Options::default()
         }
     })
