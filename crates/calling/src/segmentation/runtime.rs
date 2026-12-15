@@ -31,13 +31,24 @@ pub fn environment() -> Option<&'static Environment> {
         .as_ref()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const SYSTEM_ONNXRUNTIME: &str = "libonnxruntime.so";
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn library_path() -> Option<std::ffi::OsString> {
+    Some(std::env::var_os("ORT_DYLIB_PATH").unwrap_or_else(|| SYSTEM_ONNXRUNTIME.into()))
+}
+
+/// macOS ships no ONNX Runtime, and `dlopen` of a bare name there also searches the working
+/// directory. Only an absolute path the user set is loaded.
+#[cfg(target_os = "macos")]
+fn library_path() -> Option<std::ffi::OsString> {
+    std::env::var_os("ORT_DYLIB_PATH").filter(|path| std::path::Path::new(path).is_absolute())
+}
 
 #[cfg(not(windows))]
 fn builder() -> Option<ort::environment::EnvironmentBuilder> {
-    let path = std::env::var_os("ORT_DYLIB_PATH").unwrap_or_else(|| SYSTEM_ONNXRUNTIME.into());
-    ort::init_from(path).ok()
+    ort::init_from(library_path()?).ok()
 }
 
 #[cfg(windows)]
