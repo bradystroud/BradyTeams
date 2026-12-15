@@ -11,7 +11,7 @@ pub const ZOOM_STEPS: [f32; 14] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3., 4.,
 ];
 pub const DEFAULT_ZOOM: f32 = 1.;
-const RUSTY_TEAMS_ICON_PNG: &[u8] = include_bytes!("../../app/assets/icon/teams-fast-256.png");
+const RUSTY_TEAMS_ICON_PNG: &[u8] = include_bytes!("../../app/assets/icon/bradyteams-256.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppIcon {
@@ -231,9 +231,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_the_rusty_teams_look() {
+    fn defaults_are_the_brady_teams_look() {
         let settings = AppearanceSettings::default();
-        assert_eq!(settings.color_scheme.id, "rusty-teams");
+        assert_eq!(settings.color_scheme.id, "bradyteams");
         assert_eq!(settings.app_icon, AppIcon::RustyTeams);
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert_eq!(settings.zoom, 1.);

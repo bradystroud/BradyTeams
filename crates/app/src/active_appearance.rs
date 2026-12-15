@@ -155,7 +155,7 @@ mod tests {
             assert_eq!(appearance::load(&store).theme, ThemeChoice::Light);
             set_color_scheme(theme::default_scheme(), &store, cx);
             set_theme(ThemeChoice::Dark, &store, cx);
-            assert_eq!(theme::scheme().id, "rusty-teams");
+            assert_eq!(theme::scheme().id, "bradyteams");
             assert_eq!(theme::shade(), Shade::Dark);
         });
     }
