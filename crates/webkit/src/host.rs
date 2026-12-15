@@ -80,6 +80,11 @@ pub struct HostConfig {
     pub open_external: Arc<dyn Fn(&str) + Send + Sync>,
     /// The user name the start page passes on to Microsoft's sign-in, when it is known.
     pub login_hint: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The app ran behind the MCAS proxy when this store was last used. A proxied tenant's
+    /// MSAL cache is in the proxied origin's storage, so the first page goes there.
+    pub behind_mcas: bool,
+    /// Keeps what [`HostConfig::behind_mcas`] is next time, when the view finds out.
+    pub remember_mcas: Arc<dyn Fn(bool) + Send + Sync>,
     pub log: fn(&str),
 }
 
@@ -300,7 +305,8 @@ fn launch(
         config.load_start_pages,
         config.show_window,
         config.park,
-    );
+    )
+    .behind_mcas(config.behind_mcas);
     let host = Rc::new(Host {
         mtm,
         config,
@@ -581,6 +587,14 @@ impl Host {
                     let actions = host.flow.borrow_mut().start_retry_due(app);
                     host.apply(actions);
                 }),
+                Action::RememberMcas(behind) => {
+                    (self.config.log)(if behind {
+                        "webkit: the app runs behind the MCAS proxy; starts go there"
+                    } else {
+                        "webkit: the app runs on its own host; starts skip the MCAS proxy"
+                    });
+                    (self.config.remember_mcas)(behind);
+                }
             }
         }
     }

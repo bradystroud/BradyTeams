@@ -40,6 +40,10 @@ impl BrowserHost {
             }
         };
         let data_store = crate::webkit_store::store_id(account, context, generation);
+        // Per store: a new store after a sign-out learns the proxy again.
+        let mcas_key = format!("webkit.mcas.{data_store}");
+        let behind_mcas = store.meta(&mcas_key).ok().flatten().as_deref() == Some("1");
+        let mcas_store = store.clone();
         let transport = webkit::start(webkit::HostConfig {
             data_store,
             apps: match context {
@@ -60,6 +64,14 @@ impl BrowserHost {
             vault: Arc::new(crate::webkit_store::KeychainVault::new(&data_store)),
             open_external: Arc::new(open_in_default_browser),
             login_hint: Arc::new(move || login_hint(&|key: &str| store.meta(key), &typed_email)),
+            behind_mcas,
+            remember_mcas: Arc::new(move |behind| {
+                if let Err(error) = mcas_store.set_meta(&mcas_key, if behind { "1" } else { "0" }) {
+                    app_base::diagnostics::record(format!(
+                        "sign-in view: the MCAS proxy cannot be remembered: {error}"
+                    ));
+                }
+            }),
             log: |line| app_base::diagnostics::record(line),
         });
         let _ = self.0.webkit.set(transport.clone());

@@ -252,6 +252,8 @@ mod macos {
             vault: Arc::new(TestVault::new(&store)),
             open_external: Arc::new(|url| panic!("opened {url} outside the view")),
             login_hint: Arc::new(|| None),
+            behind_mcas: false,
+            remember_mcas: Arc::new(|_| {}),
             log: |line| println!("{line}"),
         }
     }

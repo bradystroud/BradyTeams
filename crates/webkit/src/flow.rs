@@ -56,6 +56,9 @@ pub(crate) enum Action {
     FailWaiting(App),
     /// Calls [`Flow::start_retry_due`] after [`START_RETRY_DELAY`].
     RetryStartLater(App),
+    /// The app runs behind the MCAS proxy (`true`) or on its own host (`false`): later starts,
+    /// in this run and the next, go there.
+    RememberMcas(bool),
 }
 
 pub(crate) struct Flow {
@@ -84,6 +87,9 @@ pub(crate) struct Flow {
     retry_pending: HashSet<App>,
     committed_at: HashMap<App, Instant>,
     gate: ParkGate,
+    /// The app ran behind the MCAS proxy, where a proxied tenant's MSAL cache lives: a start
+    /// from anywhere but an app page goes there too.
+    behind_mcas: bool,
 }
 
 impl Flow {
@@ -114,7 +120,14 @@ impl Flow {
             retry_pending: HashSet::new(),
             committed_at: HashMap::new(),
             gate: ParkGate::default(),
+            behind_mcas: false,
         }
+    }
+
+    /// Starts behind the MCAS proxy, as the last run of this store ended.
+    pub(crate) fn behind_mcas(mut self, behind: bool) -> Self {
+        self.behind_mcas = behind;
+        self
     }
 
     #[cfg(test)]
@@ -139,8 +152,11 @@ impl Flow {
     pub(crate) fn start(&self, app: App, like: &str) -> Destination {
         match &self.guest_start {
             Some(guest) if Some(app) == self.primary => Destination::Guest(guest.clone()),
-            _ => Destination::Start {
+            _ if self.pages.is_app_url(app, like) => Destination::Start {
                 mcas: is_mcas_url(like),
+            },
+            _ => Destination::Start {
+                mcas: self.behind_mcas,
             },
         }
     }
@@ -161,6 +177,9 @@ impl Flow {
                 actions.push(self.show_later(app));
             }
         } else if self.pages.is_app_url(app, url) {
+            if is_mcas_url(url) && !std::mem::replace(&mut self.behind_mcas, true) {
+                actions.push(Action::RememberMcas(true));
+            }
             let back_from_sign_in = std::mem::take(&mut self.login_seen);
             if back_from_sign_in || !self.is_guest_start(app, url) {
                 self.show_on_login = false;
@@ -234,15 +253,22 @@ impl Flow {
             return self.park_later(app).into_iter().collect();
         }
         match self.gate.decide(app) {
-            ParkDecision::Park => vec![
-                Action::ClosePopups,
-                Action::Load(
-                    app,
-                    Destination::Park {
-                        mcas: is_mcas_url(url),
-                    },
-                ),
-            ],
+            ParkDecision::Park => {
+                let mut actions = vec![
+                    Action::ClosePopups,
+                    Action::Load(
+                        app,
+                        Destination::Park {
+                            mcas: is_mcas_url(url),
+                        },
+                    ),
+                ];
+                // The app ran here until its park: on its own host, it needs no proxy.
+                if !is_mcas_url(url) && std::mem::take(&mut self.behind_mcas) {
+                    actions.push(Action::RememberMcas(false));
+                }
+                actions
+            }
             ParkDecision::Wait => self.park_later(app).into_iter().collect(),
         }
     }
@@ -638,6 +664,57 @@ mod tests {
             Flow::new(Pages::Teams, &App::ALL, true, true, None)
                 .finish(App::Teams, TEAMS)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_mcas_proxy_is_kept_until_the_app_ran_on_its_own_host() {
+        const PROXIED: &str = "https://teams.cloud.microsoft.mcas.ms/v2/";
+        let now = Instant::now();
+        // A store that ran behind the proxy starts there, from anywhere but an app page.
+        let behind = flow().behind_mcas(true);
+        assert_eq!(
+            behind.start(App::Teams, ""),
+            Destination::Start { mcas: true }
+        );
+        assert_eq!(
+            behind.start(App::Teams, LOGIN),
+            Destination::Start { mcas: true }
+        );
+        assert_eq!(
+            behind.start(App::Teams, TEAMS),
+            Destination::Start { mcas: false }
+        );
+
+        let mut flow = running(now);
+        assert_eq!(
+            flow.start(App::Teams, LOGIN),
+            Destination::Start { mcas: false }
+        );
+        let remember =
+            |actions: Vec<Action>, behind: bool| actions.contains(&Action::RememberMcas(behind));
+        assert!(remember(flow.commit(App::Teams, PROXIED, now), true));
+        assert!(!remember(flow.commit(App::Teams, PROXIED, now), true));
+        assert_eq!(
+            flow.start(App::Teams, LOGIN),
+            Destination::Start { mcas: true }
+        );
+
+        // Parked on the proxy it stays; parked on its own host, which then works, it goes.
+        let generation = park_generation(&flow.finish(App::Teams, PROXIED)).unwrap();
+        assert!(!remember(
+            flow.park_due(App::Teams, generation, PROXIED),
+            false
+        ));
+        flow.commit(App::Teams, TEAMS, now);
+        let generation = park_generation(&flow.finish(App::Teams, TEAMS)).unwrap();
+        assert!(remember(
+            flow.park_due(App::Teams, generation, TEAMS),
+            false
+        ));
+        assert_eq!(
+            flow.start(App::Teams, ""),
+            Destination::Start { mcas: false }
         );
     }
 
