@@ -420,6 +420,22 @@ impl ToastStack {
         Some(self.toasts.remove(index))
     }
 
+    /// Puts back a toast that was taken out with [`ToastStack::remove`], as a new toast with its
+    /// own timer. Used when the OS notification center refuses a notification.
+    pub fn readmit(&mut self, mut toast: ToastModel, now: Instant) -> u64 {
+        self.next_id += 1;
+        toast.id = self.next_id;
+        toast.queued = self.toasts.len() >= MAX_VISIBLE;
+        toast.dismissed = false;
+        toast.hovered = false;
+        toast.reply = ReplyState::Closed;
+        toast.reply_text.clear();
+        toast.timer = ToastTimer::new(now, toast.mentions_me || toast.agent.is_some());
+        toast.fade = Fade::new(0., 1., now, FADE_IN, Curve::Linear);
+        self.toasts.push(toast);
+        self.next_id
+    }
+
     pub fn remove_conversation(&mut self, conversation_id: &str) -> Vec<u64> {
         let matches =
             |toast: &ToastModel| toast.agent.is_none() && toast.conversation_id == conversation_id;
@@ -779,5 +795,22 @@ mod tests {
         let message_id = stack.push(&incoming("a", false), now).id;
         assert_eq!(stack.remove_conversation("a"), vec![message_id]);
         assert!(stack.get(agent_id).is_some());
+    }
+
+    #[test]
+    fn a_readmitted_toast_comes_back_fresh_under_a_new_id() {
+        let mut stack = ToastStack::default();
+        let now = Instant::now();
+        let id = stack.push(&incoming("a", true), now).id;
+        let mut taken = stack.remove(id).unwrap();
+        taken.dismissed = true;
+        let later = now + Duration::from_secs(30);
+        let readmitted = stack.readmit(taken, later);
+        assert_ne!(readmitted, id);
+        let toast = stack.get(readmitted).unwrap();
+        assert!(!toast.dismissed && !toast.queued && toast.mentions_me);
+        assert!(!toast.timer.expired(later + MESSAGE_DURATION));
+        assert!(toast.timer.expired(later + MENTION_DURATION));
+        assert!(stack.push(&incoming("b", false), later).id > readmitted);
     }
 }

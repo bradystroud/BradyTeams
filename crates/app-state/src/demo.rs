@@ -586,6 +586,108 @@ pub fn send_in_chat(
     (chat, record)
 }
 
+/// What `TEAMS_DEMO_MESSAGE` fakes, in turn: a 1:1 chat, a group chat, and a mention.
+const INCOMING_MESSAGES: [(&str, &str, bool); 3] = [
+    (
+        "demo-chat-mara",
+        "Can you look at the release notes before 3?",
+        false,
+    ),
+    (
+        RELEASE_CHAT,
+        "The build is green, I am tagging the release now.",
+        false,
+    ),
+    (
+        UNREAD_CHAT,
+        "<at id=\"0\">Dana</at> can you take the review?",
+        true,
+    ),
+];
+
+/// A message another member sends in `chat`, which then reads as unread. Fakes an incoming
+/// message so notifications can be tried without an account.
+pub fn receive_in_chat(
+    chat: &ChatRecord,
+    html: &str,
+    mentions_me: bool,
+    now: DateTime<Utc>,
+) -> Option<(ChatRecord, MessageRecord)> {
+    let sender = chat
+        .members
+        .iter()
+        .find(|member| member.user_id.as_deref() != Some(DEMO_USER_ID))?;
+    let sender_id = sender.user_id.clone()?;
+    let preview = html.replace("<at id=\"0\">", "").replace("</at>", "");
+    let mut chat = chat.clone();
+    chat.last_message_at = Some(now);
+    chat.preview_at = Some(now);
+    chat.last_message_preview = Some(preview);
+    chat.last_message_sender_id = Some(sender_id.clone());
+    chat.last_message_sender_name = Some(sender.display_name.clone());
+    chat.last_message_deleted = false;
+    chat.unread = true;
+    let record = message(
+        &chat.id,
+        &format!("demo-incoming-{}", now.timestamp_millis()),
+        None,
+        (&sender_id, &sender.display_name),
+        now,
+        html,
+        "[]",
+        false,
+    );
+    let record = if mentions_me {
+        mentioning_me(record)
+    } else {
+        record
+    };
+    Some((chat, record))
+}
+
+impl AppState {
+    /// Fakes the `turn`th message of [`INCOMING_MESSAGES`] in the demo, through the same store
+    /// and events as a synced message, so it notifies like one.
+    pub fn demo_incoming_message(&mut self, turn: usize, cx: &mut gpui_kit::Context<Self>) {
+        if !self.mode.demo {
+            return;
+        }
+        let (chat_id, html, mentions_me) = INCOMING_MESSAGES[turn % INCOMING_MESSAGES.len()];
+        let Some((chat, record)) = self
+            .sidebar
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .and_then(|chat| receive_in_chat(chat, html, mentions_me, Utc::now()))
+        else {
+            return;
+        };
+        self.store_demo_message(chat, record, cx);
+    }
+
+    /// A reply from outside the chat view, such as a notification's Reply, sent in the demo.
+    pub fn demo_reply(&mut self, chat_id: &str, text: &str, cx: &mut gpui_kit::Context<Self>) {
+        let Some(chat) = self.sidebar.chats.iter().find(|chat| chat.id == chat_id) else {
+            return;
+        };
+        let html = teams_core::plain_text_to_html(text);
+        let (chat, record) = send_in_chat(chat, text, &html, Utc::now());
+        self.store_demo_message(chat, record, cx);
+    }
+
+    fn store_demo_message(
+        &mut self,
+        chat: ChatRecord,
+        record: MessageRecord,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let _ = self.store.upsert_chats(std::slice::from_ref(&chat));
+        let _ = self.store.upsert_messages(std::slice::from_ref(&record));
+        self.reload_sidebar(cx);
+        cx.emit(crate::app_state::AppEvent::Messages(chat.id));
+    }
+}
+
 pub fn new_chat(
     existing: &[ChatRecord],
     people: &[(String, String)],
@@ -3253,6 +3355,36 @@ mod tests {
         assert!(!chat.unread);
         assert_eq!(chat.last_message_preview.as_deref(), Some("Ping"));
         assert_eq!(record.conversation_id, "demo-chat-x");
+    }
+
+    #[test]
+    fn a_received_message_comes_from_another_member_and_leaves_the_chat_unread() {
+        let base = ChatRecord {
+            id: "demo-chat-x".to_owned(),
+            members: people(&[(MARA_ID, "Mara Lindqvist")]),
+            ..Default::default()
+        };
+        let html = "<at id=\"0\">Dana</at> lunch?";
+        let (chat, record) = receive_in_chat(&base, html, true, Utc::now()).unwrap();
+        assert!(chat.unread);
+        assert_eq!(chat.last_message_preview.as_deref(), Some("Dana lunch?"));
+        assert_eq!(record.sender_id.as_deref(), Some(MARA_ID));
+        assert!(record.mentions_json.contains(DEMO_USER_ID));
+        let alone = ChatRecord {
+            members: people(&[]),
+            ..base
+        };
+        assert!(receive_in_chat(&alone, "Hi", false, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn every_faked_incoming_message_has_a_demo_chat() {
+        let chats = demo_chats();
+        for (chat_id, _, _) in INCOMING_MESSAGES {
+            let chat = chats.iter().find(|chat| chat.id == chat_id).unwrap();
+            assert!(!MUTED_CHATS.contains(&chat_id), "{chat_id} is muted");
+            assert!(chat.members.len() > 1, "{chat_id} has nobody to send");
+        }
     }
 
     #[test]

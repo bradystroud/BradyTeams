@@ -71,6 +71,43 @@ impl Corner {
     }
 }
 
+/// Where message notifications appear. Only macOS offers the choice: Linux always uses the
+/// desktop's notification service (ADR 0015) and Windows the in-app card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationStyle {
+    /// The OS notification center (UNUserNotificationCenter on macOS).
+    Native,
+    /// The app's own toast windows.
+    InApp,
+}
+
+impl NotificationStyle {
+    pub const ALL: [NotificationStyle; 2] = [NotificationStyle::Native, NotificationStyle::InApp];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            NotificationStyle::Native => "native",
+            NotificationStyle::InApp => "in_app",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<NotificationStyle> {
+        NotificationStyle::ALL
+            .into_iter()
+            .find(|style| style.key() == key)
+    }
+}
+
+impl Default for NotificationStyle {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            NotificationStyle::Native
+        } else {
+            NotificationStyle::InApp
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub account: NotificationAccountSettings,
@@ -79,6 +116,7 @@ pub struct Settings {
     pub show_in_tray: bool,
     pub close_to_tray: bool,
     pub mute_in_calls: bool,
+    pub style: NotificationStyle,
     pub sounds: SoundSettings,
 }
 
@@ -91,6 +129,7 @@ impl Default for Settings {
             show_in_tray: true,
             close_to_tray: true,
             mute_in_calls: false,
+            style: NotificationStyle::default(),
             sounds: SoundSettings::default(),
         }
     }
