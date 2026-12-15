@@ -5,10 +5,12 @@
 //! The store is memory-only, and the session survives restarts as a sealed snapshot: further
 //! processes get a rotating cookie the strict server still accepts, and MSAL-like local storage
 //! of the app's origin and of a second origin, as behind the MCAS proxy, from the snapshot
-//! alone, back before the first page loads. A tampered snapshot, one of another format version
-//! and one whose key is gone each start a clean sign-in. Local storage is checked only once an
-//! hour, so the snapshots that carry the cookie changes prove that the memory-only store reports
-//! them. At start every persistent store of the program goes, as earlier builds kept sessions in
+//! alone, back before the first page loads. The MSAL key each origin's page made comes back too,
+//! the second one's though it was a session cookie, so a value sealed with it still opens. A
+//! tampered snapshot, one of another format version and one whose key is gone each start a
+//! clean sign-in. Local storage is checked only once an hour, so the snapshots that carry the
+//! cookie changes prove that the memory-only store reports them. At start every persistent
+//! store of the program goes, as earlier builds kept sessions in
 //! them; one in use stays, and the start goes on. A sign-out removes what the app's sign-out
 //! lists. At the end no file on disk holds any of the session's values, in UTF-8 or UTF-16:
 //! the test's WebKit folder, the snapshot's folder, and every file under `~/Library` and the
@@ -1151,11 +1153,33 @@ mod macos {
         assert_eq!(burst.as_deref(), Some(last.as_str()));
         println!("after a burst of renewals the snapshot holds the last value: ok");
 
+        // MSAL's cache key on the app's origin, a session cookie as MSAL.js sets it, made
+        // lasting through the session's own calls, as the app does once its page works.
+        evaluate(
+            &tab,
+            &format!("{SET_MSAL_KEY}({{id: 'A{tag}', key: 'KA{tag}'}})"),
+        )
+        .await;
+        let cookies = call(&tab, "Storage.getCookies", json!({})).await;
+        let lasting = session::msal_key::persisted_key_cookies(&cookies, unix_now() as u64)
+            .expect("the app origin's key cookie");
+        call(&tab, "Storage.setCookies", lasting).await;
+
         // Another origin is a sign-in page to the view: evaluations do not run there. Its own
-        // script keeps a value in its local storage, as Teams does behind the MCAS proxy.
+        // script keeps a value in its local storage, as Teams does behind the MCAS proxy, and
+        // makes a new MSAL key, a session cookie of that origin, that seals a value there.
         let sign_in = format!("http://localhost:{port}/login");
         call(&tab, "Page.navigate", json!({"url": sign_in})).await;
         navigated(&mut events, &sign_in).await;
+        let started = Instant::now();
+        while logged("webkit: MSAL key cookie on localhost made lasting").is_none() {
+            assert!(
+                started.elapsed() < SNAPSHOT_SEEN,
+                "the second origin's MSAL key was not made lasting"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("the MSAL key the second origin made is lasting in the next snapshot: ok");
         let refused = tab
             .call(
                 "Runtime.evaluate",
@@ -1204,6 +1228,14 @@ mod macos {
     const CHECK: &str = "fetch('/check').then((answer) => answer.text())";
     /// The refresh token's entry in the MSAL-like cache.
     const REFRESH_TOKEN_KEY: &str = "home.tenant-login.windows.net-refreshtoken-client----";
+    /// Sets the page's MSAL key as MSAL.js does: a session cookie of the page's own host.
+    const SET_MSAL_KEY: &str = "((key) => { document.cookie = 'msal.cache.encryption=' + \
+                                encodeURIComponent(JSON.stringify(key)) + '; path=/'; })";
+    /// The `key` of the page's MSAL key cookie, or null.
+    const MSAL_KEY_OF_PAGE: &str = "(() => { const pair = document.cookie.split('; ').find(\
+                                    (pair) => pair.startsWith('msal.cache.encryption=')); \
+                                    return pair ? JSON.parse(decodeURIComponent(\
+                                    pair.slice(pair.indexOf('=') + 1))).key : null; })()";
 
     /// An MSAL-like cache with plain tokens of each kind and one sealed entry. The names and
     /// values are made up.
@@ -1278,9 +1310,14 @@ mod macos {
                 evaluate(&tab, &refresh_token).await,
                 json!(format!("S{tag}"))
             );
+            assert_eq!(
+                evaluate(&tab, MSAL_KEY_OF_PAGE).await,
+                json!(format!("KA{tag}")),
+                "the app origin's MSAL key"
+            );
             println!(
                 "after a restart the strict server accepts the rotated cookie, and the app \
-                 origin's local storage is back: ok"
+                 origin's local storage and MSAL key are back: ok"
             );
             let started = Instant::now();
             let counted = loop {
@@ -1309,6 +1346,7 @@ mod macos {
             assert!(logged("webkit: session restored,").is_none(), "{case}");
             assert_eq!(evaluate(&tab, CHECK).await, json!("rejected"));
             assert_eq!(evaluate(&tab, &refresh_token).await, Value::Null);
+            assert_eq!(evaluate(&tab, MSAL_KEY_OF_PAGE).await, Value::Null);
         }
         // The second origin, as behind the MCAS proxy: its page reports its local storage.
         let report = format!("http://localhost:{port}/report");
@@ -1324,10 +1362,21 @@ mod macos {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         if restored {
-            assert_eq!(seen, format!("M{tag}"), "the second origin's local storage");
-            println!("the second origin's local storage is back: ok");
+            assert_eq!(
+                seen,
+                format!("M{tag}.V{tag}"),
+                "the second origin's local storage, and its value sealed with the MSAL key it \
+                 made as a session cookie"
+            );
+            println!(
+                "the second origin's local storage and MSAL key are back, and the value sealed \
+                 with that key opens: ok"
+            );
         } else {
-            assert_eq!(seen, "none", "{case}: the second origin's local storage");
+            assert_eq!(
+                seen, "none.none",
+                "{case}: the second origin's local storage"
+            );
             println!("{case}: a clean sign-in, no crash: ok");
         }
         tokio::time::sleep(SNAPSHOT_SETTLE).await;
@@ -1587,21 +1636,33 @@ mod macos {
                  </script>"
                     .to_owned(),
             ),
+            // A new MSAL key of this origin seals a value with a stand-in for MSAL's cipher.
             "/login" => (
                 "text/html",
                 String::new(),
                 format!(
-                    "<!doctype html><title>sign in</title><p>sign in</p>\
-                     <script>localStorage.setItem('mcas_{tag}', 'M{tag}');</script>"
+                    "<!doctype html><title>sign in</title><p>sign in</p><script>\
+                     localStorage.setItem('mcas_{tag}', 'M{tag}');\
+                     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)));\
+                     {SET_MSAL_KEY}({{id: 'B{tag}', key}});\
+                     localStorage.setItem('sealed_{tag}', JSON.stringify(Array.from('V{tag}', \
+                     (letter, n) => letter.charCodeAt(0) ^ key[n % key.length])));\
+                     </script>"
                 ),
             ),
+            // Reports this origin's value, and the sealed one as its MSAL key opens it.
             "/report" => (
                 "text/html",
                 String::new(),
                 format!(
                     "<!doctype html><title>report</title><script>\
+                     const key = {MSAL_KEY_OF_PAGE};\
+                     const sealed = JSON.parse(localStorage.getItem('sealed_{tag}') || '[]');\
+                     const opened = key ? String.fromCharCode(...sealed.map(\
+                     (byte, n) => byte ^ key[n % key.length])) : '';\
                      fetch('/report?seen=' + encodeURIComponent(\
-                     localStorage.getItem('mcas_{tag}') || 'none'));</script>"
+                     (localStorage.getItem('mcas_{tag}') || 'none') + '.' + (opened || 'none')));\
+                     </script>"
                 ),
             ),
             reported if reported.starts_with("/report?seen=") => {

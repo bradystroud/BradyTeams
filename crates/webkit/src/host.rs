@@ -1362,10 +1362,11 @@ impl Host {
             let Some(host) = host() else {
                 return;
             };
-            let facts: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+            let mut facts: Vec<CookieFacts> = unsafe { cookies.as_ref() }
                 .iter()
                 .map(|cookie| facts_of(&cookie))
                 .collect();
+            host.make_lasting(&cookies::lasting_msal_keys(&mut facts, unix_now() as u64));
             host.fetch_storage(move |host, storage| {
                 if let Some(storage) = storage {
                     host.save_snapshot(&Snapshot::take(&facts, &storage, unix_now()));
@@ -1377,6 +1378,28 @@ impl Host {
             });
         });
         unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    /// Stores MSAL's key cookies with the expiries the snapshot gave them, so later snapshots
+    /// find them lasting and the same.
+    fn make_lasting(self: &Rc<Self>, keys: &[CookieSpec]) {
+        let mut cookies = Vec::with_capacity(keys.len());
+        for key in keys {
+            let on = match &key.target {
+                CookieTarget::Host { host, .. } => host,
+                CookieTarget::Domain(domain) => domain,
+            };
+            match ns_cookie(key) {
+                Some(cookie) => {
+                    (self.config.log)(&format!("webkit: MSAL key cookie on {on} made lasting"));
+                    cookies.push(cookie);
+                }
+                None => (self.config.log)(&format!(
+                    "webkit: MSAL key cookie on {on} not made lasting: not accepted"
+                )),
+            }
+        }
+        self.write_cookies(cookies, |_| {});
     }
 
     /// `fetchDataOfTypes:` for local storage, then `then` with the data, or `None`, logged, when

@@ -139,6 +139,46 @@ pub(crate) fn cdp_cookies(cookies: &[CookieFacts]) -> Value {
     json!({"cookies": cookies.iter().map(cdp_cookie).collect::<Vec<_>>()})
 }
 
+/// MSAL's cache key cookies among `cookies` that are still session cookies, with the expiry
+/// `session::msal_key` gives them, to be stored so. `cookies` gets the same expiries, so a
+/// snapshot taken from it keeps them. The page can make a new key on any origin at any time (a
+/// sign-in behind the MCAS proxy does), and a snapshot keeps only lasting cookies.
+pub(crate) fn lasting_msal_keys(cookies: &mut [CookieFacts], now_secs: u64) -> Vec<CookieSpec> {
+    let session: Vec<CookieFacts> = cookies
+        .iter()
+        .filter(|cookie| cookie.expires.is_none())
+        .cloned()
+        .collect();
+    let Some(params) = session::msal_key::persisted_key_cookies(&cdp_cookies(&session), now_secs)
+    else {
+        return Vec::new();
+    };
+    let lasting: Vec<CookieSpec> = params["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|cookie| spec(cookie).ok())
+        .collect();
+    for cookie in cookies.iter_mut().filter(|cookie| cookie.expires.is_none()) {
+        if let Some(spec) = lasting.iter().find(|spec| spec.is(cookie)) {
+            cookie.expires = spec.expires;
+        }
+    }
+    lasting
+}
+
+impl CookieSpec {
+    /// Whether this names the stored cookie `facts`: the store keeps one cookie per name,
+    /// domain and path.
+    fn is(&self, facts: &CookieFacts) -> bool {
+        let domain = match &self.target {
+            CookieTarget::Host { host, .. } => host,
+            CookieTarget::Domain(domain) => domain,
+        };
+        self.name == facts.name && *domain == facts.domain && self.path == facts.path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +281,62 @@ mod tests {
         assert_eq!(cookie["session"], false);
         assert_eq!(cookie["expires"], json!(1_900_000_000.0));
         assert!(cookie.get("sameSite").is_none());
+    }
+
+    fn key_cookie(domain: &str, value: &str, expires: Option<f64>) -> CookieFacts {
+        CookieFacts {
+            name: "msal.cache.encryption".into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: "/".into(),
+            secure: true,
+            http_only: false,
+            same_site: Some(SameSite::None),
+            expires,
+        }
+    }
+
+    #[test]
+    fn every_session_msal_key_becomes_lasting_on_each_origin() {
+        const NOW: u64 = 1_800_000_000;
+        let lasting_until = Some(1_900_000_000.0);
+        let mut store = vec![
+            key_cookie("teams.cloud.microsoft", "first", lasting_until),
+            key_cookie("teams.cloud.microsoft.mcas.ms", "behind the proxy", None),
+            key_cookie(".example.com", "on a domain", None),
+            CookieFacts {
+                name: "ESTSAUTH".into(),
+                ..key_cookie(".login.microsoftonline.com", "session", None)
+            },
+        ];
+        let lasting = lasting_msal_keys(&mut store, NOW);
+        assert_eq!(lasting.len(), 2, "{lasting:?}");
+        let proxy = &lasting[0];
+        assert_eq!(proxy.value, "behind the proxy");
+        assert_eq!(
+            proxy.target,
+            CookieTarget::Host {
+                origin_url: "https://teams.cloud.microsoft.mcas.ms/".into(),
+                host: "teams.cloud.microsoft.mcas.ms".into(),
+            }
+        );
+        let expires = proxy.expires.expect("an expiry");
+        assert!(expires > NOW as f64 + 86_400.0 * 30.0, "{expires}");
+        assert_eq!(expires.fract(), 0.0, "whole seconds read back the same");
+        assert_eq!(
+            lasting[1].target,
+            CookieTarget::Domain(".example.com".into())
+        );
+        assert_eq!(
+            store[0].expires, lasting_until,
+            "a lasting key keeps its expiry"
+        );
+        assert_eq!(store[1].expires, Some(expires));
+        assert_eq!(store[2].expires, lasting[1].expires);
+        assert_eq!(store[3].expires, None, "other session cookies stay so");
+        assert!(
+            lasting_msal_keys(&mut store, NOW).is_empty(),
+            "nothing is left to do"
+        );
     }
 }

@@ -1,7 +1,9 @@
 //! What the view's memory-only store keeps across restarts: its persistent cookies with their own
 //! expiries, and the local storage of every origin in WebKit's own serialisation
 //! (`fetchDataOfTypes:`), which keeps each origin with its data. Session cookies end with the
-//! process, as in a browser. Pure, so it is tested on every platform.
+//! process, as in a browser, but for MSAL's cache keys: the host makes those lasting before each
+//! snapshot (`crate::cookies::lasting_msal_keys`), or the cache they seal could not be read after
+//! a restart. Pure, so it is tested on every platform.
 
 use std::time::{Duration, Instant};
 
