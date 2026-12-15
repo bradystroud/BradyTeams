@@ -38,7 +38,7 @@ common:
   unknown: "Inconnu"
 notice:
   generic_detail: "Un problème est survenu : %{detail}"
-  refused_org_no_sign_in: "%{name} demande une connexion que Rusty Teams ne peut pas encore afficher ici, votre organisation d'accueil est donc ouverte"
+  refused_org_no_sign_in: "%{name} demande une connexion que BradyTeams ne peut pas encore afficher ici, votre organisation d'accueil est donc ouverte"
   refused_org: "La connexion à %{name} ne s'est pas terminée, votre organisation d'accueil est donc ouverte. Repassez sur %{name} pour réessayer."
   personal_reaction_unavailable: "Pas encore disponible sur Teams Free personnel : réaction non envoyée"
   personal_delete_unavailable: "Pas encore disponible sur Teams Free personnel : message non supprimé"
@@ -281,7 +281,7 @@ settings:
     team_mentions: "@mentions d'équipe"
   appearance:
     color_scheme: Jeu de couleurs
-    color_scheme_detail: Les couleurs de Rusty Teams
+    color_scheme_detail: Les couleurs de BradyTeams
     theme: Thème
     theme_detail: Le thème de Teams
     theme_follow_os: "Suivre le thème du système d'exploitation"
@@ -290,7 +290,7 @@ settings:
     theme_high_contrast: Contraste élevé
     language:
       title: Langue
-      detail: Langue de Rusty Teams et de l'interface
+      detail: Langue de BradyTeams et de l'interface
       follow_system: Suivre le système
     region:
       title: Région
@@ -380,7 +380,7 @@ settings:
     not_installed: "Non installé"
     note_direct: "Les agents ne voient que ce qui est autorisé ici. Sans vérification, ils envoient en votre nom."
     note_review: "Les agents ne voient que ce qui est autorisé ici. Ils n'envoient jamais : c'est vous qui envoyez."
-    off: "Désactivé : les agents ne peuvent pas joindre Rusty Teams"
+    off: "Désactivé : les agents ne peuvent pas joindre BradyTeams"
     out_of_date: "Obsolète - Mettre à jour"
     port: "Port"
     port_detail: "Seul cet ordinateur peut se connecter"
@@ -499,8 +499,8 @@ notify:
   sent_picture: "A envoyé une image"
   ends_current_call: "Accepter met fin à l'appel en cours"
 install:
-  title: Installer Rusty Teams ?
-  body: "Placer Rusty Teams dans %{folder} et l'ajouter au menu des applications ?"
+  title: Installer BradyTeams ?
+  body: "Placer BradyTeams dans %{folder} et l'ajouter au menu des applications ?"
   move: Installer
   not_now: Pas maintenant
   dont_ask: Ne plus demander
@@ -510,7 +510,7 @@ install:
   menu_title: Menu des applications
   installed_detail: "Installé dans %{folder}"
   other_copy_detail: "Une autre version est installée dans %{folder}"
-  not_installed_detail: Non installé. Installer place Rusty Teams dans le menu des applications
+  not_installed_detail: Non installé. Installer place BradyTeams dans le menu des applications
   replace: Remplacer par cette version
   remove: Retirer
   ask_on_start: "Demander d'installer au démarrage"
@@ -523,16 +523,16 @@ install:
   auto_updates: Mises à jour
   auto_updates_detail: Recherche les nouvelles versions. Une copie installée se met à jour elle-même ; les autres copies ouvrent la page des versions
   update_available_title: Mise à jour disponible
-  update_available_body: "Rusty Teams %{version} est disponible. Votre version : %{current}."
+  update_available_body: "BradyTeams %{version} est disponible. Votre version : %{current}."
   update_now: Mettre à jour
   update_downloading: "Téléchargement de %{version}… %{percent} %"
   hide: Masquer
   update_ready_title: Mise à jour prête
-  update_ready_body: "%{version} est téléchargé. Redémarrez Rusty Teams pour terminer la mise à jour."
+  update_ready_body: "%{version} est téléchargé. Redémarrez BradyTeams pour terminer la mise à jour."
   later: Plus tard
   restart_now: Redémarrer maintenant
   open_release: Ouvrir la version
-  up_to_date: Rusty Teams est à jour
+  up_to_date: BradyTeams est à jour
   update_failed: "La recherche de mises à jour a échoué : %{detail}"
 calls:
   notice:
@@ -1184,7 +1184,7 @@ agents:
 auth:
   sign_in: Se connecter
   splash:
-    starting: Démarrage de Rusty Teams
+    starting: Démarrage de BradyTeams
     signing_in: Connexion
     opening_browser: Ouverture du navigateur pour la connexion…
     awaiting_browser: "Connectez-vous à Teams dans la fenêtre de navigateur qui s'est ouverte"

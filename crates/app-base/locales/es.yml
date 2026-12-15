@@ -30,7 +30,7 @@ common:
   quit: Salir
 notice:
   generic_detail: "Algo ha ido mal: %{detail}"
-  refused_org_no_sign_in: "%{name} pide un inicio de sesión que Rusty Teams aún no puede mostrar aquí, así que tu organización principal está abierta"
+  refused_org_no_sign_in: "%{name} pide un inicio de sesión que BradyTeams aún no puede mostrar aquí, así que tu organización principal está abierta"
   refused_org: "El inicio de sesión en %{name} no ha terminado, así que tu organización principal está abierta. Cambia otra vez a %{name} para reintentarlo."
 settings:
   search:
@@ -231,7 +231,7 @@ settings:
     show_preview: Mostrar vista previa del mensaje
   appearance:
     color_scheme: Esquema de colores
-    color_scheme_detail: Los colores de Rusty Teams
+    color_scheme_detail: Los colores de BradyTeams
     theme: Tema
     theme_detail: El tema de Teams
     theme_follow_os: Seguir el tema del sistema operativo
@@ -240,7 +240,7 @@ settings:
     theme_high_contrast: Contraste alto
     language:
       title: Idioma
-      detail: Idioma de Rusty Teams y de los controles
+      detail: Idioma de BradyTeams y de los controles
       follow_system: Seguir el sistema
     region:
       title: Región
@@ -336,8 +336,8 @@ notify:
   join: Unirse
   snooze: Posponer
 install:
-  title: ¿Instalar Rusty Teams?
-  body: "¿Colocar Rusty Teams en %{folder} y añadirlo al menú de aplicaciones?"
+  title: ¿Instalar BradyTeams?
+  body: "¿Colocar BradyTeams en %{folder} y añadirlo al menú de aplicaciones?"
   move: Instalar
   not_now: Ahora no
   dont_ask: No volver a preguntar
@@ -347,7 +347,7 @@ install:
   menu_title: Menú de aplicaciones
   installed_detail: "Instalado en %{folder}"
   other_copy_detail: "Hay otra compilación instalada en %{folder}"
-  not_installed_detail: No instalado. Instalar coloca Rusty Teams en el menú de aplicaciones
+  not_installed_detail: No instalado. Instalar coloca BradyTeams en el menú de aplicaciones
   replace: Sustituir por esta compilación
   remove: Quitar
   ask_on_start: Preguntar si se instala al iniciar
@@ -360,16 +360,16 @@ install:
   auto_updates: Actualizaciones
   auto_updates_detail: Busca versiones nuevas. Una copia instalada se actualiza sola; las demás abren la página de la versión
   update_available_title: Actualización disponible
-  update_available_body: "Rusty Teams %{version} está disponible. Tienes %{current}."
+  update_available_body: "BradyTeams %{version} está disponible. Tienes %{current}."
   update_now: Actualizar
   update_downloading: "Descargando %{version}... %{percent}%"
   hide: Ocultar
   update_ready_title: Actualización lista
-  update_ready_body: "%{version} se ha descargado. Reinicia Rusty Teams para terminar la actualización."
+  update_ready_body: "%{version} se ha descargado. Reinicia BradyTeams para terminar la actualización."
   later: Más tarde
   restart_now: Reiniciar ahora
   open_release: Abrir la versión
-  up_to_date: Rusty Teams está actualizado
+  up_to_date: BradyTeams está actualizado
   update_failed: "La búsqueda de actualizaciones ha fallado: %{detail}"
 calls:
   notice:
@@ -673,7 +673,7 @@ agents:
 auth:
   sign_in: Iniciar sesión
   splash:
-    starting: Iniciando Rusty Teams
+    starting: Iniciando BradyTeams
     signing_in: Iniciando sesión
     opening_browser: Abriendo el navegador para iniciar sesión…
     awaiting_browser: Inicia sesión en Teams en la ventana del navegador que se ha abierto

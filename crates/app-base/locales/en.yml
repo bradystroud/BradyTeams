@@ -38,7 +38,7 @@ common:
   unknown: "Unknown"
 notice:
   generic_detail: "Something went wrong: %{detail}"
-  refused_org_no_sign_in: "%{name} asks for a sign-in that Rusty Teams cannot show here yet, so your home organization is open"
+  refused_org_no_sign_in: "%{name} asks for a sign-in that BradyTeams cannot show here yet, so your home organization is open"
   refused_org: "Sign-in to %{name} did not finish, so your home organization is open. Switch to %{name} again to retry."
   personal_reaction_unavailable: "Not available on personal Teams Free yet: reaction not sent"
   personal_delete_unavailable: "Not available on personal Teams Free yet: message not deleted"
@@ -281,7 +281,7 @@ settings:
     team_mentions: "Team @mentions"
   appearance:
     color_scheme: Color scheme
-    color_scheme_detail: The colors to use for Rusty Teams
+    color_scheme_detail: The colors to use for BradyTeams
     theme: Theme
     theme_detail: The theme to use for Teams
     theme_follow_os: Follow operating system theme
@@ -290,7 +290,7 @@ settings:
     theme_high_contrast: High contrast
     language:
       title: Language
-      detail: Language for Rusty Teams and controls
+      detail: Language for BradyTeams and controls
       follow_system: Follow system
     region:
       title: Region
@@ -380,7 +380,7 @@ settings:
     not_installed: "Not installed"
     note_direct: "Agents only see what is allowed here. Without review they send as you."
     note_review: "Agents only see what is allowed here. They never send - you do."
-    off: "Off - agents cannot reach Rusty Teams"
+    off: "Off - agents cannot reach BradyTeams"
     out_of_date: "Out of date - Update"
     port: "Port"
     port_detail: "Only this computer can connect"
@@ -499,8 +499,8 @@ notify:
   sent_picture: "Sent a picture"
   ends_current_call: "Accept ends current call"
 install:
-  title: Install Rusty Teams?
-  body: "Put Rusty Teams into %{folder} and add it to the application menu?"
+  title: Install BradyTeams?
+  body: "Put BradyTeams into %{folder} and add it to the application menu?"
   move: Install
   not_now: Not now
   dont_ask: "Don't ask again"
@@ -510,7 +510,7 @@ install:
   menu_title: Application menu
   installed_detail: "Installed in %{folder}"
   other_copy_detail: "Another build is installed in %{folder}"
-  not_installed_detail: Not installed. Install puts Rusty Teams into the application menu
+  not_installed_detail: Not installed. Install puts BradyTeams into the application menu
   replace: Replace with this build
   remove: Remove
   ask_on_start: Ask to install on start
@@ -523,16 +523,16 @@ install:
   auto_updates: Updates
   auto_updates_detail: Look for new releases. An installed copy updates itself; other copies open the release page
   update_available_title: Update available
-  update_available_body: "Rusty Teams %{version} is available. You have %{current}."
+  update_available_body: "BradyTeams %{version} is available. You have %{current}."
   update_now: Update
   update_downloading: "Downloading %{version}... %{percent}%"
   hide: Hide
   update_ready_title: Update ready
-  update_ready_body: "%{version} is downloaded. Restart Rusty Teams to finish the update."
+  update_ready_body: "%{version} is downloaded. Restart BradyTeams to finish the update."
   later: Later
   restart_now: Restart now
   open_release: Open release
-  up_to_date: Rusty Teams is up to date
+  up_to_date: BradyTeams is up to date
   update_failed: "Update check failed: %{detail}"
 calls:
   notice:
@@ -1184,7 +1184,7 @@ agents:
 auth:
   sign_in: Sign in
   splash:
-    starting: Starting Rusty Teams
+    starting: Starting BradyTeams
     signing_in: Signing in
     opening_browser: Opening the browser for sign-in…
     awaiting_browser: Sign in to Teams in the browser window that opened

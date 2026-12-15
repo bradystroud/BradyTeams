@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate the Linux hicolor theme icons in packaging/linux/hicolor from the app icon
-# (crates/app/assets/icon/teams-fast-256.png, the one the app writes when it installs
+# (crates/app/assets/icon/bradyteams-256.png, the one the app writes when it installs
 # itself, see AppIcon::RustyTeams in crates/app-base/src/appearance.rs).
 #
 # Needs ImageMagick (magick or convert). The outputs are committed, so packaging never
@@ -9,7 +9,7 @@
 #   packaging/linux/icons.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SRC="$ROOT/crates/app/assets/icon/teams-fast-256.png"
+SRC="$ROOT/crates/app/assets/icon/bradyteams-256.png"
 OUT="$ROOT/packaging/linux/hicolor"
 NAME=rusty-teams
 

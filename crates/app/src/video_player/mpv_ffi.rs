@@ -639,11 +639,11 @@ mod tests {
 
     #[test]
     fn macos_library_paths_are_absolute_and_prefer_the_app_bundle() {
-        let exe = Path::new("/Applications/Rusty Teams.app/Contents/MacOS/teams");
+        let exe = Path::new("/Applications/BradyTeams.app/Contents/MacOS/teams");
         let paths = macos_library_paths(Some(exe));
         assert_eq!(
             paths[0],
-            PathBuf::from("/Applications/Rusty Teams.app/Contents/Frameworks/libmpv.2.dylib")
+            PathBuf::from("/Applications/BradyTeams.app/Contents/Frameworks/libmpv.2.dylib")
         );
         assert!(paths.iter().all(|path| path.is_absolute()));
         assert!(paths.contains(&PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib")));

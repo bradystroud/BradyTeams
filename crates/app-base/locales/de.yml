@@ -38,7 +38,7 @@ common:
   unknown: "Unbekannt"
 notice:
   generic_detail: "Etwas ist schiefgelaufen: %{detail}"
-  refused_org_no_sign_in: "%{name} verlangt eine Anmeldung, die Rusty Teams hier noch nicht anzeigen kann, darum ist deine Stammorganisation geöffnet"
+  refused_org_no_sign_in: "%{name} verlangt eine Anmeldung, die BradyTeams hier noch nicht anzeigen kann, darum ist deine Stammorganisation geöffnet"
   refused_org: "Die Anmeldung bei %{name} wurde nicht abgeschlossen, darum ist deine Stammorganisation geöffnet. Wechsle erneut zu %{name}, um es nochmal zu versuchen."
   personal_reaction_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Reaktion nicht gesendet"
   personal_delete_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Nachricht nicht gelöscht"
@@ -281,7 +281,7 @@ settings:
     team_mentions: "@Erwähnungen im Team"
   appearance:
     color_scheme: Farbschema
-    color_scheme_detail: Die Farben für Rusty Teams
+    color_scheme_detail: Die Farben für BradyTeams
     theme: Design
     theme_detail: Das Design für Teams
     theme_follow_os: Systemdesign folgen
@@ -290,7 +290,7 @@ settings:
     theme_high_contrast: Hoher Kontrast
     language:
       title: Sprache
-      detail: Sprache für Rusty Teams und Steuerelemente
+      detail: Sprache für BradyTeams und Steuerelemente
       follow_system: Systemeinstellung folgen
     region:
       title: Region
@@ -380,7 +380,7 @@ settings:
     not_installed: "Nicht installiert"
     note_direct: "Agenten sehen nur, was hier erlaubt ist. Ohne Prüfung senden sie in Ihrem Namen."
     note_review: "Agenten sehen nur, was hier erlaubt ist. Sie senden nie - Sie senden."
-    off: "Aus: Agenten können Rusty Teams nicht erreichen"
+    off: "Aus: Agenten können BradyTeams nicht erreichen"
     out_of_date: "Veraltet - Aktualisieren"
     port: "Port"
     port_detail: "Nur dieser Computer kann sich verbinden"
@@ -499,8 +499,8 @@ notify:
   sent_picture: "Hat ein Bild gesendet"
   ends_current_call: "Annehmen beendet den laufenden Anruf"
 install:
-  title: Rusty Teams installieren?
-  body: "Rusty Teams nach %{folder} legen und ins Anwendungsmenü aufnehmen?"
+  title: BradyTeams installieren?
+  body: "BradyTeams nach %{folder} legen und ins Anwendungsmenü aufnehmen?"
   move: Installieren
   not_now: Nicht jetzt
   dont_ask: Nicht mehr fragen
@@ -510,7 +510,7 @@ install:
   menu_title: Anwendungsmenü
   installed_detail: "Installiert in %{folder}"
   other_copy_detail: "In %{folder} ist ein anderer Build installiert"
-  not_installed_detail: Nicht installiert. Installieren nimmt Rusty Teams ins Anwendungsmenü auf
+  not_installed_detail: Nicht installiert. Installieren nimmt BradyTeams ins Anwendungsmenü auf
   replace: Durch diesen Build ersetzen
   remove: Entfernen
   ask_on_start: Beim Start nach Installation fragen
@@ -523,16 +523,16 @@ install:
   auto_updates: Updates
   auto_updates_detail: "Nach neuen Releases suchen. Eine Installation aktualisiert sich, sonst öffnet sich die Release-Seite"
   update_available_title: Update verfügbar
-  update_available_body: "Rusty Teams %{version} ist verfügbar. Installiert ist %{current}."
+  update_available_body: "BradyTeams %{version} ist verfügbar. Installiert ist %{current}."
   update_now: Aktualisieren
   update_downloading: "%{version} wird heruntergeladen... %{percent} %"
   hide: Ausblenden
   update_ready_title: Update bereit
-  update_ready_body: "%{version} ist heruntergeladen. Starte Rusty Teams neu, um das Update abzuschliessen."
+  update_ready_body: "%{version} ist heruntergeladen. Starte BradyTeams neu, um das Update abzuschliessen."
   later: Später
   restart_now: Jetzt neu starten
   open_release: Release öffnen
-  up_to_date: Rusty Teams ist aktuell
+  up_to_date: BradyTeams ist aktuell
   update_failed: "Update-Prüfung fehlgeschlagen: %{detail}"
 calls:
   notice:
@@ -1184,7 +1184,7 @@ agents:
 auth:
   sign_in: Anmelden
   splash:
-    starting: Rusty Teams wird gestartet
+    starting: BradyTeams wird gestartet
     signing_in: Anmeldung läuft
     opening_browser: Browser für die Anmeldung wird geöffnet…
     awaiting_browser: Melde dich in dem geöffneten Browserfenster bei Teams an

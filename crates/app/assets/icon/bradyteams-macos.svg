@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5a9bff"/>
+      <stop offset="0.55" stop-color="#2f6bea"/>
+      <stop offset="1" stop-color="#1d3fa8"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="0" y1="470" x2="0" y2="880">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dbe7ff"/>
+    </linearGradient>
+    <linearGradient id="ink2" gradientUnits="userSpaceOnUse" x1="0" y1="250" x2="0" y2="500">
+      <stop offset="0" stop-color="#c9dcff"/>
+      <stop offset="1" stop-color="#a9c6ff"/>
+    </linearGradient>
+    <filter id="lift" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#0a1a5c" flood-opacity="0.35"/>
+    </filter>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0b1640" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <g filter="url(#drop)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ground)"/>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+  </g>
+  <g transform="translate(100 100) scale(1.0) translate(-125 -145)" filter="url(#lift)">
+    <path fill-rule="evenodd" fill="url(#ink2)" d="M 330 250 H 560 A 125 125 0 0 1 560 500 H 330 Z M 450 335 H 545 A 40 40 0 0 1 545 415 H 450 Z"/>
+    <path fill-rule="evenodd" fill="url(#ink)" d="M 330 470 H 585 A 160 160 0 0 1 585 790 H 330 Z M 450 560 H 575 A 70 70 0 0 1 575 700 H 450 Z"/>
+    <path fill="url(#ink)" d="M 330 690 L 330 866 Q 336 880 350 872 L 470 790 Z"/>
+  </g>
+</svg>

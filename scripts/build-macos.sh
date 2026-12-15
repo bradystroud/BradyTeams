@@ -67,7 +67,7 @@ mkdir -p "$outputDirectory"
 # Wrap the binary in a .app so Finder and the Dock treat it as an application:
 # double-clickable, with the icon, and with the camera / microphone / screen
 # permission prompts (macOS keys those off the bundle, not a bare binary).
-app="$outputDirectory/Rusty Teams.app"
+app="$outputDirectory/BradyTeams.app"
 binary="$(basename "$output")"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repoRoot/Cargo.toml" | head -1)"
 rm -rf "$app"
@@ -79,11 +79,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Rusty Teams</string>
+    <string>BradyTeams</string>
     <key>CFBundleDisplayName</key>
-    <string>Rusty Teams</string>
+    <string>BradyTeams</string>
     <key>CFBundleIdentifier</key>
-    <string>org.rusty-teams.teams</string>
+    <string>dev.stroud.bradyteams</string>
     <key>CFBundleExecutable</key>
     <string>$binary</string>
     <key>CFBundleIconFile</key>
@@ -99,11 +99,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Rusty Teams uses your microphone for calls.</string>
+    <string>BradyTeams uses your microphone for calls.</string>
     <key>NSCameraUsageDescription</key>
-    <string>Rusty Teams uses your camera for video calls.</string>
+    <string>BradyTeams uses your camera for video calls.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Rusty Teams shares your screen in meetings.</string>
+    <string>BradyTeams shares your screen in meetings.</string>
 </dict>
 </plist>
 PLIST
@@ -113,7 +113,7 @@ PLIST
 # margin Apple's icon grid expects (the other platforms get it edge to edge).
 iconset="$(mktemp -d)/teams.iconset"
 mkdir -p "$iconset"
-png="$repoRoot/crates/app/assets/icon/teams-rust-macos-1024.png"
+png="$repoRoot/crates/app/assets/icon/bradyteams-macos-1024.png"
 for size in 16 32 64 128 256 512 1024; do
   sips -z "$size" "$size" "$png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
 done

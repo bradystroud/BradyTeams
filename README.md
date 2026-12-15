@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="crates/app/assets/icon/teams-fast-256.png" alt="Rusty Teams logo" width="112">
+<img src="crates/app/assets/icon/bradyteams-256.png" alt="BradyTeams logo" width="112">
 
 # Rusty Teams
 

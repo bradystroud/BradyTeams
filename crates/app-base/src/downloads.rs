@@ -344,7 +344,7 @@ fn quarantine(file: &std::fs::File) {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let value = format!("0081;{seconds:08x};Rusty Teams;");
+    let value = format!("0081;{seconds:08x};BradyTeams;");
     // SAFETY: the descriptor is open for the call, the name is NUL-terminated and the value
     // pointer is valid for the length passed.
     unsafe {

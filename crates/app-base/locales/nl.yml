@@ -30,7 +30,7 @@ common:
   quit: Afsluiten
 notice:
   generic_detail: "Er is iets misgegaan: %{detail}"
-  refused_org_no_sign_in: "%{name} vraagt een aanmelding die Rusty Teams hier nog niet kan tonen, daarom is je thuisorganisatie geopend"
+  refused_org_no_sign_in: "%{name} vraagt een aanmelding die BradyTeams hier nog niet kan tonen, daarom is je thuisorganisatie geopend"
   refused_org: "Aanmelden bij %{name} is niet afgerond, daarom is je thuisorganisatie geopend. Schakel opnieuw naar %{name} om het nog eens te proberen."
 settings:
   search:
@@ -231,7 +231,7 @@ settings:
     show_preview: Berichtvoorbeeld tonen
   appearance:
     color_scheme: Kleurenschema
-    color_scheme_detail: De kleuren voor Rusty Teams
+    color_scheme_detail: De kleuren voor BradyTeams
     theme: Thema
     theme_detail: Het thema voor Teams
     theme_follow_os: Thema van het besturingssysteem volgen
@@ -240,7 +240,7 @@ settings:
     theme_high_contrast: Hoog contrast
     language:
       title: Taal
-      detail: Taal voor Rusty Teams en de besturingselementen
+      detail: Taal voor BradyTeams en de besturingselementen
       follow_system: Systeem volgen
     region:
       title: Regio
@@ -336,8 +336,8 @@ notify:
   join: Deelnemen
   snooze: Sluimeren
 install:
-  title: Rusty Teams installeren?
-  body: "Rusty Teams in %{folder} plaatsen en aan het toepassingsmenu toevoegen?"
+  title: BradyTeams installeren?
+  body: "BradyTeams in %{folder} plaatsen en aan het toepassingsmenu toevoegen?"
   move: Installeren
   not_now: Niet nu
   dont_ask: Niet opnieuw vragen
@@ -347,7 +347,7 @@ install:
   menu_title: Toepassingsmenu
   installed_detail: "Geïnstalleerd in %{folder}"
   other_copy_detail: "Er is een andere versie geïnstalleerd in %{folder}"
-  not_installed_detail: Niet geïnstalleerd. Installeren zet Rusty Teams in het toepassingsmenu
+  not_installed_detail: Niet geïnstalleerd. Installeren zet BradyTeams in het toepassingsmenu
   replace: Vervangen door deze versie
   remove: Verwijderen
   ask_on_start: Vragen om te installeren bij het starten
@@ -360,16 +360,16 @@ install:
   auto_updates: Updates
   auto_updates_detail: Zoekt naar nieuwe versies. Een geïnstalleerde kopie werkt zichzelf bij; andere kopieën openen de versiepagina
   update_available_title: Update beschikbaar
-  update_available_body: "Rusty Teams %{version} is beschikbaar. Jij hebt %{current}."
+  update_available_body: "BradyTeams %{version} is beschikbaar. Jij hebt %{current}."
   update_now: Bijwerken
   update_downloading: "%{version} downloaden... %{percent}%"
   hide: Verbergen
   update_ready_title: Update gereed
-  update_ready_body: "%{version} is gedownload. Start Rusty Teams opnieuw om de update te voltooien."
+  update_ready_body: "%{version} is gedownload. Start BradyTeams opnieuw om de update te voltooien."
   later: Later
   restart_now: Nu opnieuw starten
   open_release: Versie openen
-  up_to_date: Rusty Teams is bijgewerkt
+  up_to_date: BradyTeams is bijgewerkt
   update_failed: "Controleren op updates is mislukt: %{detail}"
 calls:
   notice:
@@ -673,7 +673,7 @@ agents:
 auth:
   sign_in: Aanmelden
   splash:
-    starting: Rusty Teams starten
+    starting: BradyTeams starten
     signing_in: Bezig met aanmelden
     opening_browser: Browser openen om aan te melden…
     awaiting_browser: Meld je aan bij Teams in het browservenster dat is geopend

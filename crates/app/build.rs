@@ -44,7 +44,7 @@ fn main() {
         println!("cargo:rerun-if-changed={reference}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=assets/icon/teams-fast.ico");
+        println!("cargo:rerun-if-changed=assets/icon/bradyteams.ico");
         println!("cargo:rerun-if-changed=assets/icon/app.rc");
         embed_resource::compile("assets/icon/app.rc", embed_resource::NONE)
             .manifest_optional()

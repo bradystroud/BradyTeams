@@ -1,4 +1,4 @@
-1 ICON "teams-fast.ico"
+1 ICON "bradyteams.ico"
 
 1 VERSIONINFO
 FILEVERSION 0,1,0,0
@@ -8,8 +8,8 @@ PRODUCTVERSION 0,1,0,0
   {
     BLOCK "040904B0"
     {
-      VALUE "ProductName", "Rusty Teams"
-      VALUE "FileDescription", "Rusty Teams"
+      VALUE "ProductName", "BradyTeams"
+      VALUE "FileDescription", "BradyTeams"
       VALUE "FileVersion", "0.1.0.0"
       VALUE "ProductVersion", "0.1.0.0"
     }
