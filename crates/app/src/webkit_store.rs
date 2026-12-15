@@ -18,27 +18,27 @@ const CONTEXTS: [TeamsContext; 2] = [TeamsContext::Work, TeamsContext::Personal]
 
 /// The generation whose stores the account uses now. With no data folder there is nothing a
 /// sign-out could have retired.
-pub(crate) fn generation(account: &Account) -> u64 {
+pub(crate) fn generation(account: &Account) -> std::io::Result<u64> {
     account
         .data_local_dir()
-        .map(|data_dir| generation_in(&data_dir))
-        .unwrap_or_default()
+        .map_or(Ok(0), |data_dir| generation_in(&data_dir))
 }
 
 /// A missing file is the first generation. A damaged one could hide a retired generation, so
-/// the account moves to a random new one and signs in again.
-pub(crate) fn generation_in(data_dir: &Path) -> u64 {
-    match std::fs::read_to_string(data_dir.join(GENERATION_FILE)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        read => match read.ok().and_then(|text| text.trim().parse().ok()) {
-            Some(generation) => generation,
-            None => {
-                let fresh = Uuid::new_v4().as_u64_pair().0;
-                let _ = write_generation(data_dir, fresh);
-                fresh
-            }
-        },
+/// the account moves to a random new one, kept in the file, and signs in again. A file that
+/// cannot be read may name a retired generation all the same: no store is used then.
+pub(crate) fn generation_in(data_dir: &Path) -> std::io::Result<u64> {
+    let text = match std::fs::read_to_string(data_dir.join(GENERATION_FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if let Ok(generation) = text.trim().parse() {
+        return Ok(generation);
     }
+    let fresh = Uuid::new_v4().as_u64_pair().0;
+    write_generation(data_dir, fresh)?;
+    Ok(fresh)
 }
 
 /// Moves the account past `retired`, whose stores are then never opened again.
@@ -114,19 +114,28 @@ mod tests {
     #[test]
     fn retiring_a_generation_moves_the_account_past_it() {
         let folder = tempfile::tempdir().unwrap();
-        assert_eq!(generation_in(folder.path()), 0);
+        assert_eq!(generation_in(folder.path()).unwrap(), 0);
         retire(folder.path(), 0).unwrap();
-        assert_eq!(generation_in(folder.path()), 1);
+        assert_eq!(generation_in(folder.path()).unwrap(), 1);
         retire(folder.path(), 1).unwrap();
-        assert_eq!(generation_in(folder.path()), 2);
+        assert_eq!(generation_in(folder.path()).unwrap(), 2);
     }
 
     #[test]
     fn a_damaged_generation_never_falls_back_to_an_old_one() {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join(GENERATION_FILE), "junk").unwrap();
-        let fresh = generation_in(folder.path());
+        let fresh = generation_in(folder.path()).unwrap();
         assert!(fresh > 2, "{fresh}");
-        assert_eq!(generation_in(folder.path()), fresh);
+        assert_eq!(generation_in(folder.path()).unwrap(), fresh);
+    }
+
+    #[test]
+    fn a_generation_that_cannot_be_read_names_no_store() {
+        let folder = tempfile::tempdir().unwrap();
+        // Reading a folder fails without the file being missing.
+        std::fs::create_dir(folder.path().join(GENERATION_FILE)).unwrap();
+        assert!(generation_in(folder.path()).is_err());
+        assert!(folder.path().join(GENERATION_FILE).is_dir());
     }
 }

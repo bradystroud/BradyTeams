@@ -874,8 +874,9 @@ fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// The transport when no sign-in browser is installed. The app drives only a browser it
-/// started itself, so it does not fall back to whatever listens on the default debugging port.
+/// The transport when no sign-in browser can run: none is installed, or the built-in view has
+/// no store it may open. The app drives only a browser it started itself, so it does not fall
+/// back to whatever listens on the default debugging port.
 struct NoBrowser {
     reason: String,
 }

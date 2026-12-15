@@ -186,19 +186,22 @@ pub fn finish_pending(account: &Account) -> Option<&'static str> {
     let mut pending = read_pending(&std::fs::read_to_string(&marker).unwrap_or_default());
     pending.attempt += 1;
     #[cfg(target_os = "macos")]
-    let retired = *pending
-        .webkit_generation
-        .get_or_insert_with(|| crate::webkit_store::generation_in(data_dir));
+    let retired = retired_generation(&mut pending, data_dir);
     // Counted before the try, so a start that crashes in it still uses up an attempt.
     let counted = write_pending(&marker, &pending);
     if let Err(error) = &counted {
         app_base::diagnostics::record(format!("sign-out: marker not updated: {error}"));
     }
     #[cfg(target_os = "macos")]
-    retire_webkit_generation(data_dir, retired);
+    let retire_failed = retired
+        .and_then(|retired| retire_webkit_generation(data_dir, retired))
+        .err();
     let attempt = pending.attempt;
     app_base::diagnostics::record(format!("sign-out: finishing, attempt {attempt}"));
-    let failed = remove_account(account, data_dir, &pending, attempt >= MAX_ATTEMPTS);
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut failed = remove_account(account, data_dir, &pending, attempt >= MAX_ATTEMPTS);
+    #[cfg(target_os = "macos")]
+    failed.extend(retire_failed);
     if failed.is_empty() {
         let _ = std::fs::remove_file(&marker);
         app_base::diagnostics::record("sign-out: account removed from this device");
@@ -240,18 +243,32 @@ fn write_pending(marker: &Path, pending: &Pending) -> std::io::Result<()> {
     std::fs::write(marker, json)
 }
 
+/// The built-in view's store generation this sign-out retires: the one the marker names, else
+/// the account's current one, which the marker names from now on.
+#[cfg(target_os = "macos")]
+fn retired_generation(pending: &mut Pending, data_dir: &Path) -> Result<u64, String> {
+    if let Some(generation) = pending.webkit_generation {
+        return Ok(generation);
+    }
+    let generation = crate::webkit_store::generation_in(data_dir).map_err(|error| {
+        format!("built-in sign-in view: store generation not readable: {error}")
+    })?;
+    pending.webkit_generation = Some(generation);
+    Ok(generation)
+}
+
 /// Moves the account off the retired generation, so its stores are never opened again even
 /// when WebKit will not remove them. Done on every try: the marker names `retired` first.
 #[cfg(target_os = "macos")]
-fn retire_webkit_generation(data_dir: &Path, retired: u64) {
-    if crate::webkit_store::generation_in(data_dir) != retired {
-        return;
+fn retire_webkit_generation(data_dir: &Path, retired: u64) -> Result<(), String> {
+    let current = crate::webkit_store::generation_in(data_dir).map_err(|error| {
+        format!("built-in sign-in view: store generation not readable: {error}")
+    })?;
+    if current != retired {
+        return Ok(());
     }
-    if let Err(error) = crate::webkit_store::retire(data_dir, retired) {
-        app_base::diagnostics::record(format!(
-            "sign-out: built-in sign-in view keeps its store generation: {error}"
-        ));
-    }
+    crate::webkit_store::retire(data_dir, retired)
+        .map_err(|error| format!("built-in sign-in view: store generation not moved on: {error}"))
 }
 
 /// Removes the session, the account's files of both contexts and its secrets in the OS
@@ -943,11 +960,27 @@ mod tests {
         use crate::webkit_store::{GENERATION_FILE, generation_in};
         let root = tempfile::tempdir().unwrap();
         // Every try of the same sign-out retires the same generation, once.
-        super::retire_webkit_generation(root.path(), 0);
-        super::retire_webkit_generation(root.path(), 0);
-        assert_eq!(generation_in(root.path()), 1);
+        let mut pending = Pending::default();
+        let retired = super::retired_generation(&mut pending, root.path()).unwrap();
+        assert_eq!((retired, pending.webkit_generation), (0, Some(0)));
+        super::retire_webkit_generation(root.path(), retired).unwrap();
+        super::retire_webkit_generation(root.path(), retired).unwrap();
+        assert_eq!(super::retired_generation(&mut pending, root.path()), Ok(0));
+        assert_eq!(generation_in(root.path()).unwrap(), 1);
         // The generation outlives the sign-out that removes the account's files.
         assert!(!is_account_entry(GENERATION_FILE));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_generation_that_cannot_be_read_keeps_the_sign_out_pending() {
+        use crate::webkit_store::GENERATION_FILE;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(GENERATION_FILE)).unwrap();
+        let mut pending = Pending::default();
+        assert!(super::retired_generation(&mut pending, root.path()).is_err());
+        assert_eq!(pending.webkit_generation, None);
+        assert!(super::retire_webkit_generation(root.path(), 0).is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

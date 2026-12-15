@@ -24,7 +24,15 @@ impl BrowserHost {
         let (account, context) = (&self.0.account, self.0.context);
         let app = primary_app(context);
         let typed_email = self.0.typed_email.clone();
-        let generation = crate::webkit_store::generation(account);
+        let generation = match crate::webkit_store::generation(account) {
+            Ok(generation) => generation,
+            Err(error) => {
+                let reason = format!("the sign-in view's store cannot be chosen: {error}");
+                app_base::diagnostics::record(format!("sign-in view: {reason}"));
+                self.publish_sign_in(BrowserSignInState::Failed(reason.clone()));
+                return Arc::new(super::NoBrowser { reason });
+            }
+        };
         let data_store = crate::webkit_store::store_id(account, context, generation);
         let transport = webkit::start(webkit::HostConfig {
             data_store,
