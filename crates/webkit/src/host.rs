@@ -1197,7 +1197,8 @@ impl Host {
     }
 
     /// The keychain answered after it could not be read at start: the cookies it kept that
-    /// the store has not got since come back, and the merged set is saved.
+    /// the store has not got since come back, unless the store has been to Microsoft's sign-in
+    /// in the meantime ([`Vault::take_late`]). Either way the set is saved.
     fn recover(self: &Rc<Self>, saved: String) {
         let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
             let Some(host) = host() else {
@@ -1208,8 +1209,14 @@ impl Host {
                 .map(|cookie| facts_of(&cookie))
                 .collect();
             let saved = Vault::read(&saved, unix_now());
-            let added = host.vault.borrow_mut().take_missing(saved, &present);
+            let late = host.vault.borrow_mut().take_late(saved, &present);
             host.save_vault();
+            let Some(added) = late else {
+                (host.config.log)(
+                    "webkit: saved cookies read late are dropped, the store has been to sign-in since",
+                );
+                return;
+            };
             (host.config.log)(&format!(
                 "webkit: {} saved cookies restored late",
                 added.len()

@@ -105,10 +105,24 @@ impl Vault {
         adopted
     }
 
-    /// Takes the cookies of `saved` that neither the set nor `store` holds, and returns them
-    /// as the session cookies the store should get: a saved set read late, after the store
-    /// already ran without it. What the store or the set holds now is newer and stays.
-    pub(crate) fn take_missing(&mut self, saved: Vault, store: &[CookieFacts]) -> Vec<CookieFacts> {
+    /// Takes a saved set read late, after the store already ran without it: the cookies of
+    /// `saved` that neither the set nor `store` holds, returned as the session cookies the store
+    /// should get. What the store or the set holds now is newer and stays.
+    ///
+    /// A store with a cookie for Microsoft's sign-in has been there since, and its session now
+    /// (signed in again, signed out, or not yet) is newer than the saved one. What it lacks of
+    /// the saved set may be a cookie that a sign-out deleted, or that a new sign-in never set,
+    /// as without "stay signed in"; putting it back would undo the user's choice. A missing
+    /// cookie does not say which it is, so the saved set is then dropped whole, and `None`
+    /// returned.
+    pub(crate) fn take_late(
+        &mut self,
+        saved: Vault,
+        store: &[CookieFacts],
+    ) -> Option<Vec<CookieFacts>> {
+        if store.iter().any(goes_to_sign_in) {
+            return None;
+        }
         let held: BTreeSet<Key> = store.iter().map(key_of).collect();
         let mut added = Vec::new();
         for (key, kept) in saved.cookies {
@@ -120,7 +134,7 @@ impl Vault {
                 slot.insert(kept);
             }
         }
-        added
+        Some(added)
     }
 
     /// Takes over the persistent cookies of `store`, the whole cookie store, and forgets those the
@@ -249,6 +263,24 @@ impl LookTimer {
         }
         LookDue::Later((LOOK_QUIET - quiet).min(LOOK_AT_THE_LATEST - waited))
     }
+}
+
+/// Microsoft's sign-in hosts, for work or school and for personal accounts; the same hosts as
+/// `session::is_login_url`.
+const SIGN_IN_HOSTS: [&str; 2] = ["login.microsoftonline.com", "login.live.com"];
+
+/// Whether a request to Microsoft's sign-in carries `cookie`, by the domain matching of RFC 6265:
+/// a host-only cookie goes to its own host, a domain cookie to that domain and its subdomains.
+fn goes_to_sign_in(cookie: &CookieFacts) -> bool {
+    let domain = cookie.domain.to_ascii_lowercase();
+    SIGN_IN_HOSTS
+        .iter()
+        .any(|host| match domain.strip_prefix('.') {
+            Some(parent) => host
+                .strip_suffix(parent)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.')),
+            None => *host == domain,
+        })
 }
 
 fn key(domain: &str, path: &str, name: &str) -> Key {
@@ -394,25 +426,87 @@ mod tests {
         assert_eq!(vault.adopt(&[cookie("c", "1", None)]), 0);
     }
 
+    fn on(domain: &str, cookie: CookieFacts) -> CookieFacts {
+        CookieFacts {
+            domain: domain.into(),
+            ..cookie
+        }
+    }
+
     #[test]
     fn a_set_read_late_adds_only_what_the_store_lacks() {
+        let app = |name, value, expires| on("teams.cloud.microsoft", cookie(name, value, expires));
         let mut vault = Vault::default();
-        vault.sync(&[cookie("a", "new", Some(LATER))], NOW);
+        vault.sync(&[app("a", "new", Some(LATER))], NOW);
         let mut saved = Vault::default();
         saved.sync(
             &[
-                cookie("a", "old", Some(LATER)),
+                app("a", "old", Some(LATER)),
                 cookie("b", "1", Some(LATER)),
-                cookie("c", "old", Some(LATER)),
+                app("c", "old", Some(LATER)),
             ],
             NOW,
         );
-        // The store set `c` again this run, as a session cookie.
-        let store = [cookie("a", "new", None), cookie("c", "new", None)];
-        assert_eq!(vault.take_missing(saved, &store), [cookie("b", "1", None)]);
-        assert_eq!(vault.expiry(&cookie("a", "new", None)), Some(LATER));
-        assert_eq!(vault.expiry(&cookie("c", "old", None)), None);
+        // The store set `c` again this run, as a session cookie, and has not been to sign-in.
+        let store = [app("a", "new", None), app("c", "new", None)];
+        assert_eq!(
+            vault.take_late(saved, &store),
+            Some(vec![cookie("b", "1", None)])
+        );
+        assert_eq!(vault.expiry(&app("a", "new", None)), Some(LATER));
+        assert_eq!(vault.expiry(&app("c", "old", None)), None);
         assert_eq!(vault.len(), 2);
+    }
+
+    #[test]
+    fn a_set_read_late_is_dropped_once_the_store_has_been_to_sign_in() {
+        let mut saved = Vault::default();
+        saved.sync(&[cookie("session", "old", Some(LATER))], NOW);
+        // A sign-in page, a sign-out or a sign-in without "stay signed in" leaves cookies for the
+        // sign-in host, of either kind of account, but not the saved session cookie.
+        for at_sign_in in [
+            cookie("seen", "1", None),
+            on("login.microsoftonline.com", cookie("seen", "1", None)),
+            on(".microsoftonline.com", cookie("seen", "1", None)),
+            on(".live.com", cookie("seen", "1", None)),
+            on("login.live.com", cookie("seen", "1", None)),
+        ] {
+            let mut vault = Vault::default();
+            vault.sync(
+                &[on("teams.cloud.microsoft", cookie("a", "1", Some(LATER)))],
+                NOW,
+            );
+            let store = [
+                on("teams.cloud.microsoft", cookie("a", "1", None)),
+                at_sign_in.clone(),
+            ];
+            let saved = Vault::read(&saved.write(), NOW);
+            assert_eq!(
+                vault.take_late(saved, &store),
+                None,
+                "{}",
+                at_sign_in.domain
+            );
+            assert_eq!(vault.len(), 1);
+        }
+        // Cookies that a request to the sign-in hosts does not carry.
+        for elsewhere in [
+            "teams.cloud.microsoft",
+            ".cloud.microsoft",
+            "microsoftonline.com",
+            ".ive.com",
+            "live.com",
+            ".login.microsoftonline.com.evil.example",
+        ] {
+            let mut vault = Vault::default();
+            let store = [on(elsewhere, cookie("seen", "1", None))];
+            let saved = Vault::read(&saved.write(), NOW);
+            assert_eq!(
+                vault.take_late(saved, &store),
+                Some(vec![cookie("session", "old", None)]),
+                "{elsewhere}"
+            );
+        }
     }
 
     #[test]
