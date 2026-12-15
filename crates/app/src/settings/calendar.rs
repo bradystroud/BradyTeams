@@ -57,11 +57,14 @@ pub fn render_accounts(
 ) -> Div {
     let accounts = app.read(cx).calendar_accounts();
     let pending = app.read(cx).google_connect_pending().is_some();
+    let google_on =
+        crate::fork_features::enabled(crate::fork_features::Feature::GoogleCalendar, cx);
+    let caldav_on = crate::fork_features::enabled(crate::fork_features::Feature::CalDav, cx);
     let mut body = v_flex().w_full();
-    let show_google = crate::fork_features::GOOGLE_CALENDAR || accounts.has_google() || pending;
+    let show_google = google_on || accounts.has_google() || pending;
     if show_google {
         body = body.child(caption(tr("settings.calendar.section_google")));
-        if let Some(form) = google_client.filter(|_| crate::fork_features::GOOGLE_CALENDAR) {
+        if let Some(form) = google_client.filter(|_| google_on) {
             body = body.child(form.clone());
         }
         body = body.child(connect_row(app, accounts.has_google(), pending));
@@ -69,13 +72,13 @@ pub fn render_accounts(
             body = body.child(account_block(app, account, &accounts));
         }
     }
-    let show_caldav = crate::fork_features::CALDAV || !accounts.caldav_accounts.is_empty();
+    let show_caldav = caldav_on || !accounts.caldav_accounts.is_empty();
     if show_caldav {
         body = body.child(caption(tr("settings.calendar.section_caldav")));
         for account in &accounts.caldav_accounts {
             body = body.child(caldav_account_block(app, account, &accounts));
         }
-        if let Some(form) = caldav.filter(|_| crate::fork_features::CALDAV) {
+        if let Some(form) = caldav.filter(|_| caldav_on) {
             body = body.child(form.clone());
         }
     }
@@ -113,7 +116,7 @@ pub fn render_accounts(
         );
     } else if accounts.google_accounts.is_empty()
         && accounts.caldav_accounts.is_empty()
-        && (crate::fork_features::GOOGLE_CALENDAR || crate::fork_features::CALDAV)
+        && (google_on || caldav_on)
     {
         body = body.child(control_row(
             tr("settings.calendar.no_extra_targets"),

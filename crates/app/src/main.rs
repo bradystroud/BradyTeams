@@ -359,6 +359,7 @@ fn main() {
             theme::load_fonts(cx);
             active_appearance::install(&store, cx);
             message_layout::install(&store, cx);
+            fork_features::install(&store, cx);
             #[cfg(target_os = "linux")]
             if !mode.demo {
                 active_appearance::show_app_icon_on_desktop(cx);

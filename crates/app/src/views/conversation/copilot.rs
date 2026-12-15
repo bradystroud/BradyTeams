@@ -79,7 +79,8 @@ impl ConversationView {
     }
 
     pub(super) fn copilot_available(&self, cx: &App) -> bool {
-        crate::fork_features::MICROSOFT_COPILOT_PANE || crate::agents::local_writer(cx).is_some()
+        crate::fork_features::enabled(crate::fork_features::Feature::MicrosoftCopilot, cx)
+            || crate::agents::local_writer(cx).is_some()
     }
 
     pub(super) fn copilot_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

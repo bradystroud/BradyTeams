@@ -104,6 +104,30 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         ))
         .child(caption(tr("settings.caption.translation")))
         .children(translation_rows(app, cx))
+        .child(caption(tr("settings.caption.features")))
+        .children(feature_rows(app, cx))
+}
+
+fn feature_rows(app: &Entity<AppState>, cx: &App) -> Vec<Stateful<Div>> {
+    use crate::fork_features::{self, Feature};
+    Feature::ALL
+        .into_iter()
+        .map(|feature| {
+            let on = fork_features::enabled(feature, cx);
+            let app = app.clone();
+            toggle_row(
+                feature.element_id(),
+                feature.title(),
+                feature.detail(),
+                theme::text_muted(),
+                on,
+            )
+            .on_click(move |_, _, cx| {
+                let store = app.read(cx).store.clone();
+                fork_features::set(feature, !on, &store, cx);
+            })
+        })
+        .collect()
 }
 
 fn settings_toggle(

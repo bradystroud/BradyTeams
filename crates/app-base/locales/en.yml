@@ -116,6 +116,7 @@ settings:
     browser: BROWSER
     compose_box: COMPOSE BOX
     translation: TRANSLATION
+    features: FEATURES
     language: LANGUAGE
     regional_format: REGIONAL FORMAT
     theme: THEME
@@ -224,6 +225,12 @@ settings:
     picker_connect_hint: Connect Google in Settings › Calendar
     ics_name_placeholder: "Holidays"
   general:
+    feature_google_calendar: Google Calendar
+    feature_google_calendar_detail: Connect Google calendars in Calendar accounts
+    feature_caldav: CalDAV calendars
+    feature_caldav_detail: Connect CalDAV calendars in Calendar accounts
+    feature_microsoft_copilot: Microsoft Copilot
+    feature_microsoft_copilot_detail: Ask Copilot about a chat from the chat header
     auto_start: Auto-start Teams
     open_in_background: Open application in background
     reopen_last_view: "Reopen where you left off"
