@@ -32,16 +32,17 @@ pub(crate) fn ns_uuid(id: &Uuid) -> Retained<NSUUID> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RemovedStores {
     pub removed: Vec<Uuid>,
-    /// The stores WebKit would not remove, such as one a web view uses, with the reason.
+    /// The stores WebKit would not remove, such as one a web view uses, with the reason. Each
+    /// was emptied as far as WebKit allows.
     pub refused: Vec<(Uuid, String)>,
 }
 
 /// Removes every persistent data store of this app, which WebKit keeps per app in
 /// `~/Library/WebKit/<bundle id or process name>/WebsiteDataStore`: their cookies, local storage
 /// and caches may hold a plain-text refresh token. No build keeps a session in one now, so any
-/// store there is an earlier build's. A store WebKit refuses stays, and the next start tries
-/// again. WebKit refuses only a store a web view of this process uses: one another process uses
-/// goes all the same.
+/// store there is an earlier build's. A store WebKit refuses is emptied instead, as at a
+/// sign-out, and the next start tries again. WebKit refuses only a store a web view of this
+/// process uses: one another process uses goes all the same.
 ///
 /// WebKit's first object sets WebKit up, which takes over 100 ms, so WebKit is asked only when
 /// that folder holds something. `Ok(None)` before macOS 14, where WebKit cannot list the stores.
@@ -76,7 +77,10 @@ pub fn remove_all_data_stores(wait: Duration) -> Result<Option<RemovedStores>, S
     for id in ids {
         match remove(mtm, &id, deadline) {
             Ok(()) => found.removed.push(id),
-            Err(error) => found.refused.push((id, error)),
+            Err(error) => {
+                empty(mtm, &id, deadline);
+                found.refused.push((id, error));
+            }
         }
     }
     Ok(Some(found))

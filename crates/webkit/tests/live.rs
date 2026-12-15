@@ -73,6 +73,7 @@ mod macos {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,7 +84,7 @@ mod macos {
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     use objc2_foundation::{
-        NSDate, NSDefaultRunLoopMode, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain,
+        NSArray, NSDate, NSDefaultRunLoopMode, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain,
         NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieValue, NSPoint,
         NSRect, NSRunLoop, NSSize, NSString, NSUUID,
     };
@@ -197,8 +198,8 @@ mod macos {
         arguments.extend(legacy_names.iter().map(String::as_str));
         passed &= child(&arguments);
         // As at the app's start, in a fresh process: every store goes but the one this process
-        // uses, and the start goes on. The third is in use by another process, as by an
-        // earlier build that still runs.
+        // uses, which is emptied, and the start goes on. The third goes too, though another
+        // process uses it, as an earlier build that still runs would.
         let holder = holding(&legacy[2]);
         passed &= child(&[
             REMOVE_ALL,
@@ -434,12 +435,16 @@ mod macos {
     }
 
     /// Runs where the app removes the stores of earlier builds, at start before the application
-    /// object exists. `held` is in use by a web view of this process and must stay, `removed`
-    /// must go; what happens to `other`, which another process uses, is reported.
+    /// object exists. `held` is in use by a web view of this process: it must stay, emptied.
+    /// `removed` must go, and so must `other`, which another process uses.
     pub fn remove_all(held: &str, removed: &str, other: &str) {
         let store = |id: &str| (id != NONE).then(|| id.parse::<Uuid>().expect("a store"));
         let (held, removed, other) = (store(held), store(removed), store(other));
-        let _in_use = held.map(|store| in_use(&store));
+        let in_use = held.map(|store| in_use(&store));
+        if let Some((data, _)) = &in_use {
+            let before = cookie_names(data).unwrap_or_default();
+            assert!(before.contains(&"in_use".to_owned()), "{before:?}");
+        }
         let started = Instant::now();
         let found = webkit::remove_all_data_stores(WAIT)
             .expect("the stores listed")
@@ -461,22 +466,24 @@ mod macos {
         if let Some(store) = removed {
             passed &= found.removed.contains(&store) && !store_folder(&store).exists();
         }
-        if let Some(store) = held {
+        if let (Some(store), Some((data, _))) = (held, &in_use) {
             let reason = refused(&store);
-            passed &= reason.is_some() && store_folder(&store).exists();
+            let left = cookie_names(data);
+            passed &= reason.is_some()
+                && store_folder(&store).exists()
+                && left.as_ref().is_some_and(Vec::is_empty);
             println!(
-                "a store a web view of this process uses stays ({reason:?}), and the start goes on"
+                "a store a web view of this process uses stays ({reason:?}), emptied (cookies \
+                 left: {left:?}), and the start goes on"
             );
         }
         if let Some(store) = other {
-            match refused(&store) {
-                Some(reason) => println!("a store another process uses stays: {reason}"),
-                None => println!(
-                    "a store another process uses is removed all the same: removed {}, on disk {}",
-                    found.removed.contains(&store),
-                    store_folder(&store).exists()
-                ),
-            }
+            let gone = found.removed.contains(&store) && !store_folder(&store).exists();
+            passed &= gone;
+            println!(
+                "a store another process uses is removed all the same: {gone} ({:?})",
+                refused(&store)
+            );
         }
         if held.is_none() {
             passed &= found.refused.is_empty();
@@ -484,6 +491,30 @@ mod macos {
         if !passed {
             eprintln!("removal at start: {found:?}");
             std::process::exit(1);
+        }
+    }
+
+    /// The names of the cookies in `data`, as WebKit answers; `None` without an answer.
+    fn cookie_names(data: &WKWebsiteDataStore) -> Option<Vec<String>> {
+        let answer: Rc<Cell<Option<Vec<String>>>> = Rc::default();
+        let slot = answer.clone();
+        let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let names = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| cookie.name().to_string())
+                .collect();
+            slot.set(Some(names));
+        });
+        unsafe { data.httpCookieStore().getAllCookies(&block) };
+        let started = Instant::now();
+        loop {
+            if let Some(names) = answer.take() {
+                return Some(names);
+            }
+            if started.elapsed() > WAIT {
+                return None;
+            }
+            spin(0.05);
         }
     }
 
