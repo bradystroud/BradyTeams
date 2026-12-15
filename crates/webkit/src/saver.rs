@@ -1,87 +1,84 @@
-//! Reads and saves the persistent cookies on a thread of their own: a keychain call may wait for
-//! the user, and only the newest set matters.
+//! Reads and saves the session snapshot on a thread of its own: a Keychain call may wait for the
+//! user, and only the newest snapshot matters.
 //!
-//! A set is written only after a read succeeded. A keychain that could not be read (locked, or
-//! the user refused or did not answer its prompt) may still hold a valid session, which an
-//! unread write would replace: the sets wait, and the keychain is read again now and then.
+//! A snapshot is written only after a read succeeded. A Keychain that could not be read (locked,
+//! or the user refused or did not answer its prompt) may still hold the key of a valid session,
+//! which an unread write would replace: the snapshots wait, and the vault is read again now and
+//! then. Once it reads, the newest snapshot is written: the session of this run, signed in again
+//! or not yet, is newer than the one saved.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::vault::CookieVault;
+use crate::sealed::{LoadError, SessionVault};
 
 const FLUSH_POLL: Duration = Duration::from_millis(20);
 
 /// What the first read found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Loaded {
-    Saved(String),
-    /// No set was ever saved for this store.
+    Saved(Vec<u8>),
+    /// No snapshot, or one that cannot be opened ([`LoadError::Discarded`]).
     Nothing,
-    /// The keychain did not answer with the set; it may still hold one.
+    /// The Keychain did not answer with the key; the snapshot may still be good.
     Unreadable,
 }
 
-/// What the thread hands back to the host.
-pub(crate) struct Answers {
-    /// The first read, once.
-    pub loaded: Box<dyn FnOnce(Loaded) + Send>,
-    /// A read after an unreadable one found a saved set: the host merges it and saves again.
-    pub recovered: Box<dyn Fn(String) + Send>,
-}
+/// Gets the first read, once.
+pub(crate) type OnLoaded = Box<dyn FnOnce(Loaded) + Send>;
 
-pub(crate) struct VaultSaver {
-    sender: Mutex<Option<Sender<String>>>,
-    /// Sets sent and not yet written, held back or replaced by a newer one.
+pub(crate) struct SnapshotSaver {
+    sender: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Snapshots sent and not yet written, held back or replaced by a newer one.
     pending: Arc<AtomicUsize>,
-    /// The newest set taken did not reach the keychain: its write failed, or it is held back.
+    /// The newest snapshot taken was not saved: its write failed, or it is held back.
     unsaved: Arc<AtomicBool>,
 }
 
-impl VaultSaver {
-    /// Starts the thread: it reads the saved set first, then writes the sets [`Self::save`]
-    /// gives it. While a set waits after an unreadable read, it reads again every `retry`.
-    /// `answers` gets the saver before the thread starts.
+impl SnapshotSaver {
+    /// Starts the thread: it reads the saved snapshot first, then writes the ones [`Self::save`]
+    /// gives it. While one waits after an unreadable read, it reads again every `retry`.
+    /// `loaded` gets the saver before the thread starts.
     pub(crate) fn spawn(
-        vault: Arc<dyn CookieVault>,
+        vault: Arc<dyn SessionVault>,
         log: fn(&str),
         retry: Duration,
-        answers: impl FnOnce(&Arc<VaultSaver>) -> Answers,
+        loaded: impl FnOnce(&Arc<SnapshotSaver>) -> OnLoaded,
     ) -> Arc<Self> {
         let (sender, saves) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let unsaved = Arc::new(AtomicBool::new(false));
-        let saver = Arc::new(VaultSaver {
+        let saver = Arc::new(SnapshotSaver {
             sender: Mutex::new(Some(sender)),
             pending: pending.clone(),
             unsaved: unsaved.clone(),
         });
-        let answers = answers(&saver);
+        let loaded = loaded(&saver);
         let progress = Progress { pending, unsaved };
         std::thread::Builder::new()
-            .name("webkit-cookie-vault".into())
-            .spawn(move || run(vault.as_ref(), saves, &progress, log, retry, answers))
-            .expect("a thread for the cookie vault");
+            .name("webkit-session-snapshot".into())
+            .spawn(move || run(vault.as_ref(), saves, &progress, log, retry, loaded))
+            .expect("a thread for the session snapshot");
         saver
     }
 
-    pub(crate) fn save(&self, cookies: String) {
+    pub(crate) fn save(&self, snapshot: Vec<u8>) {
         let Ok(sender) = self.sender.lock() else {
             return;
         };
         if let Some(sender) = sender.as_ref() {
             self.pending.fetch_add(1, Ordering::SeqCst);
-            if sender.send(cookies).is_err() {
+            if sender.send(snapshot).is_err() {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
 
-    /// Waits up to `wait` for the sets sent so far to be written. `true` only when the newest
-    /// one reached the keychain: `false` while one is still being written, or when the newest
-    /// write failed or is held back because the keychain could not be read.
+    /// Waits up to `wait` for the snapshots sent so far to be written. `true` only when the
+    /// newest one was saved: `false` while one is still being written, or when the newest write
+    /// failed or is held back because the Keychain could not be read.
     pub(crate) fn flush(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         while self.pending.load(Ordering::SeqCst) > 0 {
@@ -93,7 +90,7 @@ impl VaultSaver {
         !self.unsaved.load(Ordering::SeqCst)
     }
 
-    /// No set is accepted after this; the thread ends once it wrote the last one.
+    /// No snapshot is accepted after this; the thread ends once it wrote the last one.
     pub(crate) fn close(&self) {
         if let Ok(mut sender) = self.sender.lock() {
             sender.take();
@@ -101,34 +98,52 @@ impl VaultSaver {
     }
 }
 
-/// What [`VaultSaver::flush`] reads of the thread's work.
+/// What [`SnapshotSaver::flush`] reads of the thread's work.
 struct Progress {
     pending: Arc<AtomicUsize>,
     unsaved: Arc<AtomicBool>,
 }
 
+/// One read of the vault: `None` when it could not be read.
+fn read(vault: &dyn SessionVault, log: fn(&str)) -> Option<Loaded> {
+    let started = Instant::now();
+    match vault.load() {
+        Ok(Some(snapshot)) => {
+            log(&format!(
+                "webkit: session snapshot read, {} bytes in {} ms",
+                snapshot.len(),
+                started.elapsed().as_millis()
+            ));
+            Some(Loaded::Saved(snapshot))
+        }
+        Ok(None) => Some(Loaded::Nothing),
+        Err(LoadError::Discarded(reason)) => {
+            log(&format!(
+                "webkit: the session snapshot cannot be opened, so the view signs in again: {reason}"
+            ));
+            Some(Loaded::Nothing)
+        }
+        Err(LoadError::Unreadable(error)) => {
+            log(&format!(
+                "webkit: the session snapshot's key cannot be read; nothing is saved until it can: {error}"
+            ));
+            None
+        }
+    }
+}
+
 fn run(
-    vault: &dyn CookieVault,
-    saves: Receiver<String>,
+    vault: &dyn SessionVault,
+    saves: Receiver<Vec<u8>>,
     progress: &Progress,
     log: fn(&str),
     retry: Duration,
-    answers: Answers,
+    loaded: OnLoaded,
 ) {
-    let mut readable = true;
-    let loaded = match vault.load() {
-        Ok(Some(cookies)) => Loaded::Saved(cookies),
-        Ok(None) => Loaded::Nothing,
-        Err(error) => {
-            log(&format!(
-                "webkit: saved cookies not readable, none are saved until they are: {error}"
-            ));
-            readable = false;
-            Loaded::Unreadable
-        }
-    };
-    (answers.loaded)(loaded);
-    let mut held: Option<String> = None;
+    let first = read(vault, log);
+    let mut readable = first.is_some();
+    loaded(first.unwrap_or(Loaded::Unreadable));
+    let mut held: Option<Vec<u8>> = None;
     let mut next_read = Instant::now() + retry;
     loop {
         let received = match (&held, readable) {
@@ -138,15 +153,15 @@ fn run(
             _ => saves.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match received {
-            Ok(mut cookies) => {
+            Ok(mut snapshot) => {
                 let mut taken = 1;
                 while let Ok(newer) = saves.try_recv() {
-                    cookies = newer;
+                    snapshot = newer;
                     taken += 1;
                 }
-                let saved = readable && write(vault, &cookies, log);
+                let saved = readable && write(vault, &snapshot, log);
                 if !readable {
-                    held = Some(cookies);
+                    held = Some(snapshot);
                 }
                 progress.unsaved.store(!saved, Ordering::SeqCst);
                 progress.pending.fetch_sub(taken, Ordering::SeqCst);
@@ -157,42 +172,38 @@ fn run(
         if readable || held.is_none() || Instant::now() < next_read {
             continue;
         }
-        match vault.load() {
-            Ok(None) => {
-                log("webkit: saved cookies readable again, none were saved");
-                readable = true;
-                if let Some(cookies) = held.take() {
-                    let saved = write(vault, &cookies, log);
-                    progress.unsaved.store(!saved, Ordering::SeqCst);
-                }
-            }
-            Ok(Some(saved)) => {
-                log("webkit: saved cookies readable again");
-                readable = true;
-                held = None;
-                (answers.recovered)(saved);
-            }
-            Err(error) => {
-                log(&format!(
-                    "webkit: saved cookies still not readable: {error}"
-                ));
-                next_read = Instant::now() + retry;
-            }
+        if read(vault, log).is_none() {
+            next_read = Instant::now() + retry;
+            continue;
+        }
+        log(
+            "webkit: the session snapshot's key is readable again; this run's session replaces the saved one",
+        );
+        readable = true;
+        if let Some(snapshot) = held.take() {
+            let saved = write(vault, &snapshot, log);
+            progress.unsaved.store(!saved, Ordering::SeqCst);
         }
     }
     if held.is_some() {
-        log("webkit: cookies not saved, the keychain could not be read");
+        log("webkit: the session was not saved, the snapshot's key could not be read");
     }
 }
 
-/// Whether the set reached the keychain.
-fn write(vault: &dyn CookieVault, cookies: &str, log: fn(&str)) -> bool {
-    match vault.save(cookies) {
-        Ok(()) => true,
-        Err(error) => {
+/// Whether the snapshot was saved.
+fn write(vault: &dyn SessionVault, snapshot: &[u8], log: fn(&str)) -> bool {
+    let started = Instant::now();
+    match vault.save(snapshot) {
+        Ok(()) => {
             log(&format!(
-                "webkit: cookies not saved to the keychain: {error}"
+                "webkit: session snapshot saved, {} bytes in {} ms",
+                snapshot.len(),
+                started.elapsed().as_millis()
             ));
+            true
+        }
+        Err(error) => {
+            log(&format!("webkit: session snapshot not saved: {error}"));
             false
         }
     }
@@ -205,25 +216,22 @@ mod tests {
 
     use super::*;
 
-    /// A keychain that answers reads from a script, then with what was saved.
+    /// A vault that answers reads from a script, then with what was saved.
     #[derive(Default)]
-    struct FakeKeychain {
-        reads: Mutex<VecDeque<Result<Option<String>, String>>>,
-        saved: Mutex<Vec<String>>,
-        /// Saves fail while this is set, as with a keychain that refuses the write.
+    struct FakeVault {
+        reads: Mutex<VecDeque<Result<Option<Vec<u8>>, LoadError>>>,
+        saved: Mutex<Vec<Vec<u8>>>,
+        /// Saves fail while this is set, as with a Keychain that refuses the write.
         refusing: AtomicBool,
     }
 
-    impl FakeKeychain {
-        fn reading(reads: Vec<Result<Option<&str>, &str>>) -> Arc<Self> {
+    impl FakeVault {
+        fn reading(reads: Vec<Result<Option<&str>, LoadError>>) -> Arc<Self> {
             let reads = reads
                 .into_iter()
-                .map(|read| {
-                    read.map(|saved| saved.map(str::to_owned))
-                        .map_err(str::to_owned)
-                })
+                .map(|read| read.map(|saved| saved.map(|text| text.as_bytes().to_vec())))
                 .collect();
-            Arc::new(FakeKeychain {
+            Arc::new(FakeVault {
                 reads: Mutex::new(reads),
                 saved: Mutex::default(),
                 refusing: AtomicBool::new(false),
@@ -231,114 +239,119 @@ mod tests {
         }
 
         fn saved(&self) -> Vec<String> {
-            self.saved.lock().unwrap().clone()
+            self.saved
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .collect()
         }
     }
 
-    impl CookieVault for FakeKeychain {
-        fn load(&self) -> Result<Option<String>, String> {
+    impl SessionVault for FakeVault {
+        fn load(&self) -> Result<Option<Vec<u8>>, LoadError> {
             let scripted = self.reads.lock().unwrap().pop_front();
             scripted.unwrap_or_else(|| Ok(self.saved.lock().unwrap().last().cloned()))
         }
 
-        fn save(&self, cookies: &str) -> Result<(), String> {
+        fn save(&self, snapshot: &[u8]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(2));
             if self.refusing.load(Ordering::SeqCst) {
                 return Err("refused".into());
             }
-            self.saved.lock().unwrap().push(cookies.to_owned());
+            self.saved.lock().unwrap().push(snapshot.to_vec());
             Ok(())
         }
     }
 
-    fn start(
-        keychain: &Arc<FakeKeychain>,
-        retry: Duration,
-    ) -> (Arc<VaultSaver>, Receiver<Loaded>, Receiver<String>) {
+    fn locked() -> LoadError {
+        LoadError::Unreadable("locked".into())
+    }
+
+    fn start(vault: &Arc<FakeVault>, retry: Duration) -> (Arc<SnapshotSaver>, Receiver<Loaded>) {
         let (loaded, first) = channel();
-        let (recovered, late) = channel();
-        let recovered = Mutex::new(recovered);
-        let saver = VaultSaver::spawn(
-            keychain.clone(),
+        let saver = SnapshotSaver::spawn(
+            vault.clone(),
             |_| {},
             retry,
-            |_| Answers {
-                loaded: Box::new(move |found| loaded.send(found).unwrap()),
-                recovered: Box::new(move |saved| recovered.lock().unwrap().send(saved).unwrap()),
-            },
+            |_| Box::new(move |found| loaded.send(found).unwrap()),
         );
-        (saver, first, late)
+        (saver, first)
+    }
+
+    fn save(saver: &SnapshotSaver, text: &str) {
+        saver.save(text.as_bytes().to_vec());
     }
 
     const WAIT: Duration = Duration::from_secs(5);
 
     #[test]
-    fn the_newest_set_is_written_and_a_flush_waits_for_it() {
-        let keychain = FakeKeychain::reading(vec![Ok(None)]);
-        let (saver, first, _) = start(&keychain, WAIT);
+    fn the_newest_snapshot_is_written_and_a_flush_waits_for_it() {
+        let vault = FakeVault::reading(vec![Ok(None)]);
+        let (saver, first) = start(&vault, WAIT);
         assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
         for number in 0..20 {
-            saver.save(number.to_string());
+            save(&saver, &number.to_string());
         }
         assert!(saver.flush(WAIT));
-        assert_eq!(keychain.saved().last().map(String::as_str), Some("19"));
+        assert_eq!(vault.saved().last().map(String::as_str), Some("19"));
         saver.close();
-        saver.save("after".into());
+        save(&saver, "after");
         assert!(saver.flush(Duration::from_secs(1)));
-        assert_eq!(keychain.saved().last().map(String::as_str), Some("19"));
+        assert_eq!(vault.saved().last().map(String::as_str), Some("19"));
     }
 
     #[test]
-    fn an_unreadable_keychain_is_never_written_over() {
-        // Locked at start; the next read finds the session it still held.
-        let keychain = FakeKeychain::reading(vec![Err("locked"), Err("locked"), Ok(Some("old"))]);
-        let (saver, first, late) = start(&keychain, Duration::from_millis(30));
+    fn an_unreadable_key_is_never_written_over() {
+        // Locked at start and at the first retry; the next read finds the saved session.
+        let vault = FakeVault::reading(vec![Err(locked()), Err(locked()), Ok(Some("old"))]);
+        let (saver, first) = start(&vault, Duration::from_millis(30));
         assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Unreadable));
-        saver.save("empty".into());
+        save(&saver, "one");
         // Held back: a flush does not wait for it, and says it is not saved.
         assert!(!saver.flush(WAIT));
-        assert_eq!(late.recv_timeout(WAIT).as_deref(), Ok("old"));
-        assert!(keychain.saved().is_empty());
-        // Once read, the host's merged set is written.
-        saver.save("merged".into());
-        assert!(saver.flush(WAIT));
-        assert_eq!(keychain.saved(), ["merged"]);
-    }
-
-    #[test]
-    fn a_flush_says_so_when_the_keychain_refused_the_newest_set() {
-        let keychain = FakeKeychain::reading(vec![Ok(None)]);
-        let (saver, first, _) = start(&keychain, WAIT);
-        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
-        keychain.refusing.store(true, Ordering::SeqCst);
-        saver.save("refused".into());
-        assert!(!saver.flush(WAIT));
-        assert!(keychain.saved().is_empty());
-        keychain.refusing.store(false, Ordering::SeqCst);
-        saver.save("written".into());
-        assert!(saver.flush(WAIT));
-        assert_eq!(keychain.saved(), ["written"]);
-    }
-
-    #[test]
-    fn a_keychain_found_empty_later_gets_the_held_set() {
-        let keychain = FakeKeychain::reading(vec![Err("prompt refused"), Ok(None)]);
-        let (saver, first, late) = start(&keychain, Duration::from_millis(30));
-        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Unreadable));
-        saver.save("one".into());
-        saver.save("two".into());
+        save(&saver, "two");
         let started = Instant::now();
-        while keychain.saved().is_empty() && started.elapsed() < WAIT {
+        while vault.saved().is_empty() && started.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(keychain.saved(), ["two"]);
-        assert!(late.try_recv().is_err());
+        // Read at last, the newest snapshot of this run replaces the saved one.
+        assert_eq!(vault.saved(), ["two"]);
+        assert!(saver.flush(WAIT));
     }
 
     #[test]
-    fn the_first_read_hands_over_the_saved_set() {
-        let keychain = FakeKeychain::reading(vec![Ok(Some("saved"))]);
-        let (_saver, first, _) = start(&keychain, WAIT);
-        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Saved("saved".into())));
+    fn a_flush_says_so_when_the_vault_refused_the_newest_snapshot() {
+        let vault = FakeVault::reading(vec![Ok(None)]);
+        let (saver, first) = start(&vault, WAIT);
+        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
+        vault.refusing.store(true, Ordering::SeqCst);
+        save(&saver, "refused");
+        assert!(!saver.flush(WAIT));
+        assert!(vault.saved().is_empty());
+        vault.refusing.store(false, Ordering::SeqCst);
+        save(&saver, "written");
+        assert!(saver.flush(WAIT));
+        assert_eq!(vault.saved(), ["written"]);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_opened_is_nothing_and_is_replaced() {
+        let vault = FakeVault::reading(vec![Err(LoadError::Discarded("damaged".into()))]);
+        let (saver, first) = start(&vault, WAIT);
+        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
+        save(&saver, "new");
+        assert!(saver.flush(WAIT));
+        assert_eq!(vault.saved(), ["new"]);
+    }
+
+    #[test]
+    fn the_first_read_hands_over_the_saved_snapshot() {
+        let vault = FakeVault::reading(vec![Ok(Some("saved"))]);
+        let (_saver, first) = start(&vault, WAIT);
+        assert_eq!(
+            first.recv_timeout(WAIT),
+            Ok(Loaded::Saved(b"saved".to_vec()))
+        );
     }
 }

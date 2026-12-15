@@ -21,11 +21,12 @@ const FALLBACK_SAFARI_VERSION: &str = "26.0";
 /// Safari's WebKit build token: frozen in every Safari user agent since Safari 11.
 const SAFARI_BUILD: &str = "605.1.15";
 
-/// The identifier of an account's persistent `WKWebsiteDataStore` for one context (`work`,
-/// `personal`): the same on every start, different for every account and context, and never
-/// Safari's default store. Each sign-out moves the account to the next `generation`, so a store
-/// the sign-out could not remove is never opened again. The parts are joined with NUL, which no
-/// account name holds, so no two accounts share a name.
+/// The identifier of an account's session for one context (`work`, `personal`): the same on
+/// every start, different for every account and context. It names the session's snapshot file
+/// and key, and the persistent `WKWebsiteDataStore` an earlier build kept the session in. Each
+/// sign-out moves the account to the next `generation`, so nothing the sign-out could not remove
+/// is ever opened again. The parts are joined with NUL, which no account name holds, so no two
+/// accounts share a name.
 pub fn data_store_id(context: &str, account: Option<&str>, generation: u64) -> Uuid {
     let name = format!(
         "webkit\0{context}\0{}\0{generation}",
@@ -34,9 +35,28 @@ pub fn data_store_id(context: &str, account: Option<&str>, generation: u64) -> U
     Uuid::new_v5(&DATA_STORE_NAMESPACE, name.as_bytes())
 }
 
-/// The keychain entry, in the app's secrets service, that keeps the persistent cookies of the
-/// store `id` ([`crate::CookieVault`]).
-pub fn vault_entry(id: &Uuid) -> String {
+/// The file, in the account's data folder, with the sealed snapshot of the session `id`
+/// ([`crate::SealedFile`]).
+pub fn snapshot_file(id: &Uuid) -> String {
+    format!("webkit-session-{id}")
+}
+
+/// Every file the session `id` may leave in the data folder: its snapshot, and the partial file
+/// of a write that did not finish.
+pub fn snapshot_files(id: &Uuid) -> [String; 2] {
+    let file = snapshot_file(id);
+    [format!("{file}.partial"), file]
+}
+
+/// The Keychain entry, in the app's secrets service, with the key of the session `id`'s
+/// snapshot.
+pub fn snapshot_key_entry(id: &Uuid) -> String {
+    format!("webkit-session-key.{id}")
+}
+
+/// The Keychain entry in which an earlier build kept the persistent cookies of the store `id`.
+/// Start and sign-out remove it; nothing writes it.
+pub fn legacy_vault_entry(id: &Uuid) -> String {
     format!("webkit-cookies.{id}")
 }
 

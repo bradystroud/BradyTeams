@@ -13,7 +13,7 @@ use session::{
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use crate::pages::Pages;
-use crate::saver::VaultSaver;
+use crate::saver::SnapshotSaver;
 
 const ENDPOINT_NAME: &str = "WebKit";
 const READY_WAIT: Duration = Duration::from_secs(30);
@@ -83,7 +83,7 @@ pub struct WebKitTransport {
     pages: Pages,
     ready_wait: Duration,
     next_channel: AtomicU64,
-    saver: Option<Arc<VaultSaver>>,
+    saver: Option<Arc<SnapshotSaver>>,
 }
 
 impl WebKitTransport {
@@ -98,14 +98,14 @@ impl WebKitTransport {
         }
     }
 
-    pub(crate) fn with_saver(mut self, saver: Arc<VaultSaver>) -> Self {
+    pub(crate) fn with_saver(mut self, saver: Arc<SnapshotSaver>) -> Self {
         self.saver = Some(saver);
         self
     }
 
-    /// Waits up to `wait` for the persistent cookies to reach the keychain, e.g. before the app
-    /// quits. `false` when a write is still going on.
-    pub fn flush_cookies(&self, wait: Duration) -> bool {
+    /// Waits up to `wait` for the newest session snapshot to be saved, e.g. before the app quits.
+    /// `false` while a write is still going on, or when the newest one was not saved.
+    pub fn flush_snapshot(&self, wait: Duration) -> bool {
         self.saver.as_ref().is_none_or(|saver| saver.flush(wait))
     }
 

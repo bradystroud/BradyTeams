@@ -17,9 +17,10 @@ use crate::linux_park::{self, ParkClock};
 mod mac_webkit;
 
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
-/// The keychain may be slow to answer; quitting waits this long at most for the last cookies.
+/// The Keychain may be slow to answer; quitting waits this long at most for the newest session
+/// snapshot.
 #[cfg(target_os = "macos")]
-const COOKIE_FLUSH_WAIT: Duration = Duration::from_secs(3);
+const SNAPSHOT_FLUSH_WAIT: Duration = Duration::from_secs(3);
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(100);
 const CHECK_WAIT: Duration = Duration::from_millis(250);
@@ -488,7 +489,7 @@ impl BrowserHost {
     /// Personal opens `teams.live.com` and never parks: it has no MSAL cache to check (ADR 0031).
     pub fn start(&self, store: Arc<store::Store>) -> Arc<dyn session::Transport> {
         #[cfg(target_os = "macos")]
-        if browser::uses_built_in_view() {
+        if browser::uses_built_in_view(webkit::available()) {
             return self.start_webkit(store);
         }
         let (account, context) = (&self.0.account, self.0.context);
@@ -650,8 +651,10 @@ impl BrowserHost {
         #[cfg(target_os = "macos")]
         if let Some(webkit) = self.webkit() {
             webkit::before_exit();
-            if !webkit.flush_cookies(COOKIE_FLUSH_WAIT) {
-                app_base::diagnostics::record("sign-in view: cookies not saved before quitting");
+            if !webkit.flush_snapshot(SNAPSHOT_FLUSH_WAIT) {
+                app_base::diagnostics::record(
+                    "sign-in view: the newest session snapshot was not saved before quitting",
+                );
             }
         }
         let Some(browser) = self.browser() else {

@@ -1,15 +1,19 @@
 //! Drives a real `WKWebView` against pages served from 127.0.0.1: the wait for the first page,
 //! evaluation and its guard, a script at document start, a binding round trip, navigation
-//! events, cookies including HttpOnly ones, the park, and the removal of the data store.
+//! events, cookies including HttpOnly ones, the park, and the removal of data stores.
 //!
-//! It also proves that persistent cookies never reach WebKit's cookie file: the file is watched
-//! for the whole run, and a second process gets the cookies back from the keychain alone. The
-//! keychain item uses a service of its own and is deleted at the end. Further processes show
-//! when WebKit writes that file: not while the store is open once no persistent cookie is
-//! left, but when the process ends, even when it is killed.
+//! The store is memory-only, and the session survives restarts as a sealed snapshot: further
+//! processes get a rotating cookie the strict server still accepts, and MSAL-like local storage
+//! of the app's origin and of a second origin, as behind the MCAS proxy, from the snapshot
+//! alone. A tampered snapshot, one of another format version and one whose key is gone each
+//! start a clean sign-in. An earlier build's persistent store and its Keychain item are removed
+//! at start. At the end no file on disk holds any of the session's values, in UTF-8 or UTF-16:
+//! the test's WebKit folder, the snapshot's folder, and every file under `~/Library` and the
+//! user's temporary folders that changed during the run.
 //!
-//! WebKit needs the main thread, which libtest keeps for itself, so this test has its own `main`.
-//! It touches no Microsoft page and opens no window unless `WEBKIT_LIVE_WINDOW` is set.
+//! The Keychain items use a service of their own and are deleted at the end. WebKit needs the
+//! main thread, which libtest keeps for itself, so this test has its own `main`. It touches no
+//! Microsoft page and opens no window unless `WEBKIT_LIVE_WINDOW` is set.
 //!
 //! Run with `cargo test -p webkit --test live -- --ignored`.
 
@@ -29,12 +33,12 @@ fn main() {
         macos::remove(&removed);
         return;
     }
-    if let [store, tag, ..] = after(macos::RESTORE).as_slice() {
-        macos::restore(store, tag);
+    if let [tag, stores @ ..] = after(macos::LEGACY).as_slice() {
+        macos::legacy(tag, stores);
         return;
     }
-    if let [store, secret, end, ..] = after(macos::ON_DISK).as_slice() {
-        macos::on_disk(store, secret, end);
+    if let [folder, store, port, tag, case, ..] = after(macos::RESTART).as_slice() {
+        macos::restart(folder, store, port, tag, case);
         return;
     }
     if !arguments
@@ -53,14 +57,13 @@ fn main() {}
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::Cell;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::os::unix::process::ExitStatusExt;
-    use std::path::PathBuf;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use block2::RcBlock;
@@ -77,44 +80,114 @@ mod macos {
     use serde_json::{Value, json};
     use session::{App, Error, TabControl, TabEvents, Transport};
     use uuid::Uuid;
-    use webkit::{CookieVault, HostConfig, Pages, Rules};
+    use webkit::{HostConfig, KeySlot, Pages, Rules, SealedFile, SessionVault};
 
     const WAIT: Duration = Duration::from_secs(20);
     /// Set to also check that the sign-in window shows; it appears on screen for a few seconds.
     const SHOW_WINDOW: &str = "WEBKIT_LIVE_WINDOW";
     const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
-    /// The keychain service of this test only, never the app's.
+    /// The Keychain service of this test only, never the app's.
     const KEYCHAIN_SERVICE: &str = "rusty-teams.webkit-live-test";
     const PARK_DELAY: Duration = Duration::from_secs(2);
-    /// The server holds the first page back this long, so the first calls come before it.
+    /// The server holds the first page of the run back this long, so the first calls come
+    /// before it.
     const FIRST_PAGE_DELAY: Duration = Duration::from_millis(1500);
-    /// WebKit writes its cookie file about two seconds after a change; this is well past it.
+    /// How often the host checks local storage here; the app checks every minute.
+    const STORAGE_CHECK: Duration = Duration::from_secs(1);
+    /// Longer than the snapshot's wait for a quiet store, so a change is saved before a quit.
+    const SNAPSHOT_SETTLE: Duration = Duration::from_millis(1500);
+    /// WebKit writes a persistent store's cookie file about two seconds after a change.
     const COOKIE_FILE_SETTLE: f64 = 4.0;
+    /// Larger changed files are counted and left out of the search for the session's values.
+    const SEARCH_LIMIT: u64 = 512 * 1024 * 1024;
+    /// Folders under `~/Library` the search leaves out: other apps' data that macOS guards with
+    /// a permission prompt, and the folders of the app itself, whose data this test never uses.
+    const NOT_SEARCHED: [&str; 20] = [
+        "Containers",
+        "Group Containers",
+        "Daemon Containers",
+        "Mail",
+        "Messages",
+        "Safari",
+        "Calendars",
+        "Reminders",
+        "HomeKit",
+        "Suggestions",
+        "Biome",
+        "IdentityServices",
+        "Accounts",
+        "Metadata/CoreSpotlight",
+        "Application Support/com.apple.TCC",
+        "Application Support/AddressBook",
+        "Application Support/CallHistoryDB",
+        "Application Support/Knowledge",
+        "Application Support/rusty-teams-chrome",
+        "WebKit/teams",
+    ];
+    /// A prefix of the app's data folders under `~/Library/Application Support`.
+    const APP_DATA_PREFIX: &str = "RustyTeams";
+    /// How each restart begins: from the snapshot, or from one that must not open.
+    const RESTORED: &str = "restored";
+    const TAMPERED: &str = "tampered";
+    const NEXT_VERSION: &str = "next-version";
+    const KEY_GONE: &str = "key-gone";
 
     pub const REMOVE: &str = "--remove-store";
-    pub const RESTORE: &str = "--restore";
-    pub const ON_DISK: &str = "--on-disk";
-    /// How the `ON_DISK` process ends.
-    const ENDS: [&str; 2] = ["exit", "kill"];
+    pub const LEGACY: &str = "--legacy-stores";
+    pub const RESTART: &str = "--restart";
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn log_line(line: &str) {
+        println!("{line}");
+        LOG.lock().unwrap().push(line.to_owned());
+    }
+
+    fn logged(part: &str) -> Option<String> {
+        LOG.lock()
+            .unwrap()
+            .iter()
+            .find(|line| line.contains(part))
+            .cloned()
+    }
 
     pub fn run() {
+        let since = SystemTime::now();
         let show_window = std::env::var_os(SHOW_WINDOW).is_some();
         application(show_window);
         let tag = Uuid::new_v4().simple().to_string()[..12].to_owned();
         let port = serve(tag.clone());
         let origin = format!("http://127.0.0.1:{port}");
+        let folder = tempfile::Builder::new()
+            .prefix("webkit-live-")
+            .tempdir()
+            .unwrap();
         let store = Uuid::new_v4();
+        let mut passed = true;
+
         // A sign-out removes the stores of both contexts, used or not.
         assert!(
             webkit::remove_data_stores(&[Uuid::new_v4()], Duration::from_secs(10)).is_empty(),
             "a store that was never made counts as removed"
         );
         println!("removing a store that never existed: ok");
-        let secrets = [format!("K{tag}"), format!("W{tag}"), format!("B{tag}")];
-        let watch = CookieFileWatch::start(&store, &secrets);
-        let before = web_content_processes();
-        let transport = webkit::start(config(store, &origin, show_window, Some(PARK_DELAY)));
 
+        // Two persistent stores of an earlier build: one the host removes at start, one a
+        // sign-out removes. The first also has its earlier Keychain item.
+        let legacy = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut arguments = vec![LEGACY, tag.as_str()];
+        let legacy_names: Vec<String> = legacy.iter().map(Uuid::to_string).collect();
+        arguments.extend(legacy_names.iter().map(String::as_str));
+        passed &= child(&arguments);
+        let legacy_item = TestSlot::new(webkit::legacy_vault_entry(&legacy[0]));
+        legacy_item
+            .save("an earlier build's cookies")
+            .expect("a Keychain item");
+
+        let before = web_content_processes();
+        let mut config = config(folder.path(), store, &origin, show_window, Some(PARK_DELAY));
+        config.legacy_stores = vec![legacy[0], Uuid::new_v4()];
+        let transport = webkit::start(config);
         let scenario = {
             let (origin, tag) = (origin.clone(), tag.clone());
             std::thread::spawn(move || {
@@ -126,59 +199,149 @@ mod macos {
         }
         let outcome = scenario.join();
         autoreleasepool(|_| webkit::shut_down());
-        spin(COOKIE_FILE_SETTLE);
-        let mut passed = outcome.is_ok();
+        passed &= outcome.is_ok();
+        passed &= sealed_at_rest(folder.path(), &store);
+        passed &= legacy_store_removed(&legacy[0], &legacy_item);
 
-        let kept = TestVault::new(&store)
-            .load()
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if kept.contains(&format!("kept_{tag}"))
-            && kept.contains(&format!("written_{tag}"))
-            && kept.contains(&format!("B{tag}-8"))
-        {
-            println!("the persistent cookies are in the keychain: ok");
-        } else {
-            eprintln!("the keychain does not hold the persistent cookies");
-            passed = false;
+        // New processes with the same snapshot and key, against the same server: the origins,
+        // and so their local storage, are the same.
+        for _ in 0..2 {
+            passed &= restart_with(folder.path(), &store, port, &tag, RESTORED);
         }
-        // A new process with the same store gets them back from the keychain alone.
-        passed &= child(&[RESTORE, &store.to_string(), &tag]);
-        passed &= watch.finish();
-        let control = Uuid::new_v4();
-        passed &= control_cookies_reach_disk(&control, &tag);
-        passed &= swept_off_disk(&control, &origin, &tag);
-        let ended: Vec<Uuid> = ENDS.iter().map(|_| Uuid::new_v4()).collect();
-        for (end, store) in ENDS.iter().zip(&ended) {
-            passed &= rewritten_when_the_process_ends(store, &tag, end);
-        }
+        passed &= damaged_snapshots_sign_in_again(folder.path(), &store, port, &tag);
 
         // As at a sign-out, the store goes at the start of a process that has no view yet:
         // WebKit keeps a store in use while its cached page processes live.
-        let mut stores = vec![store.to_string(), control.to_string()];
-        stores.extend(ended.iter().map(Uuid::to_string));
-        let mut arguments = vec![REMOVE];
-        arguments.extend(stores.iter().map(String::as_str));
-        passed &= child(&arguments);
+        passed &= child(&[REMOVE, &legacy[1].to_string()]);
+
+        let folders = [folder.path().to_path_buf()];
+        passed &= nothing_on_disk(&tag, since, &folders);
+        passed &= signed_out(folder.path(), &store);
         match passed {
             true => println!("live WebKit test passed"),
             false => std::process::exit(1),
         }
     }
 
-    /// The second process: the same store and keychain item, a new server and port. It ends
-    /// right after its page set a persistent cookie, before the host looked at the store:
-    /// WebKit would write that cookie to its file as the process ends.
-    pub fn restore(store: &str, tag: &str) {
+    /// The snapshot the run saved: in the data folder, sealed, readable by its owner alone.
+    fn sealed_at_rest(folder: &Path, store: &Uuid) -> bool {
+        let saved = logged("webkit: session snapshot saved,");
+        let path = folder.join(webkit::snapshot_file(store));
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let mode = std::fs::metadata(&path)
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+            .unwrap_or_default();
+        match (saved, bytes.starts_with(b"RTWKSNAP"), mode) {
+            (Some(saved), true, 0o600) => {
+                println!("the session is in a sealed file of mode 600 ({saved}): ok");
+                true
+            }
+            (saved, sealed, mode) => {
+                eprintln!("snapshot: saved {saved:?}, sealed {sealed}, mode {mode:o}");
+                false
+            }
+        }
+    }
+
+    /// The earlier build's store the host was given is gone from disk, and so is its Keychain
+    /// item; the host said so once.
+    fn legacy_store_removed(store: &Uuid, item: &TestSlot) -> bool {
+        let said = logged("webkit: removed the on-disk data store of an earlier build");
+        let folder = store_folder(store);
+        let outcome = (said, folder.exists(), item.load());
+        match outcome {
+            (Some(said), false, Ok(None)) if said.contains(": 1 removed") => {
+                println!("an earlier build's store and its Keychain item removed at start: ok");
+                true
+            }
+            (said, on_disk, item) => {
+                eprintln!(
+                    "migration: logged {said:?}, still on disk {on_disk} ({}), item {item:?}",
+                    folder.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// A tampered snapshot, one of another format version and one whose key is gone: each
+    /// process starts signed out and does not crash. Each gets a copy of the snapshot.
+    fn damaged_snapshots_sign_in_again(folder: &Path, store: &Uuid, port: u16, tag: &str) -> bool {
+        let name = webkit::snapshot_file(store);
+        let sealed = std::fs::read(folder.join(&name)).expect("the snapshot");
+        let mut passed = true;
+        for case in [TAMPERED, NEXT_VERSION, KEY_GONE] {
+            let copy = tempfile::Builder::new()
+                .prefix("webkit-live-")
+                .tempdir()
+                .unwrap();
+            let mut bytes = sealed.clone();
+            match case {
+                TAMPERED => {
+                    let last = bytes.len() - 20;
+                    bytes[last] ^= 0x01;
+                }
+                NEXT_VERSION => bytes[8] += 1,
+                _ => {
+                    let slot = TestSlot::new(webkit::snapshot_key_entry(store));
+                    slot.delete().expect("the key removed");
+                }
+            }
+            std::fs::write(copy.path().join(&name), &bytes).unwrap();
+            passed &= restart_with(copy.path(), store, port, tag, case);
+        }
+        passed
+    }
+
+    /// As a sign-out does: the snapshot's files and its key go, and nothing opens again.
+    fn signed_out(folder: &Path, store: &Uuid) -> bool {
+        for name in webkit::snapshot_files(store) {
+            match std::fs::remove_file(folder.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!("sign-out: {error}"),
+            }
+        }
+        let slot = TestSlot::new(webkit::snapshot_key_entry(store));
+        let deleted = slot.delete();
+        let loaded = sealed(folder, store).load();
+        let left = std::fs::read_dir(folder).map_or(0, Iterator::count);
+        match (deleted, loaded, slot.load(), left) {
+            (Ok(()), Ok(None), Ok(None), 0) => {
+                println!("a sign-out removes the snapshot file and its key: ok");
+                true
+            }
+            (deleted, loaded, key, left) => {
+                eprintln!(
+                    "sign-out: key deleted {deleted:?}, snapshot {:?}, key {key:?}, files {left}",
+                    loaded.map(|found| found.map(|bytes| bytes.len()))
+                );
+                false
+            }
+        }
+    }
+
+    fn restart_with(folder: &Path, store: &Uuid, port: u16, tag: &str, case: &str) -> bool {
+        child(&[
+            RESTART,
+            &folder.display().to_string(),
+            &store.to_string(),
+            &port.to_string(),
+            tag,
+            case,
+        ])
+    }
+
+    /// A new process with the snapshot in `folder`, against the first process's server.
+    pub fn restart(folder: &str, store: &str, port: &str, tag: &str, case: &str) {
         application(false);
         let store: Uuid = store.parse().expect("a store identifier");
-        let port = serve(tag.to_owned());
+        let port: u16 = port.parse().expect("a port");
         let origin = format!("http://127.0.0.1:{port}");
-        let transport = webkit::start(config(store, &origin, false, None));
+        let transport = webkit::start(config(Path::new(folder), store, &origin, false, None));
         let scenario = {
-            let tag = tag.to_owned();
-            std::thread::spawn(move || runtime().block_on(restored(transport, tag)))
+            let (tag, case) = (tag.to_owned(), case.to_owned());
+            std::thread::spawn(move || runtime().block_on(restarted(transport, port, tag, case)))
         };
         while !scenario.is_finished() {
             spin(0.05);
@@ -204,28 +367,43 @@ mod macos {
             .collect();
         let failed = webkit::remove_data_stores(&stores, Duration::from_secs(20));
         let application_made = !unsafe { NSApp }.is_null();
-        let vaults: Vec<TestVault> = stores.iter().map(TestVault::new).collect();
-        let deleted = vaults.iter().try_for_each(|vault| {
-            vault
-                .entry()
-                .and_then(|entry| match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(error) => Err(error),
-                })
-        });
-        let gone = vaults.iter().all(|vault| matches!(vault.load(), Ok(None)));
-        match (failed.as_slice(), application_made, deleted, gone) {
-            ([], false, Ok(()), true) => {
-                println!("data store and keychain item removed in a fresh process: ok")
+        let on_disk = stores.iter().any(|store| store_folder(store).exists());
+        match (failed.as_slice(), application_made, on_disk) {
+            ([], false, false) => {
+                println!("an earlier build's store removed in a fresh process: ok")
             }
-            (failed, application_made, deleted, gone) => {
+            (failed, application_made, on_disk) => {
                 eprintln!(
                     "removal: failed {failed:?}, application made {application_made}, \
-                     keychain {deleted:?}, gone {gone}"
+                     still on disk {on_disk}"
                 );
                 std::process::exit(1);
             }
         }
+    }
+
+    /// Persistent stores as an earlier build kept them, each with a cookie in its cookie file.
+    pub fn legacy(tag: &str, stores: &[String]) {
+        application(false);
+        let stores: Vec<Uuid> = stores
+            .iter()
+            .map(|store| store.parse().expect("a store identifier"))
+            .collect();
+        let value = format!("L{tag}");
+        let opened: Vec<_> = stores.iter().map(data_store).collect();
+        for data in &opened {
+            set_cookie(data, &format!("legacy_{tag}"), &value, Some(86_400.));
+        }
+        let started = Instant::now();
+        while !stores.iter().all(|store| file_holds(store, &value)) && started.elapsed() < WAIT {
+            spin(0.1);
+        }
+        spin(COOKIE_FILE_SETTLE);
+        if !stores.iter().all(|store| file_holds(store, &value)) {
+            eprintln!("the earlier build's stores did not write their cookies");
+            std::process::exit(1);
+        }
+        println!("two persistent stores of an earlier build, with a cookie on disk: ok");
     }
 
     fn application(show_window: bool) {
@@ -237,9 +415,32 @@ mod macos {
         });
     }
 
-    fn config(store: Uuid, origin: &str, show_window: bool, park: Option<Duration>) -> HostConfig {
+    fn sealed(folder: &Path, store: &Uuid) -> SealedFile {
+        SealedFile::new(
+            folder.join(webkit::snapshot_file(store)),
+            Arc::new(TestSlot::new(webkit::snapshot_key_entry(store))),
+        )
+    }
+
+    fn config(
+        folder: &Path,
+        store: Uuid,
+        origin: &str,
+        show_window: bool,
+        park: Option<Duration>,
+    ) -> HostConfig {
         HostConfig {
-            data_store: store,
+            vault: Arc::new(sealed(folder, &store)),
+            legacy_stores: Vec::new(),
+            legacy_removed: Arc::new(|stores| {
+                for store in stores {
+                    let item = TestSlot::new(webkit::legacy_vault_entry(&store));
+                    if let Err(error) = item.delete() {
+                        eprintln!("the earlier build's Keychain item stays: {error}");
+                    }
+                }
+            }),
+            storage_check: STORAGE_CHECK,
             apps: &App::ALL,
             window_title: "live test".into(),
             pages: Pages::Local(origin.to_owned()),
@@ -249,12 +450,11 @@ mod macos {
             rules: Rules {
                 allow_loopback_http: true,
             },
-            vault: Arc::new(TestVault::new(&store)),
             open_external: Arc::new(|url| panic!("opened {url} outside the view")),
             login_hint: Arc::new(|| None),
             behind_mcas: false,
             remember_mcas: Arc::new(|_| {}),
-            log: |line| println!("{line}"),
+            log: log_line,
         }
     }
 
@@ -288,98 +488,45 @@ mod macos {
         }
     }
 
-    struct TestVault {
+    /// A Keychain item of the test's own service.
+    struct TestSlot {
         entry: String,
     }
 
-    impl TestVault {
-        fn new(store: &Uuid) -> Self {
-            TestVault {
-                entry: webkit::vault_entry(store),
-            }
+    impl TestSlot {
+        fn new(entry: String) -> Self {
+            TestSlot { entry }
         }
 
-        fn entry(&self) -> keyring::Result<keyring::Entry> {
+        fn item(&self) -> keyring::Result<keyring::Entry> {
             keyring::Entry::new(KEYCHAIN_SERVICE, &self.entry)
+        }
+
+        fn delete(&self) -> Result<(), String> {
+            match self.item().and_then(|item| item.delete_credential()) {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
         }
     }
 
-    impl CookieVault for TestVault {
+    impl KeySlot for TestSlot {
         fn load(&self) -> Result<Option<String>, String> {
-            match self.entry().and_then(|entry| entry.get_password()) {
-                Ok(cookies) => Ok(Some(cookies)),
+            match self.item().and_then(|item| item.get_password()) {
+                Ok(key) => Ok(Some(key)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(error) => Err(error.to_string()),
             }
         }
 
-        fn save(&self, cookies: &str) -> Result<(), String> {
-            self.entry()
-                .and_then(|entry| entry.set_password(cookies))
+        fn save(&self, key: &str) -> Result<(), String> {
+            self.item()
+                .and_then(|item| item.set_password(key))
                 .map_err(|error| error.to_string())
         }
     }
 
-    /// Reads WebKit's cookie file of the store every few milliseconds and remembers any secret
-    /// it ever held.
-    struct CookieFileWatch {
-        path: PathBuf,
-        stop: Arc<AtomicBool>,
-        thread: std::thread::JoinHandle<(bool, Vec<String>)>,
-    }
-
-    impl CookieFileWatch {
-        fn start(store: &Uuid, secrets: &[String]) -> Self {
-            let path = cookie_file(store);
-            let stop = Arc::new(AtomicBool::new(false));
-            let (watched, stopped) = (path.clone(), stop.clone());
-            let secrets = secrets.to_vec();
-            let thread = std::thread::spawn(move || {
-                let mut existed = false;
-                let mut found = Vec::new();
-                while !stopped.load(Ordering::SeqCst) {
-                    if let Ok(bytes) = std::fs::read(&watched) {
-                        existed = true;
-                        let text = String::from_utf8_lossy(&bytes);
-                        for secret in &secrets {
-                            if text.contains(secret.as_str()) && !found.contains(secret) {
-                                found.push(secret.clone());
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                (existed, found)
-            });
-            CookieFileWatch { path, stop, thread }
-        }
-
-        fn finish(self) -> bool {
-            self.stop.store(true, Ordering::SeqCst);
-            let (existed, found) = self.thread.join().unwrap_or((false, vec!["?".into()]));
-            let store_folder = self.path.parent().and_then(|cookies| cookies.parent());
-            if !store_folder.is_some_and(|folder| folder.is_dir()) {
-                eprintln!("no WebKit store folder at {}", self.path.display());
-                return false;
-            }
-            let file = match existed {
-                true => "it was written, without them",
-                false => "it was never written",
-            };
-            if found.is_empty() {
-                println!(
-                    "persistent cookies never on disk ({}; {file}): ok",
-                    self.path.display()
-                );
-                true
-            } else {
-                eprintln!("the cookie file held {found:?}");
-                false
-            }
-        }
-    }
-
-    /// Sets `name` in a store the host does not run, as a session cookie without `expires`.
+    /// Sets `name` in a store the host does not run.
     fn set_cookie(data: &WKWebsiteDataStore, name: &str, value: &str, expires: Option<f64>) {
         let text = |value: &str| -> Retained<AnyObject> { NSString::from_str(value).into() };
         let mut keys: Vec<&NSString> = unsafe {
@@ -419,152 +566,25 @@ mod macos {
     }
 
     fn file_holds(store: &Uuid, secret: &str) -> bool {
-        std::fs::read(cookie_file(store))
+        std::fs::read(store_folder(store).join("Cookies/Cookies.binarycookies"))
             .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret))
     }
 
-    /// A store the host does not run keeps persistent cookies the way WebKit does by default.
-    /// Its cookie file must show them; otherwise the watch above proves nothing. They stand for
-    /// cookies a crash left there: `older_` also has a newer value in the keychain, `left_` none.
-    fn control_cookies_reach_disk(store: &Uuid, tag: &str) -> bool {
-        let data = data_store(store);
-        let day = Some(86_400.);
-        set_cookie(&data, &format!("older_{tag}"), &format!("O{tag}"), day);
-        set_cookie(&data, &format!("left_{tag}"), &format!("L{tag}"), day);
-        spin(COOKIE_FILE_SETTLE);
-        drop(data);
-        let written =
-            file_holds(store, &format!("O{tag}")) && file_holds(store, &format!("L{tag}"));
-        match written {
-            true => println!("control: a store without the vault writes its cookies to disk: ok"),
-            false => eprintln!(
-                "control: no cookies in {}; the watch looks in the wrong place",
-                cookie_file(store).display()
-            ),
-        }
-        written
+    fn home() -> PathBuf {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap()
     }
 
-    /// The host on a store whose cookie file holds persistent cookies, as one a crash left
-    /// behind: the keychain's newer value wins, the cookie it lacks moves into it, and the file
-    /// goes.
-    fn swept_off_disk(store: &Uuid, origin: &str, tag: &str) -> bool {
-        let vault = TestVault::new(store);
-        let newer = json!({"cookies": [{
-            "name": format!("older_{tag}"),
-            "value": format!("N{tag}"),
-            "domain": "127.0.0.1",
-            "path": "/",
-            "secure": false,
-            "http_only": false,
-            "same_site": null,
-            "expires": unix_now() + 86_400. * 2.,
-        }]});
-        vault.save(&newer.to_string()).expect("a keychain item");
-        let mut config = config(*store, origin, false, None);
-        config.apps = &App::PERSONAL;
-        config.load_start_pages = false;
-        let transport = webkit::start(config);
-        let started = Instant::now();
-        let mut kept = String::new();
-        while !kept.contains(&format!("L{tag}")) && started.elapsed() < WAIT {
-            spin(0.1);
-            kept = vault.load().ok().flatten().unwrap_or_default();
-        }
-        spin(COOKIE_FILE_SETTLE);
-        autoreleasepool(|_| webkit::shut_down());
-        drop(transport);
-        let kept = vault.load().ok().flatten().unwrap_or_default();
-        let outcome = (
-            kept.contains(&format!("N{tag}")),
-            kept.contains(&format!("O{tag}")),
-            kept.contains(&format!("L{tag}")),
-            file_holds(store, &format!("O{tag}")) || file_holds(store, &format!("L{tag}")),
-        );
-        match outcome {
-            (true, false, true, false) => {
-                println!(
-                    "the keychain's value wins over the cookie file's, a cookie only on disk \
-                     moves to the keychain, and the file goes: ok"
-                );
-                true
-            }
-            (newer, older, left, on_disk) => {
-                eprintln!(
-                    "sweep: keychain newer {newer}, older {older}, left {left}; still on disk \
-                     {on_disk} ({})",
-                    cookie_file(store).display()
-                );
-                false
-            }
-        }
-    }
-
-    /// A process without the host: a persistent cookie reaches the cookie file, then becomes a
-    /// session cookie. While the store is open WebKit leaves the file as it is; then the process
-    /// ends as `end` says.
-    pub fn on_disk(store: &str, secret: &str, end: &str) {
-        application(false);
-        let store: Uuid = store.parse().expect("a store identifier");
-        let data = data_store(&store);
-        set_cookie(&data, "lingering", secret, Some(86_400.));
-        let started = Instant::now();
-        while !file_holds(&store, secret) && started.elapsed() < WAIT {
-            spin(0.05);
-        }
-        set_cookie(&data, "lingering", secret, None);
-        spin(COOKIE_FILE_SETTLE);
-        if !file_holds(&store, secret) {
-            eprintln!("the cookie file changed while the store was open");
-            std::process::exit(1);
-        }
-        println!("while the store is open, a cookie made a session cookie stays in the file: ok");
-        if end == "kill" {
-            let _ = Command::new("/bin/kill")
-                .args(["-9", &std::process::id().to_string()])
-                .status();
-            spin(WAIT.as_secs_f64());
-            std::process::exit(1);
-        }
-    }
-
-    fn rewritten_when_the_process_ends(store: &Uuid, tag: &str, end: &str) -> bool {
-        let secret = format!("E{end}{tag}");
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([ON_DISK, &store.to_string(), &secret, end])
-            .status();
-        let ended_as_asked = status.is_ok_and(|status| match end {
-            "kill" => status.signal() == Some(9),
-            _ => status.success(),
-        });
-        let started = Instant::now();
-        while file_holds(store, &secret) && started.elapsed() < WAIT {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let left = file_holds(store, &secret);
-        match (ended_as_asked, left) {
-            (true, false) => {
-                println!("the process ended ({end}) and WebKit wrote the file without it: ok");
-                true
-            }
-            (ended, left) => {
-                eprintln!(
-                    "on-disk process ({end}): ended as asked {ended}, still in the file {left}"
-                );
-                false
-            }
-        }
-    }
-
-    fn cookie_file(store: &Uuid) -> PathBuf {
+    /// WebKit's folder of this test program, named after it.
+    fn webkit_folder() -> PathBuf {
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
-        home.join("Library/WebKit")
-            .join(name)
+        home().join("Library/WebKit").join(name)
+    }
+
+    fn store_folder(store: &Uuid) -> PathBuf {
+        webkit_folder()
             .join("WebsiteDataStore")
             .join(store.to_string().to_uppercase())
-            .join("Cookies/Cookies.binarycookies")
     }
 
     fn unix_now() -> f64 {
@@ -572,6 +592,160 @@ mod macos {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs_f64()
+    }
+
+    /// No file holds the run's tag, which every cookie value, every local storage value and
+    /// the server's pages carry, in UTF-8 or in the UTF-16 WebKit keeps local storage in. The
+    /// test's WebKit folder and `folders` are searched whole; `~/Library` and the user's
+    /// temporary folders for files changed since `since`. Two control files hold the tag, one
+    /// in each encoding, in the first of `folders` and in `~/Library/Caches`: the search must
+    /// find them, and nothing else.
+    fn nothing_on_disk(tag: &str, since: SystemTime, folders: &[PathBuf]) -> bool {
+        let library = home().join("Library");
+        let marker = Uuid::new_v4().simple().to_string();
+        let controls = [
+            (
+                folders[0].join("control-utf16"),
+                format!("x{tag}x")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+            (
+                library
+                    .join("Caches")
+                    .join(format!("webkit-live-control-{marker}")),
+                format!("x{tag}x").into_bytes(),
+            ),
+        ];
+        for (path, bytes) in &controls {
+            std::fs::write(path, bytes).expect("a control file");
+        }
+        let mut search = Search {
+            needles: vec![
+                tag.as_bytes().to_vec(),
+                tag.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            ],
+            skipped: NOT_SEARCHED.iter().map(|path| library.join(path)).collect(),
+            app_support: library.join("Application Support"),
+            hits: Vec::new(),
+            searched: 0,
+            too_large: 0,
+        };
+        let started = Instant::now();
+        search.walk(&webkit_folder(), None);
+        for folder in folders {
+            search.walk(folder, None);
+        }
+        search.walk(&library, Some(since));
+        for name in ["DARWIN_USER_CACHE_DIR", "DARWIN_USER_TEMP_DIR"] {
+            let folder = Command::new("getconf")
+                .arg(name)
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .unwrap_or_default();
+            if !folder.is_empty() {
+                search.walk(Path::new(&folder), Some(since));
+            }
+        }
+        for (path, _) in &controls {
+            let _ = std::fs::remove_file(path);
+        }
+        search.hits.sort();
+        search.hits.dedup();
+        println!(
+            "searched {} files in {} s ({} larger than {} MB left out)",
+            search.searched,
+            started.elapsed().as_secs(),
+            search.too_large,
+            SEARCH_LIMIT / 1024 / 1024
+        );
+        let found = controls
+            .iter()
+            .all(|(control, _)| search.hits.contains(control));
+        search
+            .hits
+            .retain(|hit| !controls.iter().any(|(control, _)| control == hit));
+        match (found, search.hits.is_empty()) {
+            (true, true) => {
+                println!(
+                    "no file on disk holds a value of the session, in UTF-8 or UTF-16, and the \
+                     search found both control files: ok"
+                );
+                true
+            }
+            (found, _) => {
+                if !found {
+                    eprintln!("the search missed a control file");
+                }
+                for hit in &search.hits {
+                    eprintln!("a value of the session is on disk in {}", hit.display());
+                }
+                false
+            }
+        }
+    }
+
+    struct Search {
+        needles: Vec<Vec<u8>>,
+        skipped: Vec<PathBuf>,
+        app_support: PathBuf,
+        hits: Vec<PathBuf>,
+        searched: usize,
+        too_large: usize,
+    }
+
+    impl Search {
+        /// Every file under `folder`, or those changed since `since`. Links are not followed.
+        fn walk(&mut self, folder: &Path, since: Option<SystemTime>) {
+            if self.skipped.iter().any(|skipped| skipped == folder)
+                || (folder.parent() == Some(self.app_support.as_path())
+                    && folder
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(APP_DATA_PREFIX)))
+            {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    self.walk(&path, since);
+                    continue;
+                }
+                if !kind.is_file() {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if since
+                    .is_some_and(|since| metadata.modified().is_ok_and(|modified| modified < since))
+                {
+                    continue;
+                }
+                if metadata.len() > SEARCH_LIMIT {
+                    self.too_large += 1;
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                self.searched += 1;
+                if self.needles.iter().any(|needle| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_slice())
+                }) {
+                    self.hits.push(path);
+                }
+            }
+        }
     }
 
     async fn scenario(
@@ -733,18 +907,29 @@ mod macos {
                 .contains("written"),
             "an HttpOnly cookie is hidden from the page: {seen_by_page}"
         );
-        let sent = evaluate(&tab, "fetch('/echo').then((answer) => answer.text())").await;
+        let sent = evaluate(&tab, ECHO).await;
         let sent = sent.as_str().unwrap_or_default();
         assert!(
             sent.contains(&format!("written_{tag}=W{tag}"))
                 && sent.contains(&format!("kept_{tag}=K{tag}"))
                 && sent.contains("served=1"),
-            "{sent}"
+            "the cookies sent to the server"
         );
         println!("cookies (get, set, HttpOnly, sent to the server): ok");
 
-        // A burst of renewals of one cookie: the host looks once the store is quiet, and the
-        // last value is the one the store and the keychain keep.
+        // A cookie the server replaces on every use, as Microsoft rotates its session: it
+        // accepts only the newest value.
+        for _ in 0..3 {
+            assert_eq!(evaluate(&tab, ROTATE).await, json!("rotated"));
+        }
+        assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
+        println!("a rotating cookie the strict server accepts: ok");
+        // MSAL's cache as Teams keeps it after "Keep me signed in": plain tokens.
+        evaluate(&tab, &msal_cache(&tag)).await;
+        println!("MSAL-like tokens in the app origin's local storage: ok");
+
+        // A burst of renewals of one cookie: the snapshot waits until the store is quiet, and
+        // the last value is the one the store keeps.
         evaluate(
             &tab,
             "(async () => { for (let n = 1; n <= 8; n++) { await fetch('/burst?n=' + n); \
@@ -758,7 +943,8 @@ mod macos {
         assert_eq!(burst["session"], json!(false), "{burst}");
         println!("after a burst of renewals the last value is kept: ok");
 
-        // Another origin is a sign-in page to the view: evaluations do not run there.
+        // Another origin is a sign-in page to the view: evaluations do not run there. Its own
+        // script keeps a value in its local storage, as Teams does behind the MCAS proxy.
         let sign_in = format!("http://localhost:{port}/login");
         call(&tab, "Page.navigate", json!({"url": sign_in})).await;
         navigated(&mut events, &sign_in).await;
@@ -801,25 +987,110 @@ mod macos {
         println!("untranslated method refused: {refused}");
     }
 
-    async fn restored(transport: Arc<webkit::WebKitTransport>, tag: String) {
+    const ECHO: &str = "fetch('/echo').then((answer) => answer.text())";
+    const ROTATE: &str = "fetch('/rotate').then((answer) => answer.text())";
+    const CHECK: &str = "fetch('/check').then((answer) => answer.text())";
+    /// The refresh token's entry in the MSAL-like cache.
+    const REFRESH_TOKEN_KEY: &str = "home.tenant-login.windows.net-refreshtoken-client----";
+
+    /// An MSAL-like cache with plain tokens of each kind and one sealed entry. The names and
+    /// values are made up.
+    fn msal_cache(tag: &str) -> String {
+        let entries = json!({
+            "msal.token.keys.client": {"refreshToken": [REFRESH_TOKEN_KEY]},
+            REFRESH_TOKEN_KEY: {"credentialType": "RefreshToken", "clientId": "client", "secret": format!("S{tag}")},
+            "home.tenant-login.windows.net-accesstoken-client-tenant-scope--": {"credentialType": "AccessToken", "secret": format!("A{tag}")},
+            "home.tenant-login.windows.net-idtoken-client-tenant---": {"credentialType": "IdToken", "secret": format!("I{tag}")},
+            "msal.sealed": {"id": "sealed", "nonce": "nonce", "data": format!("D{tag}")},
+        });
+        format!(
+            "Object.entries({entries}).forEach(([key, value]) => \
+             localStorage.setItem(key, JSON.stringify(value)))"
+        )
+    }
+
+    /// A restart: from the snapshot, the server still accepts the session and both origins have
+    /// their local storage back; from one that must not open, the view starts signed out.
+    async fn restarted(
+        transport: Arc<webkit::WebKitTransport>,
+        port: u16,
+        tag: String,
+        case: String,
+    ) {
         transport.check().await.expect("host starts");
-        let (tab, _) = open(&transport, false).await;
+        let (tab, events) = open(&transport, true).await;
+        let mut events = events.expect("events");
         wait_for_load(&tab).await;
-        let sent = evaluate(&tab, "fetch('/echo').then((answer) => answer.text())").await;
-        let sent = sent.as_str().unwrap_or_default();
-        assert!(
-            sent.contains(&format!("kept_{tag}=K{tag}"))
-                && sent.contains(&format!("written_{tag}=W{tag}")),
-            "{sent}"
-        );
-        assert!(
-            !sent.contains("served=1"),
-            "a session cookie ends with the process: {sent}"
-        );
-        let cookies = call(&tab, "Storage.getCookies", json!({})).await;
-        let kept = find_cookie(&cookies, &format!("kept_{tag}")).expect("the restored cookie");
-        assert_eq!(kept["session"], json!(false), "{kept}");
-        println!("a new process got the persistent cookies back from the keychain: ok");
+        let restored = case == RESTORED;
+        let refresh_token =
+            format!("JSON.parse(localStorage.getItem('{REFRESH_TOKEN_KEY}'))?.secret ?? null");
+        if restored {
+            assert!(logged("webkit: session restored,").is_some(), "restored");
+            assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
+            let sent = evaluate(&tab, ECHO).await;
+            let sent = sent.as_str().unwrap_or_default();
+            assert!(
+                sent.contains(&format!("kept_{tag}=K{tag}"))
+                    && sent.contains(&format!("written_{tag}=W{tag}"))
+                    && sent.contains(&format!("burst_{tag}=B{tag}-8")),
+                "the persistent cookies are back"
+            );
+            assert!(
+                !sent.contains("served=1"),
+                "a session cookie ends with the process"
+            );
+            assert_eq!(
+                evaluate(&tab, &refresh_token).await,
+                json!(format!("S{tag}"))
+            );
+            println!(
+                "after a restart the strict server accepts the rotated cookie, and the app \
+                 origin's local storage is back: ok"
+            );
+            let started = Instant::now();
+            let counted = loop {
+                if let Some(line) = logged("webkit: MSAL credentials in local storage") {
+                    break line;
+                }
+                assert!(started.elapsed() < WAIT, "no MSAL count");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert!(
+                counted.ends_with("plain 1 access, 1 refresh, 1 id; 1 sealed"),
+                "{counted}"
+            );
+            println!("the MSAL count sees the plain tokens: ok");
+            // The session moves on; the next restart must get the newest value.
+            assert_eq!(evaluate(&tab, ROTATE).await, json!("rotated"));
+            assert_eq!(evaluate(&tab, CHECK).await, json!("accepted"));
+        } else {
+            let discarded = logged("cannot be opened, so the view signs in again");
+            assert!(discarded.is_some(), "{case}: the snapshot is not used");
+            assert!(logged("webkit: session restored,").is_none(), "{case}");
+            assert_eq!(evaluate(&tab, CHECK).await, json!("rejected"));
+            assert_eq!(evaluate(&tab, &refresh_token).await, Value::Null);
+        }
+        // The second origin, as behind the MCAS proxy: its page reports its local storage.
+        let report = format!("http://localhost:{port}/report");
+        call(&tab, "Page.navigate", json!({"url": report})).await;
+        navigated(&mut events, &report).await;
+        let started = Instant::now();
+        let seen = loop {
+            let seen = http_get(port, "/seen");
+            if !seen.is_empty() {
+                break seen;
+            }
+            assert!(started.elapsed() < WAIT, "the second origin did not report");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if restored {
+            assert_eq!(seen, format!("M{tag}"), "the second origin's local storage");
+            println!("the second origin's local storage is back: ok");
+        } else {
+            assert_eq!(seen, "none", "{case}: the second origin's local storage");
+            println!("{case}: a clean sign-in, no crash: ok");
+        }
+        tokio::time::sleep(SNAPSHOT_SETTLE).await;
     }
 
     /// The app's tab, once the view is on the app.
@@ -947,20 +1218,46 @@ mod macos {
         }
     }
 
+    /// What the server keeps between requests: the rotating cookie's newest value, and what
+    /// the second origin last reported.
+    #[derive(Default)]
+    struct Server {
+        rotation: u32,
+        first_page_served: bool,
+        seen: Option<String>,
+    }
+
     /// A tiny HTTP server with the pages above. One request per connection.
     fn serve(tag: String) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(Server::default()));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let tag = tag.clone();
-                std::thread::spawn(move || answer(stream, port, &tag));
+                let (tag, state) = (tag.clone(), state.clone());
+                std::thread::spawn(move || answer(stream, port, &tag, &state));
             }
         });
         port
     }
 
-    fn answer(mut stream: TcpStream, port: u16, tag: &str) {
+    /// The body of a plain GET, as a process without a view asks.
+    fn http_get(port: u16, path: &str) -> String {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+            return String::new();
+        };
+        let _ = write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        let mut text = String::new();
+        let _ = stream.read_to_string(&mut text);
+        text.split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned())
+            .unwrap_or_default()
+    }
+
+    fn answer(mut stream: TcpStream, port: u16, tag: &str, state: &Mutex<Server>) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut request_line = String::new();
         if reader.read_line(&mut request_line).is_err() {
@@ -977,9 +1274,18 @@ mod macos {
             }
         }
         let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+        let holds_newest = |rotation: u32| {
+            rotation > 0
+                && cookie
+                    .split("; ")
+                    .any(|pair| pair == format!("rotating_{tag}=R{tag}-{rotation}"))
+        };
         let (kind, extra, body) = match path {
             "/app" => {
-                std::thread::sleep(FIRST_PAGE_DELAY);
+                let first = !std::mem::replace(&mut state.lock().unwrap().first_page_served, true);
+                if first {
+                    std::thread::sleep(FIRST_PAGE_DELAY);
+                }
                 (
                     "text/html",
                     format!("Set-Cookie: kept_{tag}=K{tag}; Max-Age=7776000; HttpOnly; Path=/\r\n"),
@@ -1010,9 +1316,57 @@ mod macos {
             "/login" => (
                 "text/html",
                 String::new(),
-                "<!doctype html><title>sign in</title><p>sign in</p>".to_owned(),
+                format!(
+                    "<!doctype html><title>sign in</title><p>sign in</p>\
+                     <script>localStorage.setItem('mcas_{tag}', 'M{tag}');</script>"
+                ),
             ),
-            "/echo" => ("text/plain", String::new(), cookie),
+            "/report" => (
+                "text/html",
+                String::new(),
+                format!(
+                    "<!doctype html><title>report</title><script>\
+                     fetch('/report?seen=' + encodeURIComponent(\
+                     localStorage.getItem('mcas_{tag}') || 'none'));</script>"
+                ),
+            ),
+            reported if reported.starts_with("/report?seen=") => {
+                let seen = reported["/report?seen=".len()..].to_owned();
+                state.lock().unwrap().seen = Some(seen);
+                ("text/plain", String::new(), String::new())
+            }
+            "/seen" => (
+                "text/plain",
+                String::new(),
+                state.lock().unwrap().seen.take().unwrap_or_default(),
+            ),
+            "/rotate" => {
+                let mut state = state.lock().unwrap();
+                if state.rotation == 0 || holds_newest(state.rotation) {
+                    state.rotation += 1;
+                    (
+                        "text/plain",
+                        format!(
+                            "Set-Cookie: rotating_{tag}=R{tag}-{}; Max-Age=7776000; HttpOnly; \
+                             Path=/\r\n",
+                            state.rotation
+                        ),
+                        "rotated".to_owned(),
+                    )
+                } else {
+                    ("text/plain", String::new(), "rejected".to_owned())
+                }
+            }
+            "/check" => {
+                let rotation = state.lock().unwrap().rotation;
+                let verdict = if holds_newest(rotation) {
+                    "accepted"
+                } else {
+                    "rejected"
+                };
+                ("text/plain", String::new(), verdict.to_owned())
+            }
+            "/echo" => ("text/plain", String::new(), cookie.clone()),
             burst if burst.starts_with("/burst?n=") => (
                 "text/plain",
                 format!(

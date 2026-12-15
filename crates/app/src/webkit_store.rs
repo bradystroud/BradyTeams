@@ -1,10 +1,10 @@
-//! Where the built-in view keeps an account's session on macOS (ADR 0043): a WebKit data store
-//! per context, and the store's persistent cookies in a keychain item, never in WebKit's cookie
-//! file.
+//! Where the built-in view keeps an account's session on macOS (ADR 0043): a sealed snapshot of
+//! its memory-only WebKit store per context, in a file in the account's data folder, with its
+//! key in a Keychain item.
 //!
-//! A store is named by the account, the context and a generation. A sign-out moves the account
-//! to another generation before it removes the old stores, so a store WebKit would not remove
-//! is never opened again.
+//! A session is named by the account, the context and a generation. A sign-out moves the account
+//! to another generation before it removes the old snapshots and keys, so nothing it could not
+//! remove is ever opened again.
 
 use std::path::Path;
 
@@ -15,14 +15,6 @@ use uuid::Uuid;
 /// In the account's data folder. A sign-out keeps it: the next sign-in gets a new store.
 pub(crate) const GENERATION_FILE: &str = "webkit-store-generation";
 const CONTEXTS: [TeamsContext; 2] = [TeamsContext::Work, TeamsContext::Personal];
-
-/// The generation whose stores the account uses now. With no data folder there is nothing a
-/// sign-out could have retired.
-pub(crate) fn generation(account: &Account) -> std::io::Result<u64> {
-    account
-        .data_local_dir()
-        .map_or(Ok(0), |data_dir| generation_in(&data_dir))
-}
 
 /// A missing file is the first generation. A damaged one could hide a retired generation, so
 /// the account moves to a random new one, kept in the file, and signs in again. A file that
@@ -61,31 +53,45 @@ pub(crate) fn store_id(account: &Account, context: TeamsContext, generation: u64
     webkit::data_store_id(context, account.name(), generation)
 }
 
-/// The stores of both contexts in `generation`, used or not.
+/// The sessions of both contexts in `generation`, used or not.
 pub(crate) fn store_ids(account: &Account, generation: u64) -> [Uuid; 2] {
     CONTEXTS.map(|context| store_id(account, context, generation))
 }
 
-/// The keychain item of one store, in the app's keyring service.
-pub(crate) struct KeychainVault {
+/// The sealed snapshot of the session `store`, in the account's data folder.
+pub(crate) fn snapshot_vault(data_dir: &Path, store: &Uuid) -> webkit::SealedFile {
+    webkit::SealedFile::new(
+        data_dir.join(webkit::snapshot_file(store)),
+        std::sync::Arc::new(KeychainSlot {
+            entry: webkit::snapshot_key_entry(store),
+        }),
+    )
+}
+
+/// The Keychain item with the key of one snapshot, in the app's keyring service.
+struct KeychainSlot {
     entry: String,
 }
 
-impl KeychainVault {
-    pub(crate) fn new(store: &Uuid) -> Self {
-        KeychainVault {
-            entry: webkit::vault_entry(store),
-        }
-    }
-}
-
-impl webkit::CookieVault for KeychainVault {
+impl webkit::KeySlot for KeychainSlot {
     fn load(&self) -> Result<Option<String>, String> {
         store::load_secret_entry(&self.entry).map_err(|error| error.to_string())
     }
 
-    fn save(&self, cookies: &str) -> Result<(), String> {
-        store::save_secret_entry(&self.entry, cookies).map_err(|error| error.to_string())
+    fn save(&self, key: &str) -> Result<(), String> {
+        store::save_secret_entry(&self.entry, key).map_err(|error| error.to_string())
+    }
+}
+
+/// Removes the Keychain items in which an earlier build kept the persistent cookies of `stores`,
+/// once their on-disk stores are gone. One that is still there is removed at the next sign-out.
+pub(crate) fn forget_legacy_cookies(stores: &[Uuid]) {
+    for store in stores {
+        if let Err(error) = store::delete_secret_entry(&webkit::legacy_vault_entry(store)) {
+            app_base::diagnostics::record(format!(
+                "sign-in view: an earlier build's cookie item was not removed: {error}"
+            ));
+        }
     }
 }
 

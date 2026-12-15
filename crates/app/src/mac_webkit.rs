@@ -1,6 +1,8 @@
-//! The built-in WebKit view as the Teams session browser on macOS (ADR 0043). The page runs in
-//! the app's own `WKWebView`, in a window that shows only while Microsoft asks the user to sign
-//! in; the splash and banner follow it as they follow the managed Chrome window.
+//! The built-in WebKit view as the Teams session browser on macOS 26 and later (ADR 0043). The
+//! page runs in the app's own `WKWebView` with a memory-only store, in a window that shows only
+//! while Microsoft asks the user to sign in; the splash and banner follow it as they follow the
+//! managed Chrome window. The session survives restarts as a sealed snapshot in the account's
+//! data folder.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,6 +22,9 @@ use crate::browser_sign_in::BrowserSignInState;
 const QUIET_GUEST_SIGN_IN_WAIT: Duration = Duration::from_secs(120);
 const GUEST_TOKEN_POLL: Duration = Duration::from_secs(3);
 const GUEST_TOKEN_CHECK_WAIT: Duration = Duration::from_secs(5);
+/// How often the view checks whether local storage, where MSAL keeps its tokens, changed since
+/// the last snapshot. A quit loses at most this much of its changes.
+const STORAGE_CHECK: Duration = Duration::from_secs(60);
 
 impl BrowserHost {
     pub(super) fn webkit(&self) -> Option<Arc<WebKitTransport>> {
@@ -30,10 +35,18 @@ impl BrowserHost {
         let (account, context) = (&self.0.account, self.0.context);
         let app = primary_app(context);
         let typed_email = self.0.typed_email.clone();
-        let generation = match crate::webkit_store::generation(account) {
-            Ok(generation) => generation,
+        let chosen = account
+            .data_local_dir()
+            .ok_or_else(|| "the account has no data folder".to_owned())
+            .and_then(|data_dir| {
+                crate::webkit_store::generation_in(&data_dir)
+                    .map(|generation| (data_dir, generation))
+                    .map_err(|error| error.to_string())
+            });
+        let (data_dir, generation) = match chosen {
+            Ok(chosen) => chosen,
             Err(error) => {
-                let reason = format!("the sign-in view's store cannot be chosen: {error}");
+                let reason = format!("the sign-in view's session cannot be chosen: {error}");
                 app_base::diagnostics::record(format!("sign-in view: {reason}"));
                 self.publish_sign_in(BrowserSignInState::Failed(reason.clone()));
                 return Arc::new(super::NoBrowser { reason });
@@ -45,7 +58,12 @@ impl BrowserHost {
         let behind_mcas = store.meta(&mcas_key).ok().flatten().as_deref() == Some("1");
         let mcas_store = store.clone();
         let transport = webkit::start(webkit::HostConfig {
-            data_store,
+            vault: Arc::new(crate::webkit_store::snapshot_vault(&data_dir, &data_store)),
+            // An earlier build kept the session in persistent stores, whose local storage may
+            // hold a plain-text refresh token.
+            legacy_stores: crate::webkit_store::store_ids(account, generation).to_vec(),
+            legacy_removed: Arc::new(|stores| crate::webkit_store::forget_legacy_cookies(&stores)),
+            storage_check: STORAGE_CHECK,
             apps: match context {
                 TeamsContext::Work => &App::ALL,
                 TeamsContext::Personal => &App::PERSONAL,
@@ -61,7 +79,6 @@ impl BrowserHost {
             // Personal Teams Free has never run parked on macOS.
             park: (context == TeamsContext::Work).then_some(crate::linux_park::PARK_DELAY),
             rules: webkit::Rules::default(),
-            vault: Arc::new(crate::webkit_store::KeychainVault::new(&data_store)),
             open_external: Arc::new(open_in_default_browser),
             login_hint: Arc::new(move || login_hint(&|key: &str| store.meta(key), &typed_email)),
             behind_mcas,

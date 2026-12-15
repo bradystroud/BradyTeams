@@ -1,4 +1,5 @@
-//! Removing an account's data stores, at sign-out. Main thread only.
+//! Removing the persistent data stores in which an earlier build kept an account's session, at
+//! sign-out. Main thread only.
 
 use std::cell::Cell;
 use std::rc::Rc;

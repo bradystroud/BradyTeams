@@ -1,9 +1,9 @@
 //! Sign out from the account menu, as in Teams.
 //!
 //! The session lives in the sign-in browser profile (ADR 0003), on macOS also in the built-in
-//! view's WebKit data store (ADR 0043), and the account's chats, drafts and local settings live
-//! in the cache databases. None of them can be removed while this process holds them, so
-//! signing out leaves a marker file and restarts. The next start removes the
+//! view's sealed snapshot and its Keychain key (ADR 0043), and the account's chats, drafts and
+//! local settings live in the cache databases. None of them can be removed while this process
+//! holds them, so signing out leaves a marker file and restarts. The next start removes the
 //! profile and the account's files before it opens anything, then shows the sign-in as on a
 //! first start. During a call the app hangs up first, like quitting does.
 
@@ -313,12 +313,8 @@ fn remove_account(
         .webkit_generation
         .map(|generation| crate::webkit_store::store_ids(account, generation).to_vec())
         .unwrap_or_default();
-    // The keychain items that keep the retired stores' persistent cookies.
     #[cfg(target_os = "macos")]
-    let also: Vec<Credential> = webkit_stores
-        .iter()
-        .map(|store| Credential::Secret(webkit::vault_entry(store)))
-        .collect();
+    let (also, webkit_files) = webkit_session_items(&webkit_stores, data_dir);
     #[cfg(not(target_os = "macos"))]
     let also = Vec::new();
     let (mut failed, unreadable) =
@@ -332,6 +328,8 @@ fn remove_account(
     targets.extend(browser_profiles(account));
     #[cfg(windows)]
     targets.extend(WEBVIEW_FOLDERS.map(|name| data_dir.join(name)));
+    #[cfg(target_os = "macos")]
+    targets.extend(webkit_files);
     failed.extend(
         remove_all(&targets, Instant::now() + REMOVE_WAIT)
             .into_iter()
@@ -344,6 +342,29 @@ fn remove_account(
             .map(|(store, error)| format!("built-in sign-in view store {store}: {error}")),
     );
     failed
+}
+
+/// What the built-in view keeps of the sessions `stores`: the Keychain keys of their snapshots
+/// and the items an earlier build kept their cookies in, and the snapshot files in `data_dir`.
+/// Without its key a snapshot cannot be opened, so removing the key shreds it.
+#[cfg(target_os = "macos")]
+fn webkit_session_items(stores: &[uuid::Uuid], data_dir: &Path) -> (Vec<Credential>, Vec<PathBuf>) {
+    let credentials = stores
+        .iter()
+        .flat_map(|store| {
+            [
+                webkit::snapshot_key_entry(store),
+                webkit::legacy_vault_entry(store),
+            ]
+        })
+        .map(Credential::Secret)
+        .collect();
+    let files = stores
+        .iter()
+        .flat_map(webkit::snapshot_files)
+        .map(|name| data_dir.join(name))
+        .collect();
+    (credentials, files)
 }
 
 /// Whether `path` is the cache database `cache` or one of its journal files.
@@ -395,8 +416,8 @@ enum Credential {
     /// The refresh token of a Google Calendar account.
     Google(String),
     /// A keyring entry of the app's service: one a cache database names
-    /// (`Store::secret_entries`), such as the MCP token or an agent's API key, or the built-in
-    /// view's cookies of a store.
+    /// (`Store::secret_entries`), such as the MCP token or an agent's API key, or the key of the
+    /// built-in view's session snapshot.
     Secret(String),
 }
 
@@ -978,6 +999,26 @@ mod tests {
         assert_eq!(generation_in(root.path()).unwrap(), 1);
         // The generation outlives the sign-out that removes the account's files.
         assert!(!is_account_entry(GENERATION_FILE));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sign_out_removes_the_snapshots_and_their_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let store = webkit::data_store_id("work", None, 0);
+        for name in webkit::snapshot_files(&store) {
+            std::fs::write(root.path().join(name), b"sealed").unwrap();
+        }
+        let (credentials, files) = super::webkit_session_items(&[store], root.path());
+        assert_eq!(
+            credentials,
+            [
+                Credential::Secret(format!("webkit-session-key.{store}")),
+                Credential::Secret(format!("webkit-cookies.{store}")),
+            ]
+        );
+        assert!(remove_all(&files, Instant::now() + WAIT).is_empty());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "macos")]
