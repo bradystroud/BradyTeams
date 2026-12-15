@@ -78,15 +78,17 @@ async fn user_scheduling(
 /// An absolute href may name another host (iCloud moves the principal to a partition host),
 /// and the account's password follows it there. It may not leave HTTPS.
 pub fn resolve_url(base: &str, href: &str) -> Result<String> {
-    if href.starts_with("http://") || href.starts_with("https://") {
-        reject_https_downgrade(base, href)?;
-        return Ok(href.to_owned());
-    }
     let base = Url::parse(base).map_err(|e| Error::UnexpectedAnswer(e.to_string()))?;
-    Ok(base
+    let resolved = base
         .join(href)
-        .map_err(|e| Error::UnexpectedAnswer(e.to_string()))?
-        .to_string())
+        .map_err(|e| Error::UnexpectedAnswer(e.to_string()))?;
+    if base.scheme() == "https" && resolved.scheme() != "https" {
+        return Err(Error::UnexpectedAnswer(
+            "CalDAV refused an address that leaves HTTPS (credentials would be sent in cleartext)"
+                .into(),
+        ));
+    }
+    Ok(resolved.to_string())
 }
 
 pub fn reject_https_downgrade(from: &str, to: &str) -> Result<()> {
@@ -110,6 +112,8 @@ mod tests {
             "https://p01-caldav.example.com/1/principal/"
         );
         assert!(resolve_url(base, "http://caldav.example.com/1/principal/").is_err());
+        assert!(resolve_url(base, "HTTP://caldav.example.com/1/principal/").is_err());
+        assert!(resolve_url(base, " http://caldav.example.com/1/principal/").is_err());
         assert!(resolve_url("http://nas.local/", "http://nas.local/dav/").is_ok());
         assert_eq!(
             resolve_url(base, "/1/principal/").unwrap(),

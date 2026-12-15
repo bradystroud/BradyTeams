@@ -118,7 +118,11 @@ impl CalDavClient {
         let resources = resources?;
         let mut out = Vec::new();
         for (href, etag, data) in resources {
-            let absolute = resolve_url(calendar_href, &href).unwrap_or(href);
+            // An event at an address the client refuses is left out: its href is where
+            // later changes to the event are sent, with the password.
+            let Ok(absolute) = resolve_url(calendar_href, &href) else {
+                continue;
+            };
             let parsed = parse_calendar(&data);
             let series_uids: HashSet<String> = parsed
                 .iter()
