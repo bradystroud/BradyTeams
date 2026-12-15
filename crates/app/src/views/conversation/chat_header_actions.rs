@@ -111,7 +111,7 @@ impl ConversationView {
         } else {
             open_details
         };
-        let copilot_label = self.copilot_label(cx);
+        let copilot_label = self.copilot_available(cx).then(|| self.copilot_label(cx));
         Some(
             Button::new(CHAT_HEADER_MORE_TAG)
                 .icon(IconName::Ellipsis)
@@ -146,28 +146,31 @@ impl ConversationView {
 fn overflow_items(
     popup: PopupMenu,
     view: WeakEntity<ConversationView>,
-    copilot_label: String,
+    copilot_label: Option<String>,
     details_label: String,
 ) -> PopupMenu {
     let (find_view, details_view) = (view.clone(), view.clone());
-    popup
-        .item(
-            PopupMenuItem::new(find_in_chat())
-                .icon(menu_icon(IconName::Search))
-                .on_click(move |_, window, cx| {
-                    find_view
-                        .update(cx, |this, cx| this.open_find(window, cx))
-                        .ok();
-                }),
-        )
-        .item(
-            PopupMenuItem::new(copilot_label)
+    let popup = popup.item(
+        PopupMenuItem::new(find_in_chat())
+            .icon(menu_icon(IconName::Search))
+            .on_click(move |_, window, cx| {
+                find_view
+                    .update(cx, |this, cx| this.open_find(window, cx))
+                    .ok();
+            }),
+    );
+    let popup = match copilot_label {
+        Some(label) => popup.item(
+            PopupMenuItem::new(label)
                 .icon(menu_icon(IconName::Bot))
                 .on_click(move |_, window, cx| {
                     view.update(cx, |this, cx| this.toggle_copilot(window, cx))
                         .ok();
                 }),
-        )
+        ),
+        None => popup,
+    };
+    popup
         .item(
             PopupMenuItem::new(details_label)
                 .icon(menu_icon(IconName::PanelRight))

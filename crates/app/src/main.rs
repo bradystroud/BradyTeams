@@ -11,6 +11,7 @@ pub mod agents;
 #[cfg(target_os = "macos")]
 mod app_menu;
 pub mod call;
+mod fork_features;
 mod i18n;
 mod inline_video;
 #[cfg(test)]
