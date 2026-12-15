@@ -253,7 +253,7 @@ pub fn chat_allowed(conversation_id: &str, cx: &App) -> bool {
     };
     let api = api.read(cx);
     let policy = api.hub.policy();
-    policy.write && policy.can_read_any_kind(conversation_id)
+    policy.write && policy.can_read_stored(&api.store, conversation_id)
 }
 
 pub fn allow_chat(conversation_id: &str, cx: &mut App) {

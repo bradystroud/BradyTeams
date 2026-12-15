@@ -221,10 +221,10 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    fn visible(&self, policy: &AgentPolicy) -> bool {
+    fn visible(&self, policy: &AgentPolicy, store: &Store) -> bool {
         match self {
             EventKind::MeetingResolved { .. } => policy.can_organize_meetings(),
-            other => policy.can_read_any_kind(other.conversation_id()),
+            other => policy.can_read_stored(store, other.conversation_id()),
         }
     }
 
@@ -775,7 +775,7 @@ impl AgentHub {
             .events
             .iter()
             .filter(|event| event.seq > cursor)
-            .filter(|event| event.kind.visible(&state.policy))
+            .filter(|event| event.kind.visible(&state.policy, &self.store))
             .cloned()
             .collect();
         (events, state.last_seq.max(cursor))
@@ -968,6 +968,14 @@ mod tests {
             receiver,
             store,
         )
+    }
+
+    fn chat(id: &str) -> store::ChatRecord {
+        store::ChatRecord {
+            id: id.to_owned(),
+            kind: "oneOnOne".to_owned(),
+            ..store::ChatRecord::default()
+        }
     }
 
     fn propose(hub: &AgentHub, conversation_id: &str, text: &str) -> Proposal {
@@ -1203,7 +1211,8 @@ mod tests {
             channels: Access::None,
             ..open_policy()
         };
-        let (hub, _ui, _store) = hub_with(policy);
+        let (hub, _ui, store) = hub_with(policy);
+        store.upsert_chats(&[chat("c1"), chat("c2")]).unwrap();
         hub.user_typing("c1");
         hub.user_typing("c2");
         let (events, next) = hub.wait_events(Some(0), SHORT).await;
@@ -1212,6 +1221,35 @@ mod tests {
         assert_eq!(next, 2);
         hub.set_policy(AgentPolicy::default());
         assert!(hub.wait_events(Some(0), SHORT).await.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_scope_does_not_show_events_of_the_other_kind() {
+        let policy = AgentPolicy {
+            chats: Access::None,
+            channels: Access::All,
+            ..open_policy()
+        };
+        let (hub, _ui, store) = hub_with(policy);
+        store.upsert_chats(&[chat("c1")]).unwrap();
+        hub.message_arrived(
+            "c1",
+            "m1",
+            false,
+            Utc::now(),
+            Some("Ada".to_owned()),
+            "hello",
+        );
+        hub.message_arrived("unknown", "m2", false, Utc::now(), None, "hello");
+        assert!(hub.wait_events(Some(0), SHORT).await.0.is_empty());
+        hub.set_policy(AgentPolicy {
+            chats: Access::All,
+            channels: Access::None,
+            ..open_policy()
+        });
+        let (events, _) = hub.wait_events(Some(0), SHORT).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind.conversation_id(), "c1");
     }
 
     #[test]

@@ -203,9 +203,9 @@ impl ReactionWatch {
         self.hashes.contains_key(conversation_id)
     }
 
-    fn retain_readable(&mut self, policy: &AgentPolicy) {
+    fn retain_readable(&mut self, policy: &AgentPolicy, store: &Store) {
         self.hashes
-            .retain(|conversation_id, _| policy.can_read_any_kind(conversation_id));
+            .retain(|conversation_id, _| policy.can_read_stored(store, conversation_id));
     }
 
     #[cfg(test)]
@@ -261,11 +261,11 @@ pub async fn seed_reaction_watch(
     };
     let wanted: Vec<String> = known_conversation_ids(store)
         .into_iter()
-        .filter(|conversation_id| policy.can_read_any_kind(conversation_id))
+        .filter(|conversation_id| policy.can_read_stored(store, conversation_id))
         .collect();
     let fresh: Vec<String> = {
         let mut watch = locked(watch);
-        watch.retain_readable(&policy);
+        watch.retain_readable(&policy, store);
         wanted
             .into_iter()
             .filter(|conversation_id| !watch.knows_conversation(conversation_id))
@@ -358,7 +358,7 @@ pub fn publish_reaction_changes(
     my_user_id: Option<&str>,
 ) {
     let policy = hub.policy();
-    if !(policy.enabled && policy.can_read_any_kind(conversation_id)) {
+    if !policy.can_read_stored(store, conversation_id) {
         locked(watch).forget(conversation_id);
         return;
     }
@@ -633,7 +633,7 @@ mod tests {
         runtime::handle().block_on(future)
     }
 
-    fn seeded_store() -> Arc<Store> {
+    fn store_with_chat() -> Arc<Store> {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .upsert_chats(&[store::ChatRecord {
@@ -642,6 +642,11 @@ mod tests {
                 ..store::ChatRecord::default()
             }])
             .unwrap();
+        store
+    }
+
+    fn seeded_store() -> Arc<Store> {
+        let store = store_with_chat();
         store.upsert_messages(&[message("old", ME, &[])]).unwrap();
         store
     }
@@ -685,7 +690,7 @@ mod tests {
 
     #[test]
     fn a_reaction_on_an_old_message_emits_reaction_changed() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         store
             .upsert_messages(&[message("old", ME, &[]), message("theirs", "user-ada", &[])])
             .unwrap();
@@ -721,7 +726,7 @@ mod tests {
 
     #[test]
     fn reaction_proposals_go_stale_when_the_message_is_gone_or_already_reacted() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         store
             .upsert_messages(&[
                 message("open", "user-ada", &[]),
@@ -767,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_reaction_proposal_sits_beside_the_message_proposal() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         let hub = hub_with(&store);
         let proposal = hub
             .add_proposal(NewProposal {
@@ -817,7 +822,7 @@ mod tests {
 
     #[test]
     fn the_watch_starts_lazily_only_for_readable_conversations_and_known_users() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         store.upsert_messages(&[message("old", ME, &[])]).unwrap();
         let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store.clone(), AgentPolicy::default(), ui);
@@ -942,7 +947,7 @@ mod tests {
 
     #[test]
     fn an_own_reaction_from_after_the_proposal_resolves_it_as_accepted() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         let hub = hub_with(&store);
         let reaction = hub
             .add_reaction_proposal(NewReactionProposal {
@@ -971,7 +976,7 @@ mod tests {
 
     #[test]
     fn a_reaction_just_before_the_proposal_still_counts_as_accepted_within_the_clock_skew() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         let hub = hub_with(&store);
         let reaction = hub
             .add_reaction_proposal(NewReactionProposal {
@@ -1002,7 +1007,7 @@ mod tests {
 
     #[test]
     fn a_rescan_also_expires_reaction_proposals_of_unwatched_conversations() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        let store = store_with_chat();
         store
             .upsert_messages(&[message("m1", "user-ada", &[])])
             .unwrap();

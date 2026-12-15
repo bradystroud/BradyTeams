@@ -22,7 +22,7 @@ use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MEETINGS_DISABLED, availability_request,
     meeting_draft,
 };
-use crate::policy::{AgentPolicy, ConversationKind};
+use crate::policy::{AgentPolicy, ConversationKind, chat_kind, stored_kind};
 use crate::source::{
     FileInfo, ForwardedInfo, ImageInfo, LinkInfo, MentionInfo, QuoteInfo, ReactionInfo, TeamsSource,
 };
@@ -1150,7 +1150,7 @@ impl TeamsTools {
         conversation_id: &str,
     ) -> Result<ConversationKind, String> {
         let policy = self.hub.policy();
-        let kind = conversation_kind(store, conversation_id)?;
+        let kind = stored_kind(store, conversation_id).map_err(failure)?;
         match kind {
             Some(kind) if policy.can_read(kind, conversation_id) => Ok(kind),
             _ => Err(NOT_ALLOWED.to_owned()),
@@ -1611,19 +1611,6 @@ fn start_of_today() -> DateTime<Utc> {
         .and_utc()
 }
 
-fn conversation_kind(
-    store: &Store,
-    conversation_id: &str,
-) -> Result<Option<ConversationKind>, String> {
-    if let Some(chat) = store.chat(conversation_id).map_err(failure)? {
-        return Ok(Some(chat_kind(&chat)));
-    }
-    Ok(store
-        .channel(conversation_id)
-        .map_err(failure)?
-        .map(|_| ConversationKind::Channel))
-}
-
 fn allowed_chats(store: &Store, policy: &AgentPolicy) -> Result<Vec<store::ChatRecord>, String> {
     Ok(store
         .recent_chats(usize::MAX >> 1)
@@ -1631,14 +1618,6 @@ fn allowed_chats(store: &Store, policy: &AgentPolicy) -> Result<Vec<store::ChatR
         .into_iter()
         .filter(|chat| policy.can_read(chat_kind(chat), &chat.id))
         .collect())
-}
-
-fn chat_kind(chat: &store::ChatRecord) -> ConversationKind {
-    if chat.kind.eq_ignore_ascii_case("meeting") {
-        ConversationKind::Meeting
-    } else {
-        ConversationKind::Chat
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use store::{ChatRecord, Store};
+
 pub const DEFAULT_PORT: u16 = 40615;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -76,9 +78,17 @@ impl AgentPolicy {
         self.enabled && self.meetings
     }
 
-    pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {
-        self.enabled
-            && (self.chats.allows(conversation_id) || self.channels.allows(conversation_id))
+    /// Each kind has its own scope, so the kind is read from the store. A conversation the
+    /// store does not hold has no kind and is readable only when both scopes allow it.
+    pub fn can_read_stored(&self, store: &Store, conversation_id: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match stored_kind(store, conversation_id) {
+            Ok(Some(kind)) => self.access(kind).allows(conversation_id),
+            Ok(None) => self.chats.allows(conversation_id) && self.channels.allows(conversation_id),
+            Err(_) => false,
+        }
     }
 
     pub fn readable_ids<'a>(
@@ -91,6 +101,26 @@ impl AgentPolicy {
             .filter(|conversation_id| self.can_read(kind, conversation_id))
             .map(str::to_owned)
             .collect()
+    }
+}
+
+pub fn stored_kind(
+    store: &Store,
+    conversation_id: &str,
+) -> store::Result<Option<ConversationKind>> {
+    if let Some(chat) = store.chat(conversation_id)? {
+        return Ok(Some(chat_kind(&chat)));
+    }
+    Ok(store
+        .channel(conversation_id)?
+        .map(|_| ConversationKind::Channel))
+}
+
+pub fn chat_kind(chat: &ChatRecord) -> ConversationKind {
+    if chat.kind.eq_ignore_ascii_case("meeting") {
+        ConversationKind::Meeting
+    } else {
+        ConversationKind::Chat
     }
 }
 
