@@ -28,8 +28,8 @@ use objc2_web_kit::{
     WKContentWorld, WKErrorCode, WKErrorDomain, WKFrameInfo, WKHTTPCookieStore,
     WKHTTPCookieStoreObserver, WKInactiveSchedulingPolicy, WKMediaCaptureType, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
-    WKPermissionDecision, WKScriptMessage, WKScriptMessageHandler, WKSecurityOrigin, WKUIDelegate,
-    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKPermissionDecision, WKPreferences, WKScriptMessage, WKScriptMessageHandler, WKSecurityOrigin,
+    WKUIDelegate, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeCookies, WKWindowFeatures,
 };
 use serde_json::{Value, json};
@@ -279,6 +279,7 @@ fn launch(
             let preferences = configuration.preferences();
             // A hidden view is "inactive"; suspending it would stall every page call until shown.
             preferences.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
+            ease_hidden_page_timers(&preferences);
             // A popup needs a user's click; a page cannot open one by itself.
             preferences.setJavaScriptCanOpenWindowsAutomatically(false);
         }
@@ -387,6 +388,28 @@ fn new_window(
     window.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
     window.center();
     window
+}
+
+/// The page runs in a hidden window while Teams runs, and WebKit throttles a hidden page's
+/// timers apart from the scheduling policy: in the live test on macOS 27, a 10 ms interval ran
+/// 8 times in 2 seconds, which stretches Teams' start and its token renewals. With these
+/// `WKPreferences` SPI switches off it ran 167 times. Where WebKit lacks them, the page only
+/// runs slower.
+fn ease_hidden_page_timers(preferences: &WKPreferences) {
+    use objc2::sel;
+    unsafe {
+        if preferences.respondsToSelector(sel!(_setHiddenPageDOMTimerThrottlingEnabled:)) {
+            let _: () = msg_send![preferences, _setHiddenPageDOMTimerThrottlingEnabled: false];
+        }
+        if preferences.respondsToSelector(sel!(_setHiddenPageDOMTimerThrottlingAutoIncreases:)) {
+            let _: () =
+                msg_send![preferences, _setHiddenPageDOMTimerThrottlingAutoIncreases: false];
+        }
+        if preferences.respondsToSelector(sel!(_setPageVisibilityBasedProcessSuppressionEnabled:)) {
+            let _: () =
+                msg_send![preferences, _setPageVisibilityBasedProcessSuppressionEnabled: false];
+        }
+    }
 }
 
 fn installed_safari_version() -> Option<String> {

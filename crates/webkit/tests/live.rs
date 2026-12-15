@@ -652,6 +652,24 @@ mod macos {
         assert!(description.contains("boom"), "{thrown}");
         println!("evaluate (value, promise, undefined, exception): ok");
 
+        // The view is hidden here, as while Teams runs. Throttled, a 10 ms interval runs about
+        // once a second; with the hidden-page throttling off, over ten times as often.
+        let timers = evaluate(
+            &tab,
+            "new Promise((done) => { let ticks = 0; const t = setInterval(() => ticks++, 10); \
+             setTimeout(() => { clearInterval(t); done([ticks, document.visibilityState]); }, 2000); })",
+        )
+        .await;
+        let ticks = timers[0].as_u64().unwrap_or_default();
+        assert!(
+            ticks >= 20,
+            "a hidden page's timers are throttled: {timers}"
+        );
+        println!(
+            "a hidden page's timers run ({ticks} ticks of 10 ms in 2 s, {}): ok",
+            timers[1]
+        );
+
         evaluate(&tab, "__probe('hello')").await;
         assert_eq!(binding(&mut events).await, "hello");
         println!("binding round trip: ok");
