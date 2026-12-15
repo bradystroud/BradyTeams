@@ -280,6 +280,10 @@ settings:
     show_preview_detail: "Off: only \"New message\""
     team_mentions: "Team @mentions"
   appearance:
+    message_layout: Message layout
+    message_layout_detail: How messages are shown in chats
+    message_layout_list: List
+    message_layout_bubbles: Bubbles
     color_scheme: Color scheme
     color_scheme_detail: The colors to use for BradyTeams
     theme: Theme

@@ -1828,6 +1828,7 @@ impl Render for ConversationView {
             forward_selection: forward_selection.clone(),
             right_press: self.right_press.clone(),
             appearing: self.appear_tracker.entering(Instant::now()),
+            latest_own: latest_own_key(&self.rows.borrow()),
         };
         let pin_banner = self
             .render_pin_banner(cx)
@@ -1873,7 +1874,7 @@ impl Render for ConversationView {
                         let state = env.app.read(cx);
                         render_post(post, index, actions, &state.directory, cx)
                     }
-                    Some(Row::Skeleton(skeleton)) => render_skeleton_row(skeleton, index),
+                    Some(Row::Skeleton(skeleton)) => render_skeleton_row(skeleton, index, cx),
                     Some(Row::LoadOlder) => {
                         let view = env.view.clone();
                         cx.defer(move |cx| {
@@ -2931,4 +2932,20 @@ mod tests {
             assert_eq!(rows.first().unwrap().key(), first_key_newest);
         });
     }
+}
+
+/// The newest own message that was sent or is sending. The list layout shows the delivery
+/// state only on it, as Teams does.
+fn latest_own_key(rows: &[Row]) -> Option<String> {
+    rows.iter().rev().find_map(|row| match row {
+        Row::Message(message)
+            if message.own
+                && !message.deleted
+                && message.call.is_none()
+                && !matches!(message.delivery, crate::rows::Delivery::Scheduled(_)) =>
+        {
+            Some(message.key.clone())
+        }
+        _ => None,
+    })
 }

@@ -760,6 +760,17 @@ mod frames {
         panic!("the call window never opened");
     }
 
+    /// `debug_bounds` takes a static tag; the list layout builds its tags from the row index.
+    fn leak(tag: String) -> &'static str {
+        Box::leak(tag.into_boxed_str())
+    }
+
+    fn use_bubbles(visual: &mut VisualTestContext) {
+        visual.update(|_, cx| {
+            crate::message_layout::apply(crate::message_layout::MessageLayout::Bubbles, cx)
+        });
+    }
+
     fn mount(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<AppState>) {
         mount_with(cx, false)
     }
@@ -1364,6 +1375,8 @@ mod frames {
         const PHONE: &str = "+49 30 5550100";
         let (handle, app) = mount(cx);
         let mut visual = VisualTestContext::from_window(handle, cx);
+        // Pins the bubble geometry; the list layout has its own guard.
+        use_bubbles(&mut visual);
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             app.update(cx, |state, cx| {
@@ -2874,6 +2887,8 @@ mod frames {
         const SHORT_CHAT: &str = "demo-chat-priya";
         let (handle, app) = mount(cx);
         let mut visual = VisualTestContext::from_window(handle, cx);
+        // Pins the bubble geometry; the list layout has its own guard.
+        use_bubbles(&mut visual);
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             app.update(cx, |state, cx| {
@@ -2921,6 +2936,114 @@ mod frames {
             8.,
             "time {meta:?} is not 8 px inside its bubble {bubble:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_list_layout_puts_every_message_on_one_left_edge(cx: &mut TestAppContext) {
+        const LIST_CHAT: &str = "demo-chat-priya";
+        let (handle, app) = mount(cx);
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.update(|_, cx| {
+            crate::message_layout::apply(crate::message_layout::MessageLayout::List, cx)
+        });
+        visual.simulate_resize(size(px(1280.), px(800.)));
+        visual.update(|_, cx| {
+            app.update(cx, |state, cx| {
+                let record = store::MessageRecord {
+                    conversation_id: LIST_CHAT.to_owned(),
+                    message_id: "guard-list-own".to_owned(),
+                    sender_id: Some(demo::DEMO_USER_ID.to_owned()),
+                    sender_name: Some("Me".to_owned()),
+                    created_at: chrono::Utc::now().max(demo::at(0, 10, 48)),
+                    body_html: "<p>an own message on the left</p>".to_owned(),
+                    links_json: "[]".to_owned(),
+                    attachments_json: "[]".to_owned(),
+                    reactions_json: "[]".to_owned(),
+                    mentions_json: "[]".to_owned(),
+                    ..Default::default()
+                };
+                state
+                    .store
+                    .upsert_messages(&[record])
+                    .expect("store message");
+                state.select(Selection::Chat(LIST_CHAT.to_owned()), cx)
+            })
+        });
+        collect(&mut visual, Some(TIMELINE_TAG));
+        collect(&mut visual, None);
+        let rows: Vec<(usize, Bounds<Pixels>)> = BUBBLE_TAGS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tag)| Some((index, visual.debug_bounds(tag)?)))
+            .collect();
+        assert!(rows.len() >= 2, "the chat shows at least two messages");
+        let left = rows[0].1.left();
+        for (index, row) in &rows {
+            assert_eq!(
+                row.left(),
+                left,
+                "message {index} {row:?} does not start on the left edge {left:?}"
+            );
+        }
+        for (index, row) in &rows {
+            if let Some(header) = BUBBLE_META_TAGS
+                .get(*index)
+                .and_then(|tag| visual.debug_bounds(tag))
+            {
+                assert!(
+                    contains(*row, header),
+                    "header {header:?} of message {index} is outside its row {row:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_list_layout_fits_quotes_and_marks_only_the_newest_own_message(cx: &mut TestAppContext) {
+        const QUOTE_CHAT: &str = "demo-chat-atlas";
+        let (handle, app) = mount(cx);
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.update(|_, cx| {
+            crate::message_layout::apply(crate::message_layout::MessageLayout::List, cx)
+        });
+        visual.simulate_resize(size(px(1280.), px(800.)));
+        visual.update(|_, cx| {
+            app.update(cx, |state, cx| {
+                state.select(Selection::Chat(QUOTE_CHAT.to_owned()), cx)
+            })
+        });
+        collect(&mut visual, Some(TIMELINE_TAG));
+        collect(&mut visual, None);
+        let rows: Vec<(usize, Bounds<Pixels>)> = BUBBLE_TAGS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tag)| Some((index, visual.debug_bounds(tag)?)))
+            .collect();
+        let quotes: Vec<(Bounds<Pixels>, Bounds<Pixels>)> = rows
+            .iter()
+            .filter_map(|(index, row)| {
+                Some((
+                    *row,
+                    visual.debug_bounds(leak(format!("list-quote/{index}/0")))?,
+                ))
+            })
+            .collect();
+        assert!(!quotes.is_empty(), "the chat shows a quote-reply");
+        for (row, quote) in quotes {
+            assert!(
+                contains(row, quote) && quote.size.width < row.size.width / 2.,
+                "quote {quote:?} does not fit its short text inside its row {row:?}"
+            );
+        }
+        let marks = rows
+            .iter()
+            .filter(|(index, _)| {
+                visual
+                    .debug_bounds(leak(format!("list-receipt/{index}")))
+                    .is_some()
+            })
+            .count();
+        assert!(marks <= 1, "{marks} own messages show a delivery mark");
     }
 
     #[gpui_kit::test]
@@ -5126,6 +5249,8 @@ mod frames {
     fn importance_label_sits_inside_its_bubble_on_the_text_edge(cx: &mut TestAppContext) {
         let (handle, state) = mount_with(cx, true);
         let mut visual = VisualTestContext::from_window(handle, cx);
+        // Pins the bubble geometry; the list layout has its own guard.
+        use_bubbles(&mut visual);
         for (width, height) in SIZES {
             visual.simulate_resize(size(px(width), px(height)));
             for chat in IMPORTANCE_CHATS {
@@ -6011,6 +6136,11 @@ const OUTLINE_ALLOWLIST: &[(&str, &str, &str)] = &[
         "views/message_row.rs",
         "if row.delivery",
         "state signal (speaking, sharing, drag, drop, failed), not a resting outline",
+    ),
+    (
+        "views/message_row/list.rs",
+        "outline",
+        "failed or scheduled message in the list layout, a state signal, not a resting outline",
     ),
     (
         "views/new_meeting_dialog.rs",

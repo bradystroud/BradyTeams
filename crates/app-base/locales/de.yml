@@ -280,6 +280,10 @@ settings:
     show_preview_detail: "Aus: nur «Neue Nachricht»"
     team_mentions: "@Erwähnungen im Team"
   appearance:
+    message_layout: Nachrichtenlayout
+    message_layout_detail: So werden Nachrichten in Chats angezeigt
+    message_layout_list: Liste
+    message_layout_bubbles: Blasen
     color_scheme: Farbschema
     color_scheme_detail: Die Farben für BradyTeams
     theme: Design

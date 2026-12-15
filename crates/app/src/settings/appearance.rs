@@ -7,6 +7,7 @@ use crate::active_locale;
 use crate::app_state::AppState;
 use crate::appearance::ThemeChoice;
 use crate::i18n::tr;
+use crate::message_layout::{self, MessageLayout};
 use crate::theme::{self, Palette};
 use app_base::ui_locale::LocalePreference;
 
@@ -18,6 +19,7 @@ const PREVIEW_HEIGHT: f32 = 96.;
 const PREVIEW_RADIUS: f32 = TILE_RADIUS - TILE_PADDING;
 const THEME_SELECT_WIDTH: f32 = 240.;
 const LANGUAGE_SELECT_WIDTH: f32 = 240.;
+const MESSAGE_LAYOUT_SELECT_WIDTH: f32 = 240.;
 
 fn language_label(pref: LocalePreference) -> String {
     match pref {
@@ -69,6 +71,17 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             })
         })
         .collect();
+    let layout = message_layout::current(cx);
+    let layout_choices = MessageLayout::ALL
+        .into_iter()
+        .map(|choice| {
+            let app = app.clone();
+            Choice::new(choice.label(), choice == layout, move |cx| {
+                let store = app.read(cx).store.clone();
+                message_layout::set(choice, &store, cx);
+            })
+        })
+        .collect();
     v_flex()
         .w_full()
         .child(caption(&tr("settings.caption.language")))
@@ -95,6 +108,17 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 THEME_SELECT_WIDTH,
                 false,
                 theme_choices,
+            ),
+        ))
+        .child(control_row(
+            tr("settings.appearance.message_layout"),
+            tr("settings.appearance.message_layout_detail"),
+            select_with_width(
+                "settings-message-layout",
+                layout.label(),
+                MESSAGE_LAYOUT_SELECT_WIDTH,
+                false,
+                layout_choices,
             ),
         ))
         .child(choice_group(

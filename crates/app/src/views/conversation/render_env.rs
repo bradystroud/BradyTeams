@@ -43,6 +43,7 @@ pub(super) struct RenderEnv {
     pub forward_selection: Option<SelectionSnapshot>,
     pub right_press: RightPress,
     pub appearing: HashMap<String, AppearKind>,
+    pub latest_own: Option<String>,
 }
 
 fn boxed(action: impl Fn(&mut App) + 'static) -> Box<dyn Fn(&mut App)> {
@@ -426,6 +427,7 @@ impl RenderEnv {
             compact: self.app.read(cx).account_chat_settings().message_density
                 == teams_core::MessageDensity::Compact,
             appear: self.appearing.get(&message.key).copied(),
+            latest_own: self.latest_own.as_deref() == Some(message.key.as_str()),
         }
     }
 

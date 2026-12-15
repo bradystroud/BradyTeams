@@ -29,6 +29,7 @@ use crate::card_state::BotIdentity;
 use crate::data::Directory;
 use crate::i18n::tr;
 use crate::importance::importance_label;
+use crate::message_layout::{self, MessageLayout};
 use crate::render::{Block, table_preferred_width};
 use crate::rows::{
     Corners, Delivery, MessageRow, Receipt, ScheduledState, Skeleton, bubble_corners,
@@ -36,6 +37,8 @@ use crate::rows::{
 use crate::sidebar_model::deleted_preview;
 use crate::theme;
 use app_ui_kit::layout::{COMFY_RUNWAY_WIDTH, ROW_PADDING};
+
+mod list;
 
 pub type RowAction = Option<Box<dyn Fn(&mut App)>>;
 pub type SharedRowAction = Option<std::rc::Rc<dyn Fn(&mut App)>>;
@@ -150,6 +153,8 @@ pub struct RowActions {
     pub undo_delete: SharedRowAction,
     pub compact: bool,
     pub appear: Option<AppearKind>,
+    /// The newest own message of the conversation: the list layout shows its delivery state.
+    pub latest_own: bool,
 }
 
 /// The message a right press landed on. Where right-click acts on the release (see `on_right_click`),
@@ -589,6 +594,7 @@ struct BubbleExtras {
     undo_delete: SharedRowAction,
     compact: bool,
     highlighted: bool,
+    latest_own: bool,
 }
 
 fn agent_chip(run: Option<AgentRun>) -> Option<Div> {
@@ -739,7 +745,10 @@ fn receipt_fade_in(message_key: &str, check: Div) -> AnimationElement<Div> {
     )
 }
 
-pub fn render_skeleton_row(skeleton: &Skeleton, index: usize) -> AnyElement {
+pub fn render_skeleton_row(skeleton: &Skeleton, index: usize, cx: &App) -> AnyElement {
+    if message_layout::current(cx) == MessageLayout::List {
+        return list::render_list_skeleton_row(skeleton, index);
+    }
     let corners = bubble_corners(skeleton.own, Default::default());
     let height = 14. + SKELETON_LINE_HEIGHT * f32::from(skeleton.lines);
     let shape = div()
@@ -1033,6 +1042,7 @@ pub fn render_message_row(
         undo_delete,
         compact,
         appear: appear_kind,
+        latest_own,
     } = actions;
     let extras = BubbleExtras {
         hover: hovered,
@@ -1050,9 +1060,15 @@ pub fn render_message_row(
         undo_delete,
         compact,
         highlighted,
+        latest_own,
     };
     let own = row.own;
-    let spacing = px(row_spacing(row.series.has_prev, compact));
+    let list = message_layout::current(cx) == MessageLayout::List;
+    let spacing = px(if list {
+        list::list_row_spacing(row.series.has_prev, compact)
+    } else {
+        row_spacing(row.series.has_prev, compact)
+    });
     let mut container = v_flex().w_full().px(px(ROW_PADDING));
     if let Some(day) = &row.day_header {
         container = container.child(day_separator(day));
@@ -1060,7 +1076,17 @@ pub fn render_message_row(
     if row.new_marker {
         container = container.child(new_marker());
     }
-    let body = if own {
+    let body = if list {
+        div().w_full().child(list::list_row(
+            row,
+            index,
+            directory,
+            bot.as_ref(),
+            delivery,
+            extras,
+            cx,
+        ))
+    } else if own {
         own_row(row, index, directory, delivery, extras, cx)
     } else {
         others_row(row, index, directory, bot.as_ref(), delivery, extras, cx)
