@@ -1241,9 +1241,11 @@ impl Host {
     }
 
     /// Moves the store's persistent cookies into the vault and stores them again as session
-    /// cookies, which WebKit keeps off its cookie file: each original goes first, so one whose
-    /// copy cannot be made does not stay persistent. One look at a time, and none while the
-    /// host's own writes are in flight, since the store would not hold them yet.
+    /// cookies, which WebKit keeps off its cookie file. The copy has the original's name, domain
+    /// and path, so setting it replaces the original in one write and the store never lacks the
+    /// cookie; an original whose copy cannot be made is deleted, so it does not stay persistent.
+    /// One look at a time, and none while the host's own writes are in flight, since the store
+    /// would not hold them yet.
     fn look_at_cookies(self: &Rc<Self>) {
         if !self.cookies_restored.get()
             || self.cookie_writes.get() > 0
@@ -1274,16 +1276,15 @@ impl Host {
                     .find(|(facts, _)| same_cookie(facts, cookie))
                     .map(|(_, original)| CookieWrite::Delete(original.clone()))
             };
-            let deletes: Vec<CookieWrite> = changes
-                .session
-                .iter()
-                .chain(&changes.expired)
-                .filter_map(original)
-                .collect();
-            let copies = session_writes(&changes.session, host.config.log);
-            host.write_cookies(deletes, move |host| {
-                host.write_cookies(copies, |host| host.look_at_cookies())
-            });
+            let mut writes: Vec<CookieWrite> =
+                changes.expired.iter().filter_map(original).collect();
+            for cookie in &changes.session {
+                match session_copy(cookie, host.config.log) {
+                    Some(copy) => writes.push(CookieWrite::Set(copy)),
+                    None => writes.extend(original(cookie)),
+                }
+            }
+            host.write_cookies(writes, |host| host.look_at_cookies());
         });
         unsafe { self.cookie_store().getAllCookies(&block) };
     }
@@ -1419,17 +1420,22 @@ impl Host {
 fn session_writes(cookies: &[CookieFacts], log: fn(&str)) -> Vec<CookieWrite> {
     cookies
         .iter()
-        .filter_map(|cookie| {
-            let copy = ns_cookie(&session_spec(cookie));
-            if copy.is_none() {
-                log(&format!(
-                    "webkit: cookie {} of {} cannot be stored as a session cookie",
-                    cookie.name, cookie.domain
-                ));
-            }
-            copy.map(CookieWrite::Set)
-        })
+        .filter_map(|cookie| session_copy(cookie, log))
+        .map(CookieWrite::Set)
         .collect()
+}
+
+/// The session copy of `cookie`, or `None`, logged by name and domain only, when Foundation does
+/// not accept it.
+fn session_copy(cookie: &CookieFacts, log: fn(&str)) -> Option<Retained<NSHTTPCookie>> {
+    let copy = ns_cookie(&session_spec(cookie));
+    if copy.is_none() {
+        log(&format!(
+            "webkit: cookie {} of {} cannot be stored as a session cookie",
+            cookie.name, cookie.domain
+        ));
+    }
+    copy
 }
 
 /// The same cookie, as in RFC 6265: same name, domain and path.
