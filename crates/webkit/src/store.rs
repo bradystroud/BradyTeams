@@ -43,9 +43,8 @@ pub struct RemovedStores {
 /// again. WebKit refuses only a store a web view of this process uses: one another process uses
 /// goes all the same.
 ///
-/// The first use of WebKit's classes sets WebKit up, which takes over 100 ms, so WebKit is asked
-/// only when that folder holds something. `Ok(None)` before macOS 14, where WebKit cannot list
-/// the stores.
+/// WebKit's first object sets WebKit up, which takes over 100 ms, so WebKit is asked only when
+/// that folder holds something. `Ok(None)` before macOS 14, where WebKit cannot list the stores.
 pub fn remove_all_data_stores(wait: Duration) -> Result<Option<RemovedStores>, String> {
     let mtm = MainThreadMarker::new()
         .ok_or("data stores are removed on the main thread only".to_owned())?;
