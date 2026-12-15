@@ -48,13 +48,19 @@ pub struct AnnouncementBanner {
 }
 
 impl AnnouncementBanner {
+    /// The banner of a stored message. Its content was written by the sender, so a local
+    /// image path in it is never read: that field is only for a post queued on this device.
     pub fn from_attachments(attachments: &[AttachmentInfo]) -> Option<AnnouncementBanner> {
-        attachments
+        let mut banner = attachments
             .iter()
             .filter(|attachment| {
                 attachment.content_type.as_deref() == Some(ANNOUNCEMENT_BANNER_TYPE)
             })
-            .find_map(|attachment| AnnouncementBanner::parse(attachment.content.as_deref()?))
+            .find_map(|attachment| AnnouncementBanner::parse(attachment.content.as_deref()?))?;
+        if matches!(banner.background, BannerBackground::LocalImage(_)) {
+            banner.background = BannerBackground::Color(DEFAULT_BANNER_COLOR.to_owned());
+        }
+        Some(banner)
     }
 
     pub fn parse(content: &str) -> Option<AnnouncementBanner> {
@@ -257,6 +263,16 @@ mod tests {
             };
             assert_eq!(AnnouncementBanner::parse(&banner.content()), Some(banner));
         }
+    }
+
+    #[test]
+    fn a_received_banner_never_names_a_local_file() {
+        let attachment = banner_attachment(r#"{"title":"Hi","localImage":"/dev/zero"}"#);
+        let banner = AnnouncementBanner::from_attachments(&[attachment]).unwrap();
+        assert_eq!(
+            banner.background,
+            BannerBackground::Color(DEFAULT_BANNER_COLOR.into())
+        );
     }
 
     #[test]
