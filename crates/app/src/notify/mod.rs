@@ -1,6 +1,6 @@
 mod agent_toast;
 mod center;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_history;
 #[cfg(target_os = "linux")]
 mod desktop_targets;

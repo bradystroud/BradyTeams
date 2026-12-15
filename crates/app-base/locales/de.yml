@@ -290,6 +290,13 @@ settings:
     personal_mentions: "Persönliche @Erwähnungen"
     show_preview_detail: "Aus: nur «Neue Nachricht»"
     team_mentions: "@Erwähnungen im Team"
+    style: Benachrichtigungsstil
+    style_detail: "Nachrichten und Erwähnungen. Anrufe und Besprechungserinnerungen erscheinen immer in der App"
+    style_native: macOS (Mitteilungszentrale)
+    style_in_app: In der App
+    style_denied: "Mitteilungen sind für BradyTeams in den Systemeinstellungen aus, darum erscheinen sie in der App"
+    style_unavailable: "Die Mitteilungszentrale braucht die BradyTeams-App, darum erscheinen Benachrichtigungen in der App"
+    open_system_settings: Systemeinstellungen öffnen
   appearance:
     message_layout: Nachrichtenlayout
     message_layout_detail: So werden Nachrichten in Chats angezeigt

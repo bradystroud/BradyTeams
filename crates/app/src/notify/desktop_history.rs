@@ -2,7 +2,8 @@
 //!
 //! A message notification that leaves the toast stack stays in the desktop's history (ADR 0015),
 //! and docks such as Ubuntu's count those entries on the app icon. Once its conversation is read,
-//! here or on another device, the entry is withdrawn so the count goes down.
+//! here or on another device, the entry is withdrawn so the count goes down. macOS keeps
+//! Notification Center entries the same way (ADR 0043).
 
 use std::collections::{HashMap, HashSet};
 
