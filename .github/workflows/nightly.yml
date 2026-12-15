@@ -18,6 +18,8 @@ concurrency:
 
 jobs:
   nightly:
+    # A fork never publishes on a timer. It can still start a nightly by hand.
+    if: github.event_name != 'schedule' || github.repository == 'danieldaeschle/rusty-teams'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
