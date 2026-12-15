@@ -383,19 +383,24 @@ fn sign_in_browser_row() -> AnyElement {
         browser::automatic_browser(&INSTALLED).map(|browser| browser.name.clone())
     });
 
+    // Whether the built-in window runs on this macOS (26 and later); `None` on Linux.
+    #[cfg(target_os = "macos")]
+    let built_in = Some(webkit::available());
+    #[cfg(not(target_os = "macos"))]
+    let built_in = None;
     let saved = SignInBrowser::load();
     let automatic_label = match AUTOMATIC.as_deref() {
-        _ if cfg!(target_os = "macos") => tr("settings.general.sign_in_browser_built_in"),
+        _ if built_in == Some(true) => tr("settings.general.sign_in_browser_built_in"),
         Some(name) => format!(
             "{} ({name})",
             tr("settings.general.sign_in_browser_automatic")
         ),
         None => tr("settings.general.sign_in_browser_automatic"),
     };
-    let detail = if cfg!(target_os = "macos") {
-        tr("settings.general.sign_in_browser_detail_macos")
-    } else {
-        tr("settings.general.sign_in_browser_detail")
+    let detail = match built_in {
+        Some(true) => tr("settings.general.sign_in_browser_detail_macos"),
+        Some(false) => tr("settings.general.sign_in_browser_detail_macos_without_built_in"),
+        None => tr("settings.general.sign_in_browser_detail"),
     };
     let options = std::iter::once((SignInBrowser::Automatic, automatic_label.clone())).chain(
         INSTALLED.iter().map(|browser| {

@@ -250,7 +250,8 @@ settings:
     sign_in_browser_detail: "Teams runs in its own profile of this browser, hidden after sign-in. Automatic takes your default browser if it is Chromium- or Firefox-based. Changing it restarts the app."
     sign_in_browser_automatic: Automatic
     sign_in_browser_built_in: Built-in window
-    sign_in_browser_detail_macos: "The built-in window signs in to Teams with Safari's engine and storage of its own, hidden after sign-in. Pick a browser to run Teams in its own profile of that browser instead. Changing it restarts the app."
+    sign_in_browser_detail_macos: "The built-in window signs in to Teams with Safari's engine, hidden after sign-in. It keeps nothing on disk but the session, encrypted. Pick a browser to run Teams in its own profile of that browser instead. Changing it restarts the app."
+    sign_in_browser_detail_macos_without_built_in: "Teams runs in its own profile of this browser, hidden after sign-in. Automatic takes your default browser if it is Chromium- or Firefox-based. The built-in window needs macOS 26 or later. Changing it restarts the app."
     external_browser: Open links and Google sign-in with
     external_browser_detail: Does not change the Teams session browser.
     external_browser_system: System default
