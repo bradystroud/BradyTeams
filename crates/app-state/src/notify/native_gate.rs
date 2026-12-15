@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 
 use super::native::{
     AGENT_THREAD, NativeAccess, NativeNotification, NativeResponse, NativeSession, NativeTarget,
-    Presenter, STATUS_THREAD, native_response, presenter,
+    Presenter, STATUS_THREAD, native_notification, native_response, presenter, thread_id,
 };
 use super::rules::{Decision, NotificationStyle};
 use super::stack::{MESSAGE_DURATION, ToastModel};
@@ -58,9 +58,61 @@ pub fn message_alert(decision: Decision, audible: bool, mentions_me: bool) -> Al
 #[derive(Debug, Clone)]
 pub struct Pending {
     pub toast: ToastModel,
-    pub native: NativeNotification,
     pub alert: Alert,
     pub arrived: DateTime<Utc>,
+    /// Makes the entry's identifier unique (see [`native_notification`]).
+    pub serial: i64,
+    /// Its conversation showed as unread since the message arrived.
+    pub seen_unread: bool,
+}
+
+impl Pending {
+    /// `unread`: the sidebar shows the conversation unread now.
+    pub fn new(
+        toast: ToastModel,
+        alert: Alert,
+        arrived: DateTime<Utc>,
+        serial: i64,
+        unread: bool,
+    ) -> Pending {
+        Pending {
+            toast,
+            alert,
+            arrived,
+            serial,
+            seen_unread: unread,
+        }
+    }
+
+    /// The entry as it is posted now: with the preview setting and the session of this moment,
+    /// not those of its arrival, since it may have waited for the prompt or its picture.
+    pub fn notification(&self, preview_on: bool, session: &NativeSession) -> NativeNotification {
+        native_notification(
+            &self.toast,
+            preview_on,
+            self.alert.plays(),
+            self.serial,
+            session,
+        )
+    }
+}
+
+/// Read here or on another device since the message arrived: its conversation is not unread
+/// now, and either showed as unread since, or is a chat read at or after the arrival
+/// (`chat_read_at`). Agent toasts are never read this way.
+pub fn read_since_arrival(
+    pending: &Pending,
+    unread: &HashSet<&str>,
+    chat_read_at: Option<DateTime<Utc>>,
+) -> bool {
+    let conversation_id = pending.toast.conversation_id.as_str();
+    if pending.toast.agent.is_some()
+        || conversation_id.is_empty()
+        || unread.contains(conversation_id)
+    {
+        return false;
+    }
+    pending.seen_unread || chat_read_at.is_some_and(|read| read >= pending.arrived)
 }
 
 /// What the settings row says.
@@ -92,6 +144,15 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct Flush {
     pub post: Vec<Pending>,
+    pub in_app: Vec<Pending>,
+}
+
+/// Notifications held until the signed-in user is known.
+#[derive(Debug, Default)]
+pub struct Released {
+    /// To route now.
+    pub ready: Vec<Pending>,
+    /// Held past [`PROMPT_WAIT`] with the user still unknown.
     pub in_app: Vec<Pending>,
 }
 
@@ -153,7 +214,11 @@ pub struct NativeGate {
     access: NativeAccess,
     asked: Option<Instant>,
     waiting: Vec<Pending>,
-    in_flight: HashMap<String, Pending>,
+    /// Until the signed-in user is known: an entry must name its session.
+    held: Vec<(Instant, Pending)>,
+    /// By post number: an urgent message's reminders share one identifier.
+    in_flight: HashMap<u64, Pending>,
+    last_post: u64,
     /// Chats with entries in the notification center, to take them back once read.
     posted: HashMap<String, Posted>,
     last_serial: i64,
@@ -171,7 +236,9 @@ impl NativeGate {
             },
             asked: None,
             waiting: Vec::new(),
+            held: Vec::new(),
             in_flight: HashMap::new(),
+            last_post: 0,
             posted: HashMap::new(),
             last_serial: 0,
         }
@@ -240,33 +307,76 @@ impl NativeGate {
         &self.waiting
     }
 
-    /// Posted, until the notification center takes or refuses it. `unread`: the sidebar shows its
-    /// chat unread now.
-    pub fn send(&mut self, pending: Pending, unread: bool, now: Instant) {
-        let thread = &pending.native.thread_id;
-        if !thread.is_empty() && *thread == pending.toast.conversation_id {
-            let posted = self.posted.entry(thread.clone()).or_insert(Posted {
+    pub fn hold(&mut self, pending: Pending, now: Instant) {
+        self.held.push((now, pending));
+    }
+
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Every held notification once the user is known; otherwise those held past
+    /// [`PROMPT_WAIT`] go to the app.
+    pub fn release(&mut self, user_known: bool, now: Instant) -> Released {
+        let mut released = Released::default();
+        for (held_at, pending) in std::mem::take(&mut self.held) {
+            if user_known {
+                released.ready.push(pending);
+            } else if now.saturating_duration_since(held_at) >= PROMPT_WAIT {
+                released.in_app.push(pending);
+            } else {
+                self.held.push((held_at, pending));
+            }
+        }
+        released
+    }
+
+    /// Posted, until the notification center takes or refuses it. Returns the post number that
+    /// comes back with the answer.
+    pub fn send(&mut self, pending: Pending, now: Instant) -> u64 {
+        let thread = thread_id(&pending.toast);
+        if !thread.is_empty() && thread == pending.toast.conversation_id {
+            let posted = self.posted.entry(thread).or_insert(Posted {
                 at: now,
                 seen_unread: false,
             });
             posted.at = now;
-            posted.seen_unread |= unread;
+            posted.seen_unread |= pending.seen_unread;
         }
-        self.in_flight
-            .insert(pending.native.identifier.clone(), pending);
+        self.last_post += 1;
+        self.in_flight.insert(self.last_post, pending);
+        self.last_post
     }
 
-    pub fn delivered(&mut self, identifier: &str) {
-        self.in_flight.remove(identifier);
+    pub fn in_flight(&self, post: u64) -> Option<&Pending> {
+        self.in_flight.get(&post)
+    }
+
+    /// Taken by the notification center, or dropped before it was handed over.
+    pub fn delivered(&mut self, post: u64) -> Option<Pending> {
+        self.in_flight.remove(&post)
     }
 
     /// A notification the center refused, for the in-app toast. `not_allowed`: notifications
     /// are off for the app.
-    pub fn refused(&mut self, identifier: &str, not_allowed: bool) -> Option<Pending> {
+    pub fn refused(&mut self, post: u64, not_allowed: bool) -> Option<Pending> {
         if not_allowed {
             self.access = NativeAccess::Denied;
         }
-        self.in_flight.remove(identifier)
+        self.in_flight.remove(&post)
+    }
+
+    /// Keeps track of which waiting, held and in-flight conversations showed as unread, for
+    /// [`read_since_arrival`].
+    pub fn observe_unread(&mut self, unread: &HashSet<&str>) {
+        let pending = self
+            .waiting
+            .iter_mut()
+            .chain(self.held.iter_mut().map(|(_, pending)| pending))
+            .chain(self.in_flight.values_mut());
+        for pending in pending {
+            pending.seen_unread |= unread.contains(pending.toast.conversation_id.as_str());
+        }
     }
 
     /// The permission as the notification center reports it, from the prompt or its settings.
@@ -305,11 +415,14 @@ impl NativeGate {
         std::mem::take(&mut self.waiting)
     }
 
-    /// The chat was opened or marked read here: its waiting messages are not shown any more.
+    /// The chat was opened or marked read here: its waiting and held messages are not shown any
+    /// more.
     pub fn forget_conversation(&mut self, conversation_id: &str) {
-        self.waiting.retain(|pending| {
+        let keep = |pending: &Pending| {
             pending.toast.agent.is_some() || pending.toast.conversation_id != conversation_id
-        });
+        };
+        self.waiting.retain(keep);
+        self.held.retain(|(_, pending)| keep(pending));
     }
 
     /// Chats read since their notification, here or on another device. A chat counts once it
@@ -346,7 +459,6 @@ impl NativeGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::native::native_notification;
     use crate::notify::native::tests::{group, session, toast};
     use crate::notify::rules::ChatKind;
 
@@ -355,13 +467,7 @@ mod tests {
     fn pending(conversation_id: &str, alert: Alert) -> Pending {
         let mut toast = toast(group(), "Build is green");
         toast.conversation_id = conversation_id.into();
-        let native = native_notification(&toast, true, alert.plays(), 1, &session());
-        Pending {
-            toast,
-            native,
-            alert,
-            arrived: Utc::now(),
-        }
+        Pending::new(toast, alert, Utc::now(), 1, false)
     }
 
     fn conversations(pending: &[Pending]) -> Vec<&str> {
@@ -438,13 +544,11 @@ mod tests {
 
         let mut gate = NativeGate::new(true);
         gate.answered(NativeAccess::Allowed, NATIVE, start);
-        let sent = pending("b", Alert::Urgent);
-        let identifier = sent.native.identifier.clone();
-        gate.send(sent, true, start);
-        let back = gate.refused(&identifier, true).unwrap();
+        let post = gate.send(pending("b", Alert::Urgent), start);
+        let back = gate.refused(post, true).unwrap();
         assert_eq!(back.alert, Alert::Urgent);
         assert_eq!(gate.route(NATIVE, start), Route::InApp);
-        assert!(gate.refused(&identifier, true).is_none());
+        assert!(gate.refused(post, true).is_none());
     }
 
     #[test]
@@ -464,7 +568,7 @@ mod tests {
         let mut gate = NativeGate::new(true);
         gate.answered(NativeAccess::Allowed, NATIVE, start);
         // Posted before the sidebar loaded the new message: not unread yet.
-        gate.send(pending("a", Alert::Sound), false, start);
+        gate.send(pending("a", Alert::Sound), start);
         let second = Duration::from_secs(1);
         assert!(gate.read_since(&HashSet::new(), start + second).is_empty());
         assert!(
@@ -479,7 +583,7 @@ mod tests {
     fn a_chat_that_never_shows_unread_keeps_its_entry() {
         let start = Instant::now();
         let mut gate = NativeGate::new(true);
-        gate.send(pending("a", Alert::Sound), false, start);
+        gate.send(pending("a", Alert::Sound), start);
         assert!(
             gate.read_since(&HashSet::new(), start + UNREAD_GRACE)
                 .is_empty()
@@ -492,8 +596,16 @@ mod tests {
         let start = Instant::now();
         let mut gate = NativeGate::new(true);
         let mut agent = pending("a", Alert::Silent);
-        agent.native.thread_id = AGENT_THREAD.into();
-        gate.send(agent, true, start);
+        agent.toast.agent = Some(crate::notify::stack::AgentToast {
+            kind: crate::notify::stack::AgentToastKind::Proposal {
+                proposal_id: "p1".into(),
+            },
+            header: String::new(),
+            title: String::new(),
+            body: String::new(),
+        });
+        agent.seen_unread = true;
+        gate.send(agent, start);
         assert!(!gate.has_posted());
     }
 
@@ -603,6 +715,146 @@ mod tests {
         assert_eq!(
             native_act("default", None, "garbage", AGENT_THREAD, &session()),
             NativeAct::Raise
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_still_undetermined_after_the_wait_sends_them_to_the_app() {
+        let start = Instant::now();
+        let mut gate = NativeGate::new(true);
+        gate.route(NATIVE, start);
+        gate.wait(pending("a", Alert::Sound));
+        let early = gate.answered(NativeAccess::NotDetermined, NATIVE, start);
+        assert!(early.post.is_empty() && early.in_app.is_empty());
+        assert_eq!(gate.waiting().len(), 1, "still waiting for the answer");
+        let late = gate.answered(NativeAccess::NotDetermined, NATIVE, start + PROMPT_WAIT);
+        assert!(late.post.is_empty());
+        assert_eq!(conversations(&late.in_app), ["a"]);
+        assert!(gate.waiting().is_empty());
+        assert_eq!(gate.status(NATIVE), NativeStatus::AwaitingAnswer);
+    }
+
+    #[test]
+    fn notifications_wait_for_the_user_and_go_to_the_app_if_it_stays_unknown() {
+        let start = Instant::now();
+        let mut gate = NativeGate::new(true);
+        gate.hold(pending("a", Alert::Sound), start);
+        assert!(gate.release(false, start).ready.is_empty());
+        let released = gate.release(true, start);
+        assert_eq!(conversations(&released.ready), ["a"]);
+        assert!(!gate.has_held());
+
+        gate.hold(pending("b", Alert::Sound), start);
+        gate.hold(pending("c", Alert::Sound), start + PROMPT_WAIT / 2);
+        let released = gate.release(false, start + PROMPT_WAIT);
+        assert!(released.ready.is_empty());
+        assert_eq!(conversations(&released.in_app), ["b"]);
+        gate.forget_conversation("c");
+        assert!(!gate.has_held());
+    }
+
+    #[test]
+    fn reminders_with_one_identifier_are_tracked_per_post() {
+        let start = Instant::now();
+        let mut gate = NativeGate::new(true);
+        let mut urgent = pending("a", Alert::Urgent);
+        urgent.toast.urgent = true;
+        let first = gate.send(urgent.clone(), start);
+        let reminder = gate.send(urgent, start);
+        assert_ne!(first, reminder);
+        assert!(gate.delivered(first).is_some());
+        assert!(
+            gate.refused(reminder, false).is_some(),
+            "a refused reminder still shows in the app"
+        );
+    }
+
+    #[test]
+    fn the_entry_is_built_with_the_preview_setting_of_the_moment_it_is_posted() {
+        let mut waited = pending("a", Alert::Sound);
+        waited.toast.preview = crate::notify::rules::Preview::Text("secret plan".into());
+        assert!(
+            waited
+                .notification(true, &session())
+                .body
+                .contains("secret plan")
+        );
+        let hidden = waited.notification(false, &session());
+        assert!(!hidden.body.contains("secret plan"));
+        assert_eq!(
+            hidden.identifier,
+            waited.notification(true, &session()).identifier,
+            "the same serial keeps the identifier"
+        );
+    }
+
+    #[test]
+    fn a_chat_or_channel_read_since_the_message_arrived_is_left_out() {
+        let arrived = Utc::now();
+        let mut channel = pending("19:channel", Alert::Sound);
+        channel.arrived = arrived;
+        let none = HashSet::new();
+        assert!(
+            !read_since_arrival(&channel, &none, None),
+            "never seen unread"
+        );
+        let mut gate = NativeGate::new(true);
+        gate.wait(channel);
+        gate.observe_unread(&HashSet::from(["19:channel"]));
+        let channel = gate.waiting()[0].clone();
+        assert!(!read_since_arrival(
+            &channel,
+            &HashSet::from(["19:channel"]),
+            None
+        ));
+        assert!(
+            read_since_arrival(&channel, &none, None),
+            "read on another device"
+        );
+
+        let mut chat = pending("19:chat", Alert::Sound);
+        chat.arrived = arrived;
+        let before = arrived - chrono::Duration::seconds(5);
+        let after = arrived + chrono::Duration::seconds(5);
+        assert!(!read_since_arrival(&chat, &none, Some(before)));
+        assert!(read_since_arrival(&chat, &none, Some(after)));
+        assert!(!read_since_arrival(
+            &chat,
+            &HashSet::from(["19:chat"]),
+            Some(after)
+        ));
+    }
+
+    #[test]
+    fn the_same_user_s_entries_match_for_removal_after_a_restart_but_replies_stay_strict() {
+        let before = NativeSession {
+            tenant_id: String::new(),
+            user_id: "u-dana".into(),
+        };
+        let after_restart = NativeSession {
+            tenant_id: "tenant-a".into(),
+            user_id: "u-dana".into(),
+        };
+        let someone_else = NativeSession {
+            tenant_id: "tenant-a".into(),
+            user_id: "u-priya".into(),
+        };
+        assert_eq!(before.removal_key(), after_restart.removal_key());
+        assert_ne!(after_restart.removal_key(), someone_else.removal_key());
+        let target = toast(ChatKind::Direct, "Hi");
+        let posted = Pending::new(target, Alert::Sound, Utc::now(), 1, false)
+            .notification(true, &before)
+            .target
+            .encode();
+        assert_eq!(
+            native_act(
+                "inline-reply",
+                Some("ok"),
+                &posted,
+                "19:chat",
+                &after_restart
+            ),
+            NativeAct::Ignore
         );
     }
 }

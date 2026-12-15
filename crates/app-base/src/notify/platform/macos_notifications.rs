@@ -33,7 +33,7 @@ use objc2_user_notifications::{
 pub const MAC_OPEN_ACTION: &str = "default";
 /// The `userInfo` key whose string value comes back with every response.
 pub const MAC_TARGET_KEY: &str = "target";
-/// The `userInfo` key naming the session that posted, so removing entries leaves another
+/// The `userInfo` key naming the user who posted, so removing entries leaves another
 /// account's.
 pub const MAC_SESSION_KEY: &str = "session";
 
@@ -64,8 +64,11 @@ pub struct MacNotification {
     pub sound: bool,
     /// Sent back as the response's `target`.
     pub target: String,
-    /// The posting session, matched by [`MacNotifications::remove_threads`].
+    /// The posting user, matched by [`MacNotifications::remove_threads`].
     pub session: String,
+    /// The app's own number for this post, sent back with [`MacEvent::Posted`] or
+    /// [`MacEvent::Refused`]. Two posts may share an identifier, one replacing the other.
+    pub post: u64,
     /// An image file shown beside the text. The notification center moves it into its own
     /// store, so every notification needs its own file.
     pub attachment: Option<PathBuf>,
@@ -82,13 +85,10 @@ pub enum MacAccess {
 pub enum MacEvent {
     /// The permission, as read from the settings or answered in the prompt.
     Access(MacAccess),
-    /// The notification center took the notification.
-    Posted { identifier: String },
+    /// The notification center took the post.
+    Posted { post: u64 },
     /// The notification center refused it. `not_allowed`: notifications are off for the app.
-    Refused {
-        identifier: String,
-        not_allowed: bool,
-    },
+    Refused { post: u64, not_allowed: bool },
     /// A click on a notification ([`MAC_OPEN_ACTION`]) or on one of its actions.
     Response {
         action: String,
@@ -238,13 +238,11 @@ impl MacNotifications {
             &content,
             None,
         );
-        let (events, identifier) = (self.events.clone(), notification.identifier);
+        let (events, post) = (self.events.clone(), notification.post);
         let completion = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: when not null, `error` is a valid `NSError` for the call.
             let event = match unsafe { error.as_ref() } {
-                None => MacEvent::Posted {
-                    identifier: identifier.clone(),
-                },
+                None => MacEvent::Posted { post },
                 Some(error) => {
                     let not_allowed = error.code() == UNErrorCode::NotificationsNotAllowed.0;
                     log::warn!(
@@ -252,10 +250,7 @@ impl MacNotifications {
                         error.code(),
                         error.localizedDescription()
                     );
-                    MacEvent::Refused {
-                        identifier: identifier.clone(),
-                        not_allowed,
-                    }
+                    MacEvent::Refused { post, not_allowed }
                 }
             };
             push(&events, event);
@@ -264,9 +259,9 @@ impl MacNotifications {
             .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
     }
 
-    /// Takes the delivered notifications of these threads that `session` posted out of
+    /// Takes the delivered notifications of these threads that `user` posted out of
     /// Notification Center.
-    pub fn remove_threads(&self, session: String, thread_ids: Vec<String>) {
+    pub fn remove_threads(&self, user: String, thread_ids: Vec<String>) {
         if thread_ids.is_empty() {
             return;
         }
@@ -283,7 +278,7 @@ impl MacNotifications {
                         .threadIdentifier()
                         .to_string();
                     thread_ids.contains(&thread)
-                        && info_string(notification, MAC_SESSION_KEY) == session
+                        && info_string(notification, MAC_SESSION_KEY) == user
                 })
                 .map(|notification| notification.request().identifier())
                 .collect();

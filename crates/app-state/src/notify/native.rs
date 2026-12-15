@@ -138,9 +138,12 @@ impl NativeSession {
         !self.user_id.is_empty()
     }
 
-    /// Marks this session's entries in Notification Center, so removing them leaves the others.
-    pub fn key(&self) -> String {
-        format!("{}/{}", self.tenant_id, self.user_id)
+    /// Marks this session's entries in Notification Center, so removing a read chat's entries
+    /// leaves another account's. The user id alone: the engine stores the tenant id only once a
+    /// feature needs it, so the same user's entries from an earlier run must match without it.
+    /// Responses still need both ids to match (`native_gate::native_act`).
+    pub fn removal_key(&self) -> &str {
+        &self.user_id
     }
 }
 
@@ -262,7 +265,7 @@ pub fn native_notification(
 pub const AGENT_THREAD: &str = "teams.agents";
 pub const STATUS_THREAD: &str = "teams.status";
 
-fn thread_id(toast: &ToastModel) -> String {
+pub fn thread_id(toast: &ToastModel) -> String {
     if toast.agent.is_some() {
         AGENT_THREAD.to_owned()
     } else if toast.status_change {

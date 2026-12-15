@@ -531,7 +531,7 @@ impl NotificationCenter {
             self.stack.remove_conversation(&conversation_id);
             self.urgent_repeats.stop_conversation(&conversation_id);
             #[cfg(target_os = "macos")]
-            self.withdraw_native(vec![conversation_id]);
+            self.withdraw_native(vec![conversation_id], cx);
         }
         self.refresh_badge(cx);
     }
@@ -1874,7 +1874,7 @@ impl NotificationCenter {
             self.desktop_withdraw.extend(withdraw);
         }
         #[cfg(target_os = "macos")]
-        self.withdraw_read_native(&still_unread);
+        self.withdraw_read_native(&still_unread, cx);
         let badge = badge_for(count);
         let mention_dot = !self.unread_mentions.is_empty();
         if badge == self.shown_badge && mention_dot == self.shown_mention_dot {
@@ -1992,7 +1992,7 @@ impl NotificationCenter {
     fn mark_conversation_read(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
         self.unread_mentions.remove(conversation_id);
         #[cfg(target_os = "macos")]
-        self.withdraw_native(vec![conversation_id.to_owned()]);
+        self.withdraw_native(vec![conversation_id.to_owned()], cx);
         let conversation_id = conversation_id.to_owned();
         self.app
             .update(cx, |state, cx| state.mark_chat_read(&conversation_id, cx));

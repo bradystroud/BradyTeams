@@ -21,11 +21,11 @@ use crate::app_state::AppState;
 use crate::data::AvatarState;
 use crate::i18n::tr;
 use crate::notify::native::{
-    NativeAccess, NativeCategory, NativeLabels, NativeSession, NativeTarget, PICTURE_FOLDER,
-    category_actions, native_notification,
+    NativeAccess, NativeCategory, NativeLabels, NativeNotification, NativeSession, NativeTarget,
+    PICTURE_FOLDER, category_actions,
 };
 use crate::notify::native_gate::{
-    Alert, NativeAct, NativeGate, NativeStatus, Pending, Route, native_act,
+    Alert, NativeAct, NativeGate, NativeStatus, Pending, Route, native_act, read_since_arrival,
 };
 use crate::notify::platform::{
     MacAccess, MacAction, MacCategory, MacEvent, MacNotification, MacNotifications,
@@ -115,19 +115,23 @@ fn native_access(access: MacAccess) -> NativeAccess {
     }
 }
 
-fn mac_notification(pending: &Pending) -> MacNotification {
-    let native = &pending.native;
+fn mac_notification(
+    native: NativeNotification,
+    post: u64,
+    attachment: Option<PathBuf>,
+) -> MacNotification {
     MacNotification {
-        identifier: native.identifier.clone(),
-        thread_id: native.thread_id.clone(),
-        title: native.title.clone(),
-        subtitle: native.subtitle.clone(),
-        body: native.body.clone(),
         category: native.category.identifier().to_owned(),
-        sound: native.sound,
         target: native.target.encode(),
-        session: native.target.session.key(),
-        attachment: None,
+        session: native.target.session.removal_key().to_owned(),
+        identifier: native.identifier,
+        thread_id: native.thread_id,
+        title: native.title,
+        subtitle: native.subtitle,
+        body: native.body,
+        sound: native.sound,
+        post,
+        attachment,
     }
 }
 
@@ -201,8 +205,7 @@ impl NotificationCenter {
         if self.mac.notifications.is_none() {
             return false;
         }
-        let route = self.mac.gate.route(self.settings.style, Instant::now());
-        if route == Route::InApp {
+        if !self.presents_natively() {
             if self.mac.gate.wants_refresh(self.settings.style) {
                 // Turned back on in System Settings: the next notification goes there again.
                 self.refresh_native_access();
@@ -212,43 +215,44 @@ impl NotificationCenter {
         let Some(toast) = self.stack.remove(id) else {
             return false;
         };
-        let session = self.native_session(cx);
         let serial = self.mac.gate.serial(Utc::now().timestamp_millis());
-        let preview_on = shows_preview(&self.settings);
-        let native = native_notification(&toast, preview_on, alert.plays(), serial, &session);
-        let pending = Pending {
-            toast,
-            native,
-            alert,
-            arrived: Utc::now(),
-        };
-        match route {
+        let unread = unread_conversation_ids(&self.app.read(cx).sidebar)
+            .contains(toast.conversation_id.as_str());
+        let pending = Pending::new(toast, alert, Utc::now(), serial, unread);
+        if self.native_session(cx).is_known() {
+            self.dispatch(pending, cx);
+        } else {
+            // Its entry must name the session, or neither a reply nor a removal could match it.
+            self.mac.gate.hold(pending, Instant::now());
+        }
+        true
+    }
+
+    fn dispatch(&mut self, pending: Pending, cx: &mut Context<Self>) {
+        match self.mac.gate.route(self.settings.style, Instant::now()) {
+            Route::Post => self.post_native(pending, cx),
             Route::Wait { ask } => {
                 if ask && let Some(notifications) = &self.mac.notifications {
                     notifications.request_access();
                 }
                 self.mac.gate.wait(pending);
             }
-            Route::Post | Route::InApp => self.post_native(pending, cx),
+            Route::InApp => self.show_in_app(vec![pending], cx),
         }
-        true
     }
 
     fn post_native(&mut self, pending: Pending, cx: &mut Context<Self>) {
-        let unread = unread_conversation_ids(&self.app.read(cx).sidebar)
-            .contains(pending.toast.conversation_id.as_str());
         let picture = pending
-            .native
+            .toast
             .sender_id
             .as_deref()
             .and_then(|user_id| self.sender_picture(user_id, cx));
-        let notification = mac_notification(&pending);
-        self.mac.gate.send(pending, unread, Instant::now());
+        let post = self.mac.gate.send(pending, Instant::now());
         match picture {
-            None => self.deliver(notification, None),
+            None => self.deliver(post, None, cx),
             Some(Picture::Ready(png)) => {
                 let file = self.picture_file(&png);
-                self.deliver(notification, file);
+                self.deliver(post, file, cx);
             }
             Some(Picture::Convert {
                 user_id,
@@ -260,7 +264,7 @@ impl NotificationCenter {
                         .background_executor()
                         .spawn(async move { picture_png(&bytes) })
                         .await;
-                    this.update(cx, |center, _| {
+                    this.update(cx, |center, cx| {
                         if let Some(png) = &png {
                             center
                                 .mac
@@ -268,7 +272,7 @@ impl NotificationCenter {
                                 .insert(user_id, (fingerprint, png.clone()));
                         }
                         let file = png.and_then(|png| center.picture_file(&png));
-                        center.deliver(notification, file);
+                        center.deliver(post, file, cx);
                     })
                     .ok();
                 })
@@ -277,10 +281,22 @@ impl NotificationCenter {
         }
     }
 
-    fn deliver(&self, mut notification: MacNotification, attachment: Option<PathBuf>) {
-        notification.attachment = attachment;
+    /// Hands post `post` to Notification Center. Its content is built now, with the preview
+    /// setting and session of this moment: it may have waited for the prompt or its picture. A
+    /// chat opened or read in the meantime gets no entry.
+    fn deliver(&mut self, post: u64, attachment: Option<PathBuf>, cx: &mut Context<Self>) {
+        let pending = self.mac.gate.in_flight(post).cloned();
+        let Some(pending) = pending.filter(|pending| !self.opened_or_read(pending, cx)) else {
+            self.mac.gate.delivered(post);
+            if let Some(file) = attachment {
+                let _ = std::fs::remove_file(file);
+            }
+            return;
+        };
+        let session = self.native_session(cx);
+        let native = pending.notification(shows_preview(&self.settings), &session);
         if let Some(notifications) = &self.mac.notifications {
-            notifications.post(notification);
+            notifications.post(mac_notification(native, post, attachment));
         }
     }
 
@@ -320,27 +336,35 @@ impl NotificationCenter {
         }
     }
 
-    /// Takes the chats' entries out of Notification Center, and their messages still waiting for
-    /// the permission prompt.
-    pub(super) fn withdraw_native(&mut self, conversation_ids: Vec<String>) {
+    /// Takes the chats' entries out of Notification Center, this run's and earlier runs' of the
+    /// same user, and drops their messages still waiting to be posted.
+    pub(super) fn withdraw_native(&mut self, conversation_ids: Vec<String>, cx: &App) {
         for conversation_id in &conversation_ids {
             self.mac.gate.forget_conversation(conversation_id);
         }
-        if let Some(notifications) = &self.mac.notifications {
-            notifications.remove_threads(self.mac.session.key(), conversation_ids);
-        }
+        self.remove_threads(conversation_ids, cx);
     }
 
     /// Chats read since their notification, here or on another device.
-    pub(super) fn withdraw_read_native(&mut self, still_unread: &HashSet<&str>) {
+    pub(super) fn withdraw_read_native(&mut self, still_unread: &HashSet<&str>, cx: &App) {
+        self.mac.gate.observe_unread(still_unread);
         if !self.mac.gate.has_posted() {
             return;
         }
         let read = self.mac.gate.read_since(still_unread, Instant::now());
-        if !read.is_empty()
-            && let Some(notifications) = &self.mac.notifications
-        {
-            notifications.remove_threads(self.mac.session.key(), read);
+        self.remove_threads(read, cx);
+    }
+
+    fn remove_threads(&mut self, conversation_ids: Vec<String>, cx: &App) {
+        if conversation_ids.is_empty() {
+            return;
+        }
+        let session = self.native_session(cx);
+        if !session.is_known() {
+            return;
+        }
+        if let Some(notifications) = &self.mac.notifications {
+            notifications.remove_threads(session.removal_key().to_owned(), conversation_ids);
         }
     }
 
@@ -350,6 +374,17 @@ impl NotificationCenter {
         }
         self.watch_preview_setting();
         self.watch_activation(cx);
+        if self.mac.gate.has_held() {
+            let known = self.native_session(cx).is_known();
+            let released = self.mac.gate.release(known, Instant::now());
+            for pending in released.ready {
+                self.dispatch(pending, cx);
+            }
+            if !released.in_app.is_empty() {
+                log::info!("macOS notifications: signed-in user still unknown, in-app toasts");
+                self.show_in_app(released.in_app, cx);
+            }
+        }
         let expired = self.mac.gate.expired(Instant::now());
         if !expired.is_empty() {
             log::info!(
@@ -367,12 +402,11 @@ impl NotificationCenter {
         for event in events {
             match event {
                 MacEvent::Access(access) => self.on_native_access(native_access(access), cx),
-                MacEvent::Posted { identifier } => self.mac.gate.delivered(&identifier),
-                MacEvent::Refused {
-                    identifier,
-                    not_allowed,
-                } => {
-                    if let Some(pending) = self.mac.gate.refused(&identifier, not_allowed) {
+                MacEvent::Posted { post } => {
+                    self.mac.gate.delivered(post);
+                }
+                MacEvent::Refused { post, not_allowed } => {
+                    if let Some(pending) = self.mac.gate.refused(post, not_allowed) {
                         self.show_in_app(vec![pending], cx);
                     }
                     if not_allowed {
@@ -450,14 +484,8 @@ impl NotificationCenter {
                 self.mac.gate.status(style)
             );
         }
+        // `deliver` leaves out chats opened or read while the prompt was up.
         for pending in flush.post {
-            // The chat was opened while the prompt was up.
-            if self
-                .environment(&pending.toast.conversation_id, cx)
-                .chat_in_foreground
-            {
-                continue;
-            }
             self.post_native(pending, cx);
         }
         if !flush.in_app.is_empty() {
@@ -477,7 +505,7 @@ impl NotificationCenter {
             .to_string();
         let mut alert = Alert::Silent;
         for pending in pending {
-            if self.read_since_arrival(&pending, cx) {
+            if self.opened_or_read(&pending, cx) {
                 continue;
             }
             alert = alert.max(pending.alert);
@@ -496,8 +524,9 @@ impl NotificationCenter {
         self.sync_windows(cx);
     }
 
-    /// Open in front now, or read here or on another device since the message arrived.
-    fn read_since_arrival(&mut self, pending: &Pending, cx: &mut Context<Self>) -> bool {
+    /// Open in front now, or read here or on another device since the message arrived: chats
+    /// and channels.
+    fn opened_or_read(&mut self, pending: &Pending, cx: &mut Context<Self>) -> bool {
         let conversation_id = &pending.toast.conversation_id;
         if pending.toast.agent.is_some() || conversation_id.is_empty() {
             return false;
@@ -505,18 +534,13 @@ impl NotificationCenter {
         if self.environment(conversation_id, cx).chat_in_foreground {
             return true;
         }
-        self.app
-            .read(cx)
-            .sidebar
+        let sidebar = &self.app.read(cx).sidebar;
+        let chat_read_at = sidebar
             .chats
             .iter()
             .find(|chat| chat.id == *conversation_id)
-            .is_some_and(|chat| {
-                !chat.unread
-                    && chat
-                        .last_read_at
-                        .is_some_and(|read| read >= pending.arrived)
-            })
+            .and_then(|chat| chat.last_read_at);
+        read_since_arrival(pending, &unread_conversation_ids(sidebar), chat_read_at)
     }
 
     fn open_native_target(&mut self, target: NativeTarget, cx: &mut Context<Self>) {
@@ -686,8 +710,10 @@ fn picture_png(bytes: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::{PICTURE_MAX_SIDE, picture_png, write_private_file};
-    use crate::notify::native::{NativeSession, OPEN_ACTION};
+    use super::{PICTURE_MAX_SIDE, mac_notification, picture_png, write_private_file};
+    use crate::notify::native::{
+        NativeCategory, NativeNotification, NativeSession, NativeTarget, OPEN_ACTION,
+    };
     use crate::notify::native_gate::{NativeAct, native_act};
     use crate::notify::platform::MAC_OPEN_ACTION;
 
@@ -745,5 +771,37 @@ mod tests {
             (open.conversation_id.as_str(), open.message_id.as_str()),
             ("19:chat", "m1")
         );
+    }
+
+    /// What `remove_threads` compares: an entry posted before the tenant id was stored still
+    /// matches the same user in a later run, and never another user.
+    #[test]
+    fn a_later_run_of_the_same_user_matches_the_entries_for_removal() {
+        let posted_by = |tenant: &str, user: &str| {
+            let mut target = NativeTarget::conversation("19:chat");
+            target.session = NativeSession {
+                tenant_id: tenant.into(),
+                user_id: user.into(),
+            };
+            let native = NativeNotification {
+                identifier: "19:chat|m1|1".into(),
+                thread_id: "19:chat".into(),
+                title: String::new(),
+                subtitle: String::new(),
+                body: String::new(),
+                category: NativeCategory::Message,
+                sound: false,
+                sender_id: None,
+                target,
+            };
+            mac_notification(native, 1, None).session
+        };
+        let earlier_run = posted_by("", "u-dana");
+        let later_run = NativeSession {
+            tenant_id: "tenant-a".into(),
+            user_id: "u-dana".into(),
+        };
+        assert_eq!(earlier_run, later_run.removal_key());
+        assert_ne!(posted_by("tenant-a", "u-priya"), later_run.removal_key());
     }
 }
