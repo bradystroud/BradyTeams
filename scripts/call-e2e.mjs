@@ -3,6 +3,7 @@
 // An anonymous Teams web guest (own incognito context) joins with a second speech file as its mic,
 // and process loopback records what the app plays. Both directions must show speech with pauses.
 // After audio it runs the video, screen share, mute and rejoin scenarios and judges each from both sides' stats.
+// An app that is already running must have been started with --call-automation, or it ignores the commands.
 // Usage: node scripts/call-e2e.mjs <work dir> [meeting link]
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -421,7 +422,7 @@ const secondTab = process.env.SECOND_GUEST ? new GuestTab(browser) : null;
 try {
   if (!teamsProcessId()) {
     log(`starting the app, waiting ${APP_START_WAIT_MS / 1000}s`);
-    runTeams();
+    runTeams('--call-automation');
     await delay(APP_START_WAIT_MS);
   }
   const link = givenLink ?? createMeeting();

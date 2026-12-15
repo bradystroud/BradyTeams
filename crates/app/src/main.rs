@@ -47,7 +47,8 @@ use store::Store;
 
 use crate::app_state::AppState;
 use crate::call::remote_command::{
-    ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
+    ADMIT_ALL_FLAG, CALL_AUTOMATION_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand,
+    UNMUTE_FLAG,
 };
 use account_session::AccountSession;
 pub use app_base::updater;
@@ -82,6 +83,7 @@ struct Arguments {
     autostart: bool,
     demo_sync: Option<Duration>,
     remote_command: Option<RemoteCommand>,
+    call_automation: bool,
     refused_org: Option<String>,
 }
 
@@ -122,6 +124,7 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
                     .and_then(|value| value.parse().ok())
                     .map(Duration::from_secs_f32)
             }
+            CALL_AUTOMATION_FLAG => arguments.call_automation = true,
             JOIN_FLAG => arguments.remote_command = input.next().map(RemoteCommand::Join),
             HANG_UP_FLAG => arguments.remote_command = Some(RemoteCommand::HangUp),
             ADMIT_ALL_FLAG => arguments.remote_command = Some(RemoteCommand::AdmitAll),
@@ -210,6 +213,9 @@ fn main() {
         && std::env::var_os(updater::RELAUNCH_ENV).is_none()
         && !single_instance::is_running(&store::account::process().scoped(SINGLE_INSTANCE_NAME)))
     .then(|| store::account::process().move_legacy_folders());
+    if arguments.call_automation {
+        call::remote_command::allow_call_automation();
+    }
     session::ensure_crypto_provider();
     app_base::version::set_build_version(VERSION_MARKER.trim_start_matches("teams-build:"));
     if let Some(key) = option_env!("TEAMS_RELEASE_PUBLIC_KEY").filter(|key| !key.is_empty()) {

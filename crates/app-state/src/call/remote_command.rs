@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use calling::{CallCommand, DeviceChoice, MuteCommand, ShareKind};
 use gpui_kit::*;
 use serde_json::json;
@@ -22,6 +24,15 @@ const ECHO_COMMAND: &str = "echo";
 const HOLD_COMMAND: &str = "hold";
 const RESUME_COMMAND: &str = "resume";
 const DEFAULT_DEVICE: &str = "default";
+
+/// Start flag of the running instance that lets forwarded commands drive a call.
+pub const CALL_AUTOMATION_FLAG: &str = "--call-automation";
+
+static CALL_AUTOMATION: AtomicBool = AtomicBool::new(false);
+
+pub fn allow_call_automation() {
+    CALL_AUTOMATION.store(true, Ordering::Release);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteCommand {
@@ -86,14 +97,36 @@ impl RemoteCommand {
         let link = text.strip_prefix(JOIN_COMMAND)?.trim();
         (!link.is_empty()).then(|| RemoteCommand::Join(link.to_owned()))
     }
+
+    /// Whether the command only opens the pre-join screen or stops sending. The single-instance
+    /// channel cannot tell who connected, so anything that sends the microphone, the camera or
+    /// the screen, lets people in or writes a file needs `CALL_AUTOMATION_FLAG`.
+    fn runs_without_automation(&self) -> bool {
+        matches!(
+            self,
+            RemoteCommand::Join(_)
+                | RemoteCommand::HangUp
+                | RemoteCommand::Mute
+                | RemoteCommand::Camera(false)
+                | RemoteCommand::StopShare
+        )
+    }
 }
 
 impl AppState {
     /// Commands a second `teams` process forwards, used by the call end-to-end test.
     pub fn run_remote_command(&mut self, text: &str, cx: &mut Context<Self>) {
-        match RemoteCommand::decode(text) {
+        let automation = CALL_AUTOMATION.load(Ordering::Acquire);
+        let command = RemoteCommand::decode(text)
+            .filter(|command| automation || command.runs_without_automation());
+        match command {
             Some(RemoteCommand::Join(link)) => {
-                self.join_link(&link, JoinMode::Direct, cx);
+                let mode = if automation {
+                    JoinMode::Direct
+                } else {
+                    JoinMode::Prejoin
+                };
+                self.join_link(&link, mode, cx);
             }
             Some(RemoteCommand::HangUp) => self.leave_call(cx),
             Some(RemoteCommand::AdmitAll) => self.admit_all_call_guests(cx),
@@ -214,5 +247,32 @@ mod tests {
         }
         assert_eq!(RemoteCommand::decode("join  "), None);
         assert_eq!(RemoteCommand::decode("reboot"), None);
+    }
+
+    #[test]
+    fn only_commands_that_stop_sending_run_without_automation() {
+        for command in [
+            RemoteCommand::Join("https://teams.microsoft.com/l/meetup-join/x".to_owned()),
+            RemoteCommand::HangUp,
+            RemoteCommand::Mute,
+            RemoteCommand::Camera(false),
+            RemoteCommand::StopShare,
+        ] {
+            assert!(command.runs_without_automation(), "{command:?}");
+        }
+        for command in [
+            RemoteCommand::AdmitAll,
+            RemoteCommand::Unmute,
+            RemoteCommand::Camera(true),
+            RemoteCommand::RefreshShareSources,
+            RemoteCommand::ShareScreen,
+            RemoteCommand::Stats("/tmp/stats.json".to_owned()),
+            RemoteCommand::Input("cable output".to_owned()),
+            RemoteCommand::EchoCall,
+            RemoteCommand::Hold(true),
+            RemoteCommand::Hold(false),
+        ] {
+            assert!(!command.runs_without_automation(), "{command:?}");
+        }
     }
 }

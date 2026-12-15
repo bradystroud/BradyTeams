@@ -163,7 +163,9 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
+    use std::fs::Permissions;
     use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -171,6 +173,10 @@ mod platform {
     use super::{received, user_name};
 
     const READ_TIMEOUT: Duration = Duration::from_secs(1);
+    /// A forwarded command is a short word or a meeting link.
+    const MESSAGE_LIMIT: u64 = 8 * 1024;
+    /// The temp folder can be shared between users, so the socket itself is owner-only.
+    const SOCKET_MODE: u32 = 0o600;
 
     pub(super) fn socket_path(name: &str) -> PathBuf {
         let directory = std::env::var_os("XDG_RUNTIME_DIR")
@@ -200,16 +206,18 @@ mod platform {
     }
 
     pub fn try_become_primary(name: &str) -> bool {
-        let listener = match bind(&socket_path(name)) {
+        let path = socket_path(name);
+        let listener = match bind(&path) {
             Bound::Listening(listener) => listener,
             Bound::Taken => return false,
             Bound::Unavailable => return true,
         };
+        let _ = std::fs::set_permissions(&path, Permissions::from_mode(SOCKET_MODE));
         std::thread::spawn(move || {
-            for mut connection in listener.incoming().flatten() {
+            for connection in listener.incoming().flatten() {
                 let _ = connection.set_read_timeout(Some(READ_TIMEOUT));
                 let mut message = Vec::new();
-                let _ = connection.read_to_end(&mut message);
+                let _ = connection.take(MESSAGE_LIMIT).read_to_end(&mut message);
                 received(&message);
             }
         });
