@@ -512,6 +512,10 @@ fn font_sizes_map_to_small_large_and_pixels() {
         vec![Span::Sized(FontSize::Pixels(12), vec![text("t")])]
     );
     assert_eq!(
+        sized("60000px"),
+        vec![Span::Sized(FontSize::Pixels(96), vec![text("t")])]
+    );
+    assert_eq!(
         sized("0"),
         vec![Span::Sized(FontSize::Hidden, vec![text("t")])]
     );

@@ -602,6 +602,10 @@ fn is_bold_weight(value: &str) -> bool {
     value.eq_ignore_ascii_case("bold") || value.parse::<u16>().is_ok_and(|weight| weight >= 600)
 }
 
+/// The largest size a message may ask for. A glyph is rasterized at its full size, so an
+/// unbounded value from a sender costs memory by the square of it.
+const MAX_FONT_PIXELS: u16 = 96;
+
 fn parse_font_size(value: &str) -> Option<FontSize> {
     let value = value.trim().to_ascii_lowercase();
     match value.as_str() {
@@ -618,7 +622,7 @@ fn parse_font_size(value: &str) -> Option<FontSize> {
                 Some(FontSize::Hidden)
             } else {
                 Some(FontSize::Pixels(
-                    pixels.round().min(f32::from(u16::MAX)) as u16
+                    pixels.round().min(f32::from(MAX_FONT_PIXELS)) as u16,
                 ))
             }
         }
