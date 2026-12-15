@@ -41,6 +41,11 @@ pub(crate) fn generation_in(data_dir: &Path) -> u64 {
     }
 }
 
+/// Moves the account past `retired`, whose stores are then never opened again.
+pub(crate) fn retire(data_dir: &Path, retired: u64) -> std::io::Result<()> {
+    write_generation(data_dir, retired.wrapping_add(1))
+}
+
 /// Written whole or not at all: a half-written file would read as damaged.
 fn write_generation(data_dir: &Path, generation: u64) -> std::io::Result<()> {
     let partial = data_dir.join(format!("{GENERATION_FILE}.partial"));
@@ -104,6 +109,16 @@ mod tests {
         assert_eq!(unique.len(), ids.len());
         assert_eq!(store_id(&first, TeamsContext::Work, 0), ids[0]);
         assert_eq!(store_id(&first, TeamsContext::Personal, 0), ids[1]);
+    }
+
+    #[test]
+    fn retiring_a_generation_moves_the_account_past_it() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(generation_in(folder.path()), 0);
+        retire(folder.path(), 0).unwrap();
+        assert_eq!(generation_in(folder.path()), 1);
+        retire(folder.path(), 1).unwrap();
+        assert_eq!(generation_in(folder.path()), 2);
     }
 
     #[test]
