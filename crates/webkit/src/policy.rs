@@ -85,8 +85,9 @@ pub(crate) enum Navigation {
 }
 
 /// A navigation of the view or one of its frames. Federated sign-in may pass through any HTTPS
-/// identity provider in the same window, so HTTPS stays allowed; a link the user clicks to a
-/// host outside Microsoft opens in the default browser instead. Files and app schemes never load.
+/// identity provider in the same window, so HTTPS stays allowed; a link click to a host outside
+/// Microsoft opens in the default browser instead. WebKit reports a page's scripted `click()` as
+/// a link click too, so [`ExternalOpens`] limits them. Files and app schemes never load.
 pub(crate) fn navigation(
     url: &str,
     main_frame: bool,
