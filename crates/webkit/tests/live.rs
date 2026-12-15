@@ -470,9 +470,9 @@ mod macos {
         before: Vec<u32>,
         show_window: bool,
     ) {
-        transport.check().await.expect("host starts");
-        // The page parks only at the end.
+        // The page parks only at the end. Asked before the host runs, it waits for it.
         transport.hold(App::Teams, true);
+        transport.check().await.expect("host starts");
         let (tab, events) = open(&transport, true).await;
         let mut events = events.expect("events");
         let started = Instant::now();
@@ -483,6 +483,10 @@ mod macos {
             started.elapsed()
         );
         println!("an evaluation before the first page waits for it: ok");
+        wait_for_load(&tab).await;
+        tokio::time::sleep(PARK_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(evaluate(&tab, "location.pathname").await, json!("/app"));
+        println!("a hold asked for before the host ran keeps the page from parking: ok");
 
         call(&tab, "Page.enable", json!({})).await;
         call(&tab, "Runtime.enable", json!({})).await;

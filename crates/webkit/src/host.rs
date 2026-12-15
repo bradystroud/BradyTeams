@@ -85,6 +85,8 @@ pub struct HostConfig {
 pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
     let (state, receiver) = watch::channel(HostState::default());
     let pages = config.pages.clone();
+    // Posted before any request of the transport, so each of them finds the queue.
+    DispatchQueue::main().exec_async(|| EARLY.with(|early| *early.borrow_mut() = Some(Vec::new())));
     let saver = VaultSaver::spawn(config.vault.clone(), config.log);
     let host_saver = saver.clone();
     std::thread::Builder::new()
@@ -104,6 +106,15 @@ pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
 /// Closes every view and window, so the data store is no longer in use, and waits for the last
 /// cookies to reach the keychain. Main thread only.
 pub fn shut_down() {
+    for request in EARLY
+        .with(|early| early.borrow_mut().take())
+        .into_iter()
+        .flatten()
+    {
+        if let UiRequest::Call { command, .. } = request {
+            command.respond(Err(Error::NoAppTab));
+        }
+    }
     let Some(host) = HOST.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
@@ -144,6 +155,10 @@ pub fn shut_down() {
 
 thread_local! {
     static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+    /// Requests that came before the saved cookies were back in the store, run in order then:
+    /// a page loaded earlier would go without them. `None` once they ran, or after
+    /// [`shut_down`].
+    static EARLY: RefCell<Option<Vec<UiRequest>>> = const { RefCell::new(None) };
 }
 
 fn host() -> Option<Rc<Host>> {
@@ -223,6 +238,10 @@ fn launch(
         state.send_modify(|state| state.failure = Some("not on the main thread".into()));
         return;
     };
+    if EARLY.with(|early| early.borrow().is_none()) {
+        // Shut down while the keychain was read.
+        return;
+    }
     let store_id = crate::store::ns_uuid(&config.data_store);
     let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&store_id, mtm) };
     let delegate = Delegate::new(mtm);
@@ -393,6 +412,15 @@ fn unix_now() -> f64 {
 }
 
 fn handle(request: UiRequest) {
+    let Some(request) = EARLY.with(|early| match early.borrow_mut().as_mut() {
+        Some(queue) => {
+            queue.push(request);
+            None
+        }
+        None => Some(request),
+    }) else {
+        return;
+    };
     let Some(host) = host() else {
         if let UiRequest::Call { command, .. } = request {
             command.respond(Err(Error::Cdp("the web view host is not running".into())));
@@ -1140,6 +1168,15 @@ impl Host {
             state.ready = true;
             state.failure = None;
         });
+        for request in EARLY
+            .with(|early| early.borrow_mut().take())
+            .into_iter()
+            .flatten()
+        {
+            if !matches!(&request, UiRequest::Call { command, .. } if command.is_closed()) {
+                handle(request);
+            }
+        }
     }
 
     /// Something in the store changed: a response or the page set a cookie, or the host did.
