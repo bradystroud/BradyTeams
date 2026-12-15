@@ -395,7 +395,8 @@ async fn supervise(
         refused_org,
         events.clone(),
     ));
-    tokio::spawn(msal_key_loop(home.clone()));
+    let usable = Arc::new(Notify::new());
+    tokio::spawn(msal_key_loop(home.clone(), usable.clone()));
     // Calls stay on the home tenant's registration, like rings for the home org while a guest org is open.
     // Chat files of a guest org go to the home OneDrive: the guest tenant has none.
     let (session, home_drive) = match &guest_tenant {
@@ -461,21 +462,53 @@ async fn supervise(
         live_refused,
         live,
         first_read_started,
+        usable,
     )
     .await;
 }
 
-/// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
-/// token cache. WebView2 drops session cookies with the process just like Chromium does. One
-/// success is enough: the expiry is renewed on the next start, and repeated CDP calls would wake a
-/// parked WebView2.
-async fn msal_key_loop(session: Session) {
+/// When the session becomes usable: at the first sync that works, and at the first after a sync
+/// that asked for a sign-in. A reconnect after a network failure is not one.
+#[derive(Debug, Default)]
+struct Usable {
+    online: bool,
+}
+
+impl Usable {
+    /// The state a sync reported; true when the session has just become usable.
+    fn note(&mut self, state: &ConnectionState) -> bool {
+        match state {
+            ConnectionState::Online => !std::mem::replace(&mut self.online, true),
+            ConnectionState::LoginRequired => {
+                self.online = false;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Gives the MSAL cache key an expiry each time the session becomes usable ([`Usable`]), so the
+/// next start can read the token cache. WebView2 drops session cookies with the process just
+/// like Chromium does. One pass per start is not enough: a sign-in can move the page to another
+/// origin, the MCAS proxy's, where MSAL seals the cache with a new key. There are no passes in
+/// between, as each pass's CDP calls would wake a parked WebView2.
+async fn msal_key_loop(session: Session, usable: Arc<Notify>) {
     if !session.can_persist_msal_key() {
         return;
     }
-    let mut wait = Duration::from_secs(5);
+    loop {
+        usable.notified().await;
+        persist_msal_key(&session).await;
+    }
+}
+
+/// Tries until the key cookie is written.
+async fn persist_msal_key(session: &Session) {
+    let mut wait = Duration::ZERO;
     loop {
         tokio::time::sleep(wait).await;
+        wait = (wait * 2).clamp(Duration::from_secs(5), Duration::from_secs(300));
         let outcome =
             tokio::time::timeout(Duration::from_secs(10), session.persist_msal_key()).await;
         match outcome {
@@ -483,17 +516,11 @@ async fn msal_key_loop(session: Session) {
                 crate::diagnostics::record("msal: key cookie persisted");
                 return;
             }
-            Ok(Ok(false)) => {
-                wait = (wait * 2).min(Duration::from_secs(300));
-            }
+            Ok(Ok(false)) => {}
             Ok(Err(error)) => {
                 crate::diagnostics::record(format!("msal: key cookie not persisted: {error}"));
-                wait = (wait * 2).min(Duration::from_secs(300));
             }
-            Err(_) => {
-                crate::diagnostics::record("msal: key cookie persistence timed out");
-                wait = (wait * 2).min(Duration::from_secs(300));
-            }
+            Err(_) => crate::diagnostics::record("msal: key cookie persistence timed out"),
         }
     }
 }
@@ -651,7 +678,8 @@ impl SyncClock {
     }
 }
 
-/// `open_guest` is the open guest org's tenant id with the home session.
+/// `open_guest` is the open guest org's tenant id with the home session. `usable` is told each
+/// time the session becomes usable ([`Usable`]).
 async fn refresh_loop(
     engine: Arc<Engine>,
     refusal: RefusalOnce,
@@ -661,11 +689,13 @@ async fn refresh_loop(
     live_refused: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     first_read_started: Arc<AtomicBool>,
+    usable: Arc<Notify>,
 ) {
     let mut interval = tokio::time::interval(SYNC_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut forwards_healing = false;
     let mut clock = SyncClock::default();
+    let mut usability = Usable::default();
     loop {
         let resync = tokio::select! {
             _ = interval.tick() => {
@@ -707,9 +737,11 @@ async fn refresh_loop(
                 // Not while live updates are refused: chats can still load on access tokens that
                 // have not expired yet, and calling that online would hide the sign-in the session
                 // needs.
-                let _ = events.send(BackendEvent::Connection(connection_after_sync(
-                    live_refused.load(Ordering::SeqCst),
-                )));
+                let state = connection_after_sync(live_refused.load(Ordering::SeqCst));
+                if usability.note(&state) {
+                    usable.notify_one();
+                }
+                let _ = events.send(BackendEvent::Connection(state));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
                 if resync == Resync::Chats {
                     clock.record(resync, started, true, false);
@@ -736,6 +768,7 @@ async fn refresh_loop(
                     continue;
                 }
                 let state = classify_core_error(&error);
+                usability.note(&state);
                 let switch = matches!(state, ConnectionState::UnsupportedAccount);
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
@@ -1369,6 +1402,25 @@ mod tests {
         )));
         assert_eq!(connection_after_sync(true), ConnectionState::LoginRequired);
         assert_eq!(connection_after_sync(false), ConnectionState::Online);
+    }
+
+    #[test]
+    fn the_session_becomes_usable_at_its_first_working_sync_and_after_each_sign_in() {
+        let mut usable = Usable::default();
+        assert!(!usable.note(&ConnectionState::LoginRequired));
+        assert!(
+            usable.note(&ConnectionState::Online),
+            "the first sync that works"
+        );
+        assert!(!usable.note(&ConnectionState::Online), "later syncs");
+        assert!(!usable.note(&ConnectionState::Failed("offline".into())));
+        assert!(
+            !usable.note(&ConnectionState::Online),
+            "a reconnect is not a sign-in"
+        );
+        assert!(!usable.note(&ConnectionState::LoginRequired));
+        assert!(!usable.note(&ConnectionState::LoginRequired));
+        assert!(usable.note(&ConnectionState::Online), "signed in again");
     }
 
     #[test]
