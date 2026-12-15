@@ -334,6 +334,31 @@ fn reveal_command(path: &Path) -> std::process::Command {
     command
 }
 
+/// Marks a finished download as coming from the network, as a browser does, so macOS checks it
+/// (Gatekeeper) the first time the user opens it. Best effort: a volume without extended
+/// attributes keeps the file unmarked.
+#[cfg(target_os = "macos")]
+fn quarantine(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // Flags 0081: a download the user has not approved yet.
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let value = format!("0081;{seconds:08x};Rusty Teams;");
+    // SAFETY: the descriptor is open for the call, the name is NUL-terminated and the value
+    // pointer is valid for the length passed.
+    unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        );
+    }
+}
+
 pub struct PartFile {
     file: tempfile::NamedTempFile,
     target: PathBuf,
@@ -391,6 +416,8 @@ impl PartFile {
     /// to the next numbered name.
     pub fn finish(mut self) -> std::io::Result<PathBuf> {
         self.file.flush()?;
+        #[cfg(target_os = "macos")]
+        quarantine(self.file.as_file());
         if self.replace {
             self.file
                 .persist(&self.target)
@@ -702,6 +729,31 @@ mod tests {
         assert_eq!(part.finish().unwrap(), target);
         assert_eq!(std::fs::read(&target).unwrap(), b"hi");
         assert_eq!(part_files(directory.path()), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_finished_download_is_quarantined() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut part = PartFile::create_at(&directory.path().join("a.command")).unwrap();
+        part.write(b"hi").unwrap();
+        let path = part.finish().unwrap();
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut value = [0u8; 64];
+        // SAFETY: both strings are NUL-terminated and the buffer is valid for its length.
+        let length = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert!(length > 0);
+        assert!(value.starts_with(b"0081;"));
     }
 
     #[test]

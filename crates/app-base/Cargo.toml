@@ -42,6 +42,7 @@ rodio = { version = "0.22", default-features = false, features = ["playback", "m
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
