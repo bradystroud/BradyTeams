@@ -276,25 +276,11 @@ pub(crate) struct CachedGoogleTokens {
 const GOOGLE_SERVICE: &str = "rusty-teams.google-calendar";
 const GOOGLE_KEYRING_READ_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 
-// Secret Service's synchronous API drives its own async runtime; do not nest it in a
-// caller's Tokio runtime. This also keeps all platform keyring access off that runtime.
 fn with_google_entry<T: Send>(
     account_id: &str,
     operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send,
 ) -> std::result::Result<T, ()> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                // Never wait: sync and UI-thread callers land here, and a merge that already
-                // holds the turn calls in from this other thread. Take the turn only if free.
-                let _turn = crate::try_keyring_lock();
-                keyring::Entry::new(GOOGLE_SERVICE, account_id)
-                    .and_then(operation)
-                    .map_err(|_| ())
-            })
-            .join()
-            .unwrap_or(Err(()))
-    })
+    crate::secrets::with_keyring_entry(GOOGLE_SERVICE, account_id, operation)
 }
 
 pub fn delete_google_refresh_token(account_id: &str) -> Result<()> {

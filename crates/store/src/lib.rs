@@ -22,6 +22,7 @@ mod presence;
 mod proposals;
 mod read_horizons;
 mod search;
+mod secrets;
 mod sidebar;
 mod store;
 mod sync_state;
@@ -50,5 +51,6 @@ pub use models::{
     SyncState, TeamLayoutRecord, TeamRecord, TeamRights, UNKNOWN_USER_NAME, is_bot_id,
 };
 pub use search::{HIGHLIGHT_END, HIGHLIGHT_START};
+pub use secrets::delete_secret_entry;
 pub use store::{DATA_DIR_NAME, Store, default_database_path, report_slow_locks_to};
 pub use text::plain_text;

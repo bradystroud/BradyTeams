@@ -40,6 +40,9 @@ pub struct Store {
     readers: Vec<Mutex<Connection>>,
     pub(crate) google_tokens: Mutex<HashMap<String, crate::calendar_accounts::CachedGoogleTokens>>,
     pub(crate) google_token_read_failures: Mutex<HashMap<String, Instant>>,
+    pub(crate) secrets: crate::secrets::Backend,
+    /// The secrets already read or saved in this run, by name.
+    pub(crate) secret_cache: Mutex<HashMap<String, String>>,
 }
 
 impl Store {
@@ -103,6 +106,7 @@ impl Store {
         let connection = Connection::open(path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         let mut store = Self::from_connection(connection)?;
+        store.secrets = crate::secrets::Backend::Keyring;
         #[cfg(unix)]
         tighten_sidecars(path).map_err(|source| Error::DataDirectory {
             path: path.display().to_string(),
@@ -118,6 +122,14 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// A store in memory whose secrets cannot be saved or read, as on a system without an OS
+    /// keyring.
+    pub fn open_in_memory_without_keyring() -> Result<Self> {
+        let mut store = Self::open_in_memory()?;
+        store.secrets = crate::secrets::Backend::Unavailable;
+        Ok(store)
+    }
+
     fn from_connection(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -127,6 +139,8 @@ impl Store {
             readers: Vec::new(),
             google_tokens: Mutex::new(HashMap::new()),
             google_token_read_failures: Mutex::new(HashMap::new()),
+            secrets: crate::secrets::Backend::memory(),
+            secret_cache: Mutex::new(HashMap::new()),
         })
     }
 

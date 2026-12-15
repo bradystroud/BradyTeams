@@ -144,6 +144,8 @@ pub fn describe_store(error: &store::Error) -> String {
         ),
         Error::ImageFiles(error) => with_error("errors.store.image_files", error),
         Error::GoogleCredentials => tr("errors.store.google_credentials"),
+        // Only logged: every caller falls back to the database when the keyring fails.
+        Error::Keyring => error.to_string(),
         Error::Poisoned => tr("errors.store.poisoned"),
     }
 }

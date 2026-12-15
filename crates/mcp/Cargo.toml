@@ -9,6 +9,7 @@ publish.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64.workspace = true
 chrono.workspace = true
+log = "0.4"
 percent-encoding.workspace = true
 rand = "0.9"
 rmcp = { version = "=3.14.0", features = ["server", "client", "macros", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }

@@ -291,6 +291,9 @@ enum Credential {
     Caldav(String),
     /// The refresh token of a Google Calendar account.
     Google(String),
+    /// A keyring entry of a cache database (`Store::secret_entries`): the MCP token, the API
+    /// key of an agent.
+    Secret(String),
 }
 
 fn delete_credential(credential: &Credential) -> Result<(), String> {
@@ -298,6 +301,9 @@ fn delete_credential(credential: &Credential) -> Result<(), String> {
         Credential::Caldav(id) => crate::caldav_credentials::delete_password(id),
         Credential::Google(id) => {
             store::delete_google_refresh_token(id).map_err(|error| error.to_string())
+        }
+        Credential::Secret(entry) => {
+            store::delete_secret_entry(entry).map_err(|error| error.to_string())
         }
     }
 }
@@ -348,17 +354,22 @@ fn listed_credentials(targets: &[PathBuf]) -> (Vec<Credential>, Vec<PathBuf>) {
     for cache in caches {
         // Only the ids are read, so an account whose other fields do not parse still gives
         // up its secret.
-        let accounts = store::Store::open(cache)
-            .and_then(|store| store.meta(store::CALENDAR_ACCOUNTS_KEY))
+        let listed = store::Store::open(cache)
+            .and_then(|store| {
+                let accounts = store.meta(store::CALENDAR_ACCOUNTS_KEY)?;
+                Ok((accounts, store.secret_entries()?))
+            })
             .map_err(|error| error.to_string())
-            .and_then(|json| {
+            .and_then(|(json, entries)| {
                 serde_json::from_str::<serde_json::Value>(json.as_deref().unwrap_or("{}"))
+                    .map(|accounts| (accounts, entries))
                     .map_err(|error| error.to_string())
             });
-        let Ok(accounts) = accounts else {
+        let Ok((accounts, entries)) = listed else {
             unreadable.push(cache.clone());
             continue;
         };
+        credentials.extend(entries.into_iter().map(Credential::Secret));
         let ids = |list: &str| -> Vec<String> {
             let accounts = accounts[list].as_array().into_iter().flatten();
             accounts
@@ -552,6 +563,40 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
+    #[test]
+    fn the_secrets_a_cache_saved_in_the_keyring_are_listed_by_their_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache.sqlite3");
+        let store = store::Store::open(&cache).unwrap();
+        // Only the names are written: saving a secret here would reach the real OS keyring.
+        store
+            .set_meta("secrets.namespace", "0123456789abcdef0123456789abcdef")
+            .unwrap();
+        store
+            .set_meta(
+                "secrets.names",
+                r#"["agent.anthropic.api_key","mcp.token"]"#,
+            )
+            .unwrap();
+        drop(store);
+        let (credentials, unreadable) = super::listed_credentials(&[cache]);
+        assert!(unreadable.is_empty());
+        assert_eq!(
+            credentials,
+            [
+                Credential::Secret(
+                    "0123456789abcdef0123456789abcdef/agent.anthropic.api_key".to_owned()
+                ),
+                Credential::Secret("0123456789abcdef0123456789abcdef/mcp.token".to_owned()),
+            ]
+        );
+        let json = serde_json::to_string(&credentials[1]).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"secret","id":"0123456789abcdef0123456789abcdef/mcp.token"}"#
+        );
+    }
+
     /// A cache database that names one CalDAV and one Google account.
     fn cache_with_calendar_accounts(folder: &Path, name: &str, caldav: &str, google: &str) {
         let accounts = serde_json::json!({
@@ -604,7 +649,7 @@ mod tests {
         cache_with_calendar_accounts(root.path(), "cache.sqlite3", "dav-1", "google-1");
         let refuse_google = |credential: &Credential| match credential {
             Credential::Google(_) => Err("keyring locked".to_owned()),
-            Credential::Caldav(_) => Ok(()),
+            _ => Ok(()),
         };
         let (failed, _) = remove_credentials(root.path(), refuse_google, WAIT);
         assert_eq!(failed, ["1 keyring secrets not removed: keyring locked"]);

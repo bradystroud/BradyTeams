@@ -61,6 +61,18 @@ pub struct AgentProfile {
     pub backend: AgentBackend,
 }
 
+impl AgentBackend {
+    /// The API key of a backend that has one.
+    pub fn api_key_mut(&mut self) -> Option<&mut String> {
+        match self {
+            AgentBackend::Command => None,
+            AgentBackend::OpenAi { api_key, .. } | AgentBackend::Anthropic { api_key, .. } => {
+                Some(api_key)
+            }
+        }
+    }
+}
+
 impl AgentProfile {
     pub fn is_command(&self) -> bool {
         matches!(self.backend, AgentBackend::Command)

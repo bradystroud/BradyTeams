@@ -8,7 +8,12 @@ use crate::policy::{Access, AgentPolicy, DEFAULT_PORT};
 const SETTINGS_KEY: &str = "mcp.settings";
 /// Before 0.6.2 the policy shared this key with the agent settings, so each save erased the other.
 const LEGACY_SETTINGS_KEY: &str = "agents.settings";
+/// Where the token was kept before it moved to the OS keyring. It still holds the token on a
+/// system without a keyring, which would otherwise get a new token at every start and lose
+/// every client that was set up with the old one.
 const TOKEN_KEY: &str = "agents.token";
+/// The token's name among the database's secrets (`Store::secret`).
+const TOKEN_SECRET: &str = "mcp.token";
 const TOKEN_BYTES: usize = 32;
 const ALL_KEYWORD: &str = "all";
 const SELECTED_PREFIX: &str = "selected:";
@@ -35,17 +40,39 @@ pub fn save(store: &Store, policy: &AgentPolicy) {
 }
 
 pub fn load_or_create_token(store: &Store) -> store::Result<String> {
-    match store.meta(TOKEN_KEY)? {
-        Some(token) if !token.is_empty() => Ok(token),
+    if let Some(token) = move_token_to_keyring(store)? {
+        return Ok(token);
+    }
+    match store.secret(TOKEN_SECRET) {
+        Ok(Some(token)) if !token.is_empty() => Ok(token),
         _ => regenerate_token(store),
     }
+}
+
+/// Moves a token that is still in the database into the OS keyring and returns it. It leaves
+/// the database only after the keyring has it; until then every start tries again.
+pub fn move_token_to_keyring(store: &Store) -> store::Result<Option<String>> {
+    let Some(token) = store.meta(TOKEN_KEY)?.filter(|token| !token.is_empty()) else {
+        return Ok(None);
+    };
+    match store.set_secret(TOKEN_SECRET, &token) {
+        Ok(()) => store.set_meta(TOKEN_KEY, "")?,
+        Err(error) => log::warn!("the MCP token stays in the private database: {error}"),
+    }
+    Ok(Some(token))
 }
 
 pub fn regenerate_token(store: &Store) -> store::Result<String> {
     let mut bytes = [0_u8; TOKEN_BYTES];
     rand::rng().fill_bytes(&mut bytes);
     let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    store.set_meta(TOKEN_KEY, &token)?;
+    match store.set_secret(TOKEN_SECRET, &token) {
+        Ok(()) => store.set_meta(TOKEN_KEY, "")?,
+        Err(error) => {
+            log::warn!("the MCP token is kept in the private database: {error}");
+            store.set_meta(TOKEN_KEY, &token)?;
+        }
+    }
     Ok(token)
 }
 
@@ -161,6 +188,53 @@ mod tests {
         assert_eq!(parse("\u{0}\u{1}nonsense\n==\n"), AgentPolicy::default());
         let policy = parse("port=banana\nchats=everything\nenabled=maybe");
         assert_eq!(policy, AgentPolicy::default());
+    }
+
+    #[test]
+    fn a_new_token_goes_to_the_keyring_and_not_into_the_database() {
+        let store = Store::open_in_memory().unwrap();
+        let token = load_or_create_token(&store).unwrap();
+        assert_eq!(token.len(), TOKEN_BYTES * 2);
+        assert_eq!(
+            store.secret(TOKEN_SECRET).unwrap().as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(store.meta(TOKEN_KEY).unwrap().as_deref(), Some(""));
+        assert_eq!(load_or_create_token(&store).unwrap(), token);
+        let replaced = regenerate_token(&store).unwrap();
+        assert_ne!(replaced, token);
+        assert_eq!(load_or_create_token(&store).unwrap(), replaced);
+    }
+
+    #[test]
+    fn a_token_in_the_database_moves_to_the_keyring_and_stays_the_same() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_meta(TOKEN_KEY, "0123abcd").unwrap();
+        assert_eq!(
+            move_token_to_keyring(&store).unwrap().as_deref(),
+            Some("0123abcd")
+        );
+        assert_eq!(store.meta(TOKEN_KEY).unwrap().as_deref(), Some(""));
+        assert_eq!(
+            store.secret(TOKEN_SECRET).unwrap().as_deref(),
+            Some("0123abcd")
+        );
+        assert_eq!(move_token_to_keyring(&store).unwrap(), None);
+        assert_eq!(load_or_create_token(&store).unwrap(), "0123abcd");
+    }
+
+    #[test]
+    fn without_a_keyring_the_token_stays_in_the_database() {
+        let store = Store::open_in_memory_without_keyring().unwrap();
+        store.set_meta(TOKEN_KEY, "0123abcd").unwrap();
+        assert_eq!(load_or_create_token(&store).unwrap(), "0123abcd");
+        assert_eq!(store.meta(TOKEN_KEY).unwrap().as_deref(), Some("0123abcd"));
+        let replaced = regenerate_token(&store).unwrap();
+        assert_eq!(
+            store.meta(TOKEN_KEY).unwrap().as_deref(),
+            Some(replaced.as_str())
+        );
+        assert_eq!(load_or_create_token(&store).unwrap(), replaced);
     }
 
     #[test]

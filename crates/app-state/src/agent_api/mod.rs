@@ -65,7 +65,9 @@ pub struct AgentApi {
     hub: Arc<AgentHub>,
     source: Arc<AppSource>,
     store: Arc<Store>,
-    token: String,
+    /// Read from the OS keyring at first use, not at start: each read can show a keyring
+    /// prompt, and with the server off nothing needs the token.
+    token: std::sync::OnceLock<String>,
     proposals: HashMap<String, ProposalEntry>,
     reactions: HashMap<(String, String), ReactionProposal>,
     reaction_excerpts: HashMap<String, String>,
@@ -167,7 +169,10 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         policy.port = demo_port(std::env::var(DEMO_PORT_ENV).ok());
     }
     let hub = AgentHub::new(store.clone(), policy, ui);
-    let token = mcp::load_or_create_token(&store).unwrap_or_default();
+    let token = std::sync::OnceLock::new();
+    if let Ok(Some(moved)) = mcp::move_token_to_keyring(&store) {
+        let _ = token.set(moved);
+    }
     let source = Arc::new(AppSource::new(store.clone()));
     let seen_proposals = pending::decode_seen(store.meta(SEEN_PROPOSALS_KEY).ok().flatten());
     let api = cx.new(|_| AgentApi {
@@ -221,7 +226,7 @@ pub fn mcp_endpoint(cx: &App) -> Option<McpEndpoint> {
     match api.status {
         ServerStatus::Running(port) => Some(McpEndpoint {
             url: endpoint_url(port),
-            token: api.token.clone(),
+            token: api.token().to_owned(),
         }),
         _ => None,
     }
@@ -231,7 +236,7 @@ pub fn configured_endpoint(cx: &App) -> Option<McpEndpoint> {
     let api = handle(cx)?.read(cx);
     Some(McpEndpoint {
         url: endpoint_url(api.hub.policy().port),
-        token: api.token.clone(),
+        token: api.token().to_owned(),
     })
 }
 
@@ -526,12 +531,13 @@ impl AgentApi {
     }
 
     pub fn token(&self) -> &str {
-        &self.token
+        self.token
+            .get_or_init(|| mcp::load_or_create_token(&self.store).unwrap_or_default())
     }
 
     pub fn regenerate_token(&mut self, cx: &mut Context<Self>) {
         if let Ok(token) = mcp::regenerate_token(&self.store) {
-            self.token = token;
+            self.token = std::sync::OnceLock::from(token);
             self.reinstall_agent_configs(cx);
             if self.hub.policy().enabled {
                 self.start_server(cx);
@@ -571,7 +577,7 @@ impl AgentApi {
     fn reinstall_agent_configs(&mut self, cx: &mut Context<Self>) {
         let endpoint = McpEndpoint {
             url: endpoint_url(self.hub.policy().port),
-            token: self.token.clone(),
+            token: self.token().to_owned(),
         };
         let demo = self.demo;
         let task = cx.background_spawn(async move {
@@ -709,7 +715,8 @@ impl AgentApi {
         self.generation += 1;
         let generation = self.generation;
         let previous = self.server.take();
-        let (hub, source, token) = (self.hub.clone(), self.source.clone(), self.token.clone());
+        let (hub, source) = (self.hub.clone(), self.source.clone());
+        let token = self.token().to_owned();
         let port = self.hub.policy().port;
         self.status = ServerStatus::Starting;
         let receiver = runtime::spawn(async move {
@@ -747,7 +754,7 @@ impl AgentApi {
         match result {
             Ok(server) => {
                 if self.demo {
-                    println!("mcp: {} token={}", endpoint_url(port), self.token);
+                    println!("mcp: {} token={}", endpoint_url(port), self.token());
                 }
                 self.server = Some(server);
                 self.status = ServerStatus::Running(port);

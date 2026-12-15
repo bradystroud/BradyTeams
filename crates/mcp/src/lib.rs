@@ -18,7 +18,8 @@ pub use policy::{Access, AgentPolicy, ConversationKind, DEFAULT_PORT};
 pub use remote::{ListedTool, ToolSession};
 pub use server::{ServerError, ServerHandle, start};
 pub use settings::{
-    load as load_policy, load_or_create_token, regenerate_token, save as save_policy,
+    load as load_policy, load_or_create_token, move_token_to_keyring, regenerate_token,
+    save as save_policy,
 };
 pub use source::{
     BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind,
