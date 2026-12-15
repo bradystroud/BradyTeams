@@ -692,7 +692,8 @@ impl Asset for ImageAssetLoader {
             if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
                     ImageFormat::Gif => {
-                        let decoder = GifDecoder::new(Cursor::new(&bytes))?;
+                        let mut decoder = GifDecoder::new(Cursor::new(&bytes))?;
+                        decoder.set_limits(animation_limits())?;
                         let mut budget = AnimationBudget::new(decoder.dimensions())?;
                         let mut frames = SmallVec::new();
 
@@ -832,10 +833,20 @@ fn is_public_https(url: &url::Url) -> bool {
 // a small file from a chat can declare a huge canvas and thousands of frames. The decoded total
 // is bounded; frames past the budget are dropped.
 const ANIMATION_MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+const ANIMATION_MAX_FRAMES: usize = 2000;
+
+// Rusty Teams: a GIF frame can declare a size far beyond the canvas, and the decoder allocates
+// a buffer of that size before compositing. The decoder's own limit covers that buffer.
+fn animation_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(ANIMATION_MAX_DECODED_BYTES);
+    limits
+}
 
 struct AnimationBudget {
     frame_bytes: u64,
     left: u64,
+    frames_left: usize,
 }
 
 impl AnimationBudget {
@@ -849,16 +860,21 @@ impl AnimationBudget {
         Ok(AnimationBudget {
             frame_bytes,
             left: ANIMATION_MAX_DECODED_BYTES,
+            frames_left: ANIMATION_MAX_FRAMES,
         })
     }
 
     fn take_frame(&mut self) -> bool {
-        match self.left.checked_sub(self.frame_bytes) {
-            Some(left) => {
+        match (
+            self.left.checked_sub(self.frame_bytes),
+            self.frames_left.checked_sub(1),
+        ) {
+            (Some(left), Some(frames_left)) => {
                 self.left = left;
+                self.frames_left = frames_left;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 }
