@@ -221,13 +221,6 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    fn visible(&self, policy: &AgentPolicy, store: &Store) -> bool {
-        match self {
-            EventKind::MeetingResolved { .. } => policy.can_organize_meetings(),
-            other => policy.can_read_stored(store, other.conversation_id()),
-        }
-    }
-
     pub fn conversation_id(&self) -> &str {
         match self {
             EventKind::MeetingResolved { .. } => "",
@@ -769,16 +762,33 @@ impl AgentHub {
         let _ = self.ui.send(UiEvent::MeetingProposalsChanged);
     }
 
+    /// The store says which scope a conversation falls under. It is asked once per
+    /// conversation and after the lock is released, because the UI thread takes that lock too.
     fn events_after(&self, cursor: u64) -> (Vec<Event>, u64) {
-        let state = self.lock();
-        let events = state
-            .events
-            .iter()
-            .filter(|event| event.seq > cursor)
-            .filter(|event| event.kind.visible(&state.policy, &self.store))
-            .cloned()
+        let (policy, candidates, last_seq) = {
+            let state = self.lock();
+            let candidates: Vec<Event> = state
+                .events
+                .iter()
+                .filter(|event| event.seq > cursor)
+                .cloned()
+                .collect();
+            (state.policy.clone(), candidates, state.last_seq)
+        };
+        let mut readable: HashMap<String, bool> = HashMap::new();
+        let events = candidates
+            .into_iter()
+            .filter(|event| match &event.kind {
+                EventKind::MeetingResolved { .. } => policy.can_organize_meetings(),
+                other => {
+                    let conversation_id = other.conversation_id();
+                    *readable
+                        .entry(conversation_id.to_owned())
+                        .or_insert_with(|| policy.can_read_stored(&self.store, conversation_id))
+                }
+            })
             .collect();
-        (events, state.last_seq.max(cursor))
+        (events, last_seq.max(cursor))
     }
 
     fn stale_pending(&self, conversation_id: &str) {
