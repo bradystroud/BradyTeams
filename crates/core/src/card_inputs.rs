@@ -2,7 +2,7 @@ use chrono::{NaiveDate, NaiveTime};
 use regex::Regex;
 use serde_json::{Map, Number, Value, json};
 
-use crate::adaptive_card::{CardAction, CardActionKind, parse_action};
+use crate::adaptive_card::{CardAction, CardActionKind, is_remote_image_url, parse_action};
 
 const DATE_FORMAT: &str = "%Y-%m-%d";
 const TIME_FORMAT: &str = "%H:%M";
@@ -505,7 +505,7 @@ fn parse_inline_action(value: &Value) -> Option<Box<InlineAction>> {
     .then(|| {
         Box::new(InlineAction {
             action,
-            icon_url: text_field(&action_value, "iconUrl"),
+            icon_url: text_field(&action_value, "iconUrl").filter(|url| is_remote_image_url(url)),
         })
     })
 }

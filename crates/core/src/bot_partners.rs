@@ -172,7 +172,8 @@ impl<R: Remote> SyncEngine<R> {
             let image_url = self
                 .bot_partners()
                 .profile(&bot_id)
-                .and_then(|profile| profile.image_url.clone());
+                .and_then(|profile| profile.image_url.clone())
+                .filter(|url| crate::adaptive_card::is_remote_image_url(url));
             let photo = match image_url {
                 Some(url) => match self.remote.external_image(&url).await {
                     Ok(photo) => Some(photo),

@@ -15,6 +15,51 @@ use crate::trace::{Phase, TimedConnectLayer, TimedResolver, current};
 
 const TOKEN_BODY: &str = "return token;";
 const CONCURRENCY: usize = 6;
+const MAX_REDIRECTS: usize = 10;
+
+/// The first URL of an anonymous fetch can come from a message, and its answer chooses where
+/// a redirect goes. A redirect is only followed to public HTTPS, never to plain http, this
+/// machine or the local network.
+fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if is_public_https(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+fn is_public_https(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name.contains('.') && name != "localhost" && !name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(address)) => {
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_broadcast()
+                || address.octets()[0] == 100 && (64..128).contains(&address.octets()[1]))
+        }
+        Some(url::Host::Ipv6(address)) => {
+            let first = address.segments()[0];
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || address.to_ipv4_mapped().is_some())
+        }
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TokenKey {
@@ -51,6 +96,7 @@ impl NativeHttp {
         ensure_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(redirects())
             .dns_resolver(std::sync::Arc::new(TimedResolver))
             .connector_layer(TimedConnectLayer)
             .build()
@@ -197,7 +243,7 @@ impl NativeHttp {
             // Some Teams fronts answer a bodyless DELETE or POST with 411 Length Required.
             builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
         }
-        let response = builder.send().await?;
+        let mut response = builder.send().await?;
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -210,18 +256,17 @@ impl NativeHttp {
                 .get("Content-Type")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let bytes = response.bytes().await?;
-            if bytes.len() as u64 > self.max_bytes {
-                let body = format!(
-                    "download is {} bytes, over the {} limit",
-                    bytes.len(),
-                    self.max_bytes
-                );
-                return Ok(ApiResponse {
-                    status: 413,
-                    body: Value::String(body),
-                    retry_after: None,
-                });
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if (bytes.len() + chunk.len()) as u64 > self.max_bytes {
+                    let body = format!("download is over the {} byte limit", self.max_bytes);
+                    return Ok(ApiResponse {
+                        status: 413,
+                        body: Value::String(body),
+                        retry_after: None,
+                    });
+                }
+                bytes.extend_from_slice(&chunk);
             }
             let body = json!({"base64": STANDARD.encode(&bytes), "contentType": content_type});
             return Ok(ApiResponse {
@@ -360,6 +405,70 @@ mod tests {
         let answer = http.exchange(&Request::delete(&url), None).await.unwrap();
         assert_eq!(answer.status, 200);
         assert!(server.await.unwrap().contains("content-length: 0"));
+    }
+
+    async fn answer_once(reply: String) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/picture", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0; 4096];
+            let _ = socket.read(&mut head).await.unwrap();
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_towards_this_machine_is_not_followed() {
+        let (target, _target_server) = answer_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_owned(),
+        )
+        .await;
+        let (url, _server) = answer_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let request = Request::anonymous_binary_get(&url, Vec::new());
+        let answer = http.exchange(&request, None).await.unwrap();
+        assert_eq!(answer.status, 302);
+    }
+
+    #[test]
+    fn redirects_only_go_to_public_https() {
+        let public = |url: &str| is_public_https(&url::Url::parse(url).unwrap());
+        assert!(public("https://cdn.example.com/a.png"));
+        for url in [
+            "http://cdn.example.com/a.png",
+            "https://localhost/a",
+            "https://intranet/a",
+            "https://127.0.0.1/a",
+            "https://10.0.0.8/a",
+            "https://192.168.1.1/a",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/a",
+            "https://[::1]/a",
+            "https://[fd00::1]/a",
+            "https://[::ffff:127.0.0.1]/a",
+        ] {
+            assert!(!public(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_over_the_limit_stops_without_reading_it_all() {
+        let body = "x".repeat(4096);
+        let (url, _server) = answer_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let request = Request::anonymous_binary_get(&url, Vec::new());
+        let answer = http.exchange(&request, None).await.unwrap();
+        assert_eq!(answer.status, 413);
     }
 
     #[test]

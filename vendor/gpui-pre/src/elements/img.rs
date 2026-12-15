@@ -10,7 +10,7 @@ use anyhow::Result;
 use futures::Future;
 use gpui_util::ResultExt;
 use image::{
-    AnimationDecoder, ImageError, ImageFormat, Rgba,
+    AnimationDecoder, ImageDecoder as _, ImageError, ImageFormat, Rgba,
     codecs::{gif::GifDecoder, webp::WebPDecoder},
 };
 use scheduler::Instant;
@@ -636,10 +636,24 @@ impl Asset for ImageAssetLoader {
                     use anyhow::Context as _;
                     use futures::AsyncReadExt as _;
 
-                    let mut response = client
-                        .get(uri.as_ref(), ().into(), true)
-                        .await
-                        .with_context(|| format!("loading image asset from {uri:?}"))?;
+                    let mut location = uri.to_string();
+                    let mut redirects = 0;
+                    let mut response = loop {
+                        let response = client
+                            .get(&location, ().into(), false)
+                            .await
+                            .with_context(|| format!("loading image asset from {uri:?}"))?;
+                        let Some(target) = redirect_target(&location, &response) else {
+                            break response;
+                        };
+                        if redirects == REMOTE_IMAGE_MAX_REDIRECTS || !is_public_https(&target) {
+                            return Err(ImageCacheError::Asset(
+                                "remote image redirect refused".into(),
+                            ));
+                        }
+                        redirects += 1;
+                        location = target.into();
+                    };
                     let mut body = Vec::new();
                     response
                         .body_mut()
@@ -679,9 +693,13 @@ impl Asset for ImageAssetLoader {
                 let data = match format {
                     ImageFormat::Gif => {
                         let decoder = GifDecoder::new(Cursor::new(&bytes))?;
+                        let mut budget = AnimationBudget::new(decoder.dimensions())?;
                         let mut frames = SmallVec::new();
 
                         for frame in decoder.into_frames() {
+                            if !budget.take_frame() {
+                                break;
+                            }
                             match frame {
                                 Ok(mut frame) => {
                                     // Convert from RGBA to BGRA.
@@ -711,9 +729,13 @@ impl Asset for ImageAssetLoader {
 
                         if decoder.has_animation() {
                             let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+                            let mut budget = AnimationBudget::new(decoder.dimensions())?;
                             let mut frames = SmallVec::new();
 
                             for frame in decoder.into_frames() {
+                                if !budget.take_frame() {
+                                    break;
+                                }
                                 match frame {
                                     Ok(mut frame) => {
                                         // Convert from RGBA to BGRA.
@@ -760,6 +782,86 @@ impl Asset for ImageAssetLoader {
 
 // Rusty Teams: remote images come from chat content; cap the download and never parse them as SVG.
 const REMOTE_IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+// Rusty Teams: the app checks the first URL of a remote image, but the answer chooses where a
+// redirect goes. Each hop is followed here and must stay on public HTTPS, so a sender's image
+// link cannot turn the request towards this machine or the local network.
+const REMOTE_IMAGE_MAX_REDIRECTS: usize = 5;
+
+fn redirect_target(
+    from: &str,
+    response: &http_client::Response<http_client::AsyncBody>,
+) -> Option<url::Url> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let location = response.headers().get("location")?.to_str().ok()?;
+    url::Url::parse(from).ok()?.join(location).ok()
+}
+
+fn is_public_https(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name.contains('.') && name != "localhost" && !name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(address)) => {
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_broadcast()
+                || address.octets()[0] == 100 && (64..128).contains(&address.octets()[1]))
+        }
+        Some(url::Host::Ipv6(address)) => {
+            let first = address.segments()[0];
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || address.to_ipv4_mapped().is_some())
+        }
+        None => false,
+    }
+}
+
+// Rusty Teams: every decoded frame of an animated picture stays in memory as a full canvas, and
+// a small file from a chat can declare a huge canvas and thousands of frames. The decoded total
+// is bounded; frames past the budget are dropped.
+const ANIMATION_MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+
+struct AnimationBudget {
+    frame_bytes: u64,
+    left: u64,
+}
+
+impl AnimationBudget {
+    fn new((width, height): (u32, u32)) -> Result<Self, ImageCacheError> {
+        let frame_bytes = u64::from(width) * u64::from(height) * 4;
+        if frame_bytes > ANIMATION_MAX_DECODED_BYTES {
+            return Err(ImageCacheError::Asset(
+                "animated image canvas is too large".into(),
+            ));
+        }
+        Ok(AnimationBudget {
+            frame_bytes,
+            left: ANIMATION_MAX_DECODED_BYTES,
+        })
+    }
+
+    fn take_frame(&mut self) -> bool {
+        match self.left.checked_sub(self.frame_bytes) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// An error that can occur when interacting with the image cache.
 #[derive(Debug, Error, Clone)]
