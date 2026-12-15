@@ -142,7 +142,7 @@ pub fn hold_panel(app: &Entity<AppState>, model: &CallModel) -> Option<AnyElemen
 
 pub fn whiteboard_stage(app: &Entity<AppState>, model: &CallModel) -> Option<AnyElement> {
     let label = model.whiteboard_label()?;
-    let open = model.whiteboard_url().is_some().then(|| {
+    let open = model.can_open_whiteboard().then(|| {
         let app = app.clone();
         Button::new("call-whiteboard-open")
             .label(tr("calls.chrome.open_in_browser"))
