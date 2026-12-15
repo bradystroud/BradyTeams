@@ -295,6 +295,7 @@ settings:
     style_native: macOS (Mitteilungszentrale)
     style_in_app: In der App
     style_denied: "Mitteilungen sind für BradyTeams in den Systemeinstellungen aus, darum erscheinen sie in der App"
+    style_waiting: "macOS fragt, ob BradyTeams Mitteilungen zeigen darf. Bis Sie antworten, erscheinen sie in der App"
     style_unavailable: "Die Mitteilungszentrale braucht die BradyTeams-App, darum erscheinen Benachrichtigungen in der App"
     open_system_settings: Systemeinstellungen öffnen
   appearance:

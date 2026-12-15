@@ -26,13 +26,14 @@ const MARKER_FILE: &str = "sign-out-pending";
 const CREDENTIALS_FILE: &str = "sign-out-credentials.json";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
-const ACCOUNT_ENTRIES: [&str; 6] = [
+const ACCOUNT_ENTRIES: [&str; 7] = [
     app_base::orgs::ORGS_FILE,
     app_base::account_context::CONTEXT_FILE,
     app_base::account_context::OS_SSO_REFUSED_FILE,
     "images",
     "images-personal",
     "banners",
+    crate::notify::native::PICTURE_FOLDER,
 ];
 /// The WebView2 profiles of both contexts, in the data folder (Windows has no managed
 /// Chromium profile). Must match `WEBVIEW_FOLDER` in `crates/app/src/main.rs`.
@@ -157,7 +158,12 @@ fn restart(state: &Entity<AppState>, cx: &mut App) {
             spawned.map(|_| ())
         });
     match result {
-        Ok(()) => cx.quit(),
+        Ok(()) => {
+            // Senders, chat titles and message texts would stay in Notification Center.
+            #[cfg(target_os = "macos")]
+            app_base::notify::platform::remove_all_delivered("sign-out");
+            cx.quit()
+        }
         Err(error) => {
             app_base::diagnostics::record(format!("sign-out: restart failed: {error}"));
             let text = tr("notice.generic_detail").replace("%{detail}", &error.to_string());
@@ -198,6 +204,9 @@ pub fn finish_pending(account: &Account) -> Option<&'static str> {
         .err();
     let attempt = pending.attempt;
     app_base::diagnostics::record(format!("sign-out: finishing, attempt {attempt}"));
+    // Again, for a sign-out whose process ended before it could.
+    #[cfg(target_os = "macos")]
+    app_base::notify::platform::remove_all_delivered("sign-out");
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut failed = remove_account(account, data_dir, &pending, attempt >= MAX_ATTEMPTS);
     #[cfg(target_os = "macos")]

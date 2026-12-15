@@ -311,7 +311,7 @@ fn toggle_element(center: &Entity<NotificationCenter>, toggle: &Toggle, on: bool
 fn style_row(center: &Entity<NotificationCenter>, cx: &App) -> Div {
     use gpui_kit::prelude::FluentBuilder as _;
 
-    use crate::notify::native::NativeAccess;
+    use crate::notify::native_gate::NativeStatus;
     use crate::notify::rules::NotificationStyle;
 
     let label = |style: NotificationStyle| match style {
@@ -319,15 +319,12 @@ fn style_row(center: &Entity<NotificationCenter>, cx: &App) -> Div {
         NotificationStyle::InApp => tr("settings.notifications.style_in_app"),
     };
     let current = center.read(cx).settings().style;
-    let access = center.read(cx).native_access();
-    let detail = match (current, access) {
-        (NotificationStyle::Native, NativeAccess::Denied) => {
-            tr("settings.notifications.style_denied")
-        }
-        (NotificationStyle::Native, NativeAccess::Unavailable) => {
-            tr("settings.notifications.style_unavailable")
-        }
-        _ => tr("settings.notifications.style_detail"),
+    let status = center.read(cx).native_status();
+    let detail = match status {
+        NativeStatus::Denied => tr("settings.notifications.style_denied"),
+        NativeStatus::AwaitingAnswer => tr("settings.notifications.style_waiting"),
+        NativeStatus::Unavailable => tr("settings.notifications.style_unavailable"),
+        NativeStatus::InApp | NativeStatus::Ready => tr("settings.notifications.style_detail"),
     };
     let choices = NotificationStyle::ALL
         .into_iter()
@@ -340,7 +337,7 @@ fn style_row(center: &Entity<NotificationCenter>, cx: &App) -> Div {
             })
         })
         .collect();
-    let denied = current == NotificationStyle::Native && access == NativeAccess::Denied;
+    let denied = matches!(status, NativeStatus::Denied | NativeStatus::AwaitingAnswer);
     control_row(
         tr("settings.notifications.style"),
         detail,

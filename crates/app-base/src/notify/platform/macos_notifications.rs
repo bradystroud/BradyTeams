@@ -1,4 +1,4 @@
-//! macOS Notification Center through `UNUserNotificationCenter` (ADR 0043).
+//! macOS Notification Center through `UNUserNotificationCenter` (ADR 0044).
 //!
 //! Nothing here asks for permission on its own: the app calls [`MacNotifications::request_access`]
 //! the first time a notification would be shown. Without an app bundle the framework raises
@@ -33,6 +33,9 @@ use objc2_user_notifications::{
 pub const MAC_OPEN_ACTION: &str = "default";
 /// The `userInfo` key whose string value comes back with every response.
 pub const MAC_TARGET_KEY: &str = "target";
+/// The `userInfo` key naming the session that posted, so removing entries leaves another
+/// account's.
+pub const MAC_SESSION_KEY: &str = "session";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacAction {
@@ -61,6 +64,8 @@ pub struct MacNotification {
     pub sound: bool,
     /// Sent back as the response's `target`.
     pub target: String,
+    /// The posting session, matched by [`MacNotifications::remove_threads`].
+    pub session: String,
     /// An image file shown beside the text. The notification center moves it into its own
     /// store, so every notification needs its own file.
     pub attachment: Option<PathBuf>,
@@ -204,8 +209,14 @@ impl MacNotifications {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
         let info = NSDictionary::<NSString, NSString>::from_slices(
-            &[&*NSString::from_str(MAC_TARGET_KEY)],
-            &[&*NSString::from_str(&notification.target)],
+            &[
+                &*NSString::from_str(MAC_TARGET_KEY),
+                &*NSString::from_str(MAC_SESSION_KEY),
+            ],
+            &[
+                &*NSString::from_str(&notification.target),
+                &*NSString::from_str(&notification.session),
+            ],
         );
         // SAFETY: `userInfo` takes any property-list dictionary; this one maps strings to strings.
         unsafe { content.setUserInfo(&Retained::cast_unchecked::<NSDictionary>(info)) };
@@ -253,8 +264,9 @@ impl MacNotifications {
             .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
     }
 
-    /// Takes the delivered notifications of these threads out of Notification Center.
-    pub fn remove_threads(&self, thread_ids: Vec<String>) {
+    /// Takes the delivered notifications of these threads that `session` posted out of
+    /// Notification Center.
+    pub fn remove_threads(&self, session: String, thread_ids: Vec<String>) {
         if thread_ids.is_empty() {
             return;
         }
@@ -264,12 +276,16 @@ impl MacNotifications {
             let delivered = unsafe { delivered.as_ref() };
             let identifiers: Vec<Retained<NSString>> = delivered
                 .iter()
-                .map(|notification| notification.request())
-                .filter(|request| {
-                    let thread = request.content().threadIdentifier().to_string();
+                .filter(|notification| {
+                    let thread = notification
+                        .request()
+                        .content()
+                        .threadIdentifier()
+                        .to_string();
                     thread_ids.contains(&thread)
+                        && info_string(notification, MAC_SESSION_KEY) == session
                 })
-                .map(|request| request.identifier())
+                .map(|notification| notification.request().identifier())
                 .collect();
             if identifiers.is_empty() {
                 return;
@@ -291,6 +307,28 @@ impl MacNotifications {
             .lock()
             .map(|mut queue| queue.drain(..).collect())
             .unwrap_or_default()
+    }
+}
+
+/// Removes every notification the app has in Notification Center, of every account: for a
+/// sign-out, an account or org switch, or message previews turned off. Does nothing outside an
+/// app bundle, where the framework would abort the process.
+pub fn remove_all_delivered(reason: &str) {
+    if bundle_identifier().is_none() {
+        return;
+    }
+    log::info!("macOS notifications: removing all delivered ({reason})");
+    UNUserNotificationCenter::currentNotificationCenter().removeAllDeliveredNotifications();
+}
+
+/// The app's action id for the one macOS reports: a click on the notification itself becomes
+/// [`MAC_OPEN_ACTION`].
+fn action_of(identifier: &NSString) -> String {
+    // SAFETY: a framework constant, valid for the process's lifetime.
+    if identifier == unsafe { UNNotificationDefaultActionIdentifier } {
+        MAC_OPEN_ACTION.to_owned()
+    } else {
+        identifier.to_string()
     }
 }
 
@@ -367,9 +405,9 @@ fn attachment(path: &std::path::Path) -> Option<Retained<UNNotificationAttachmen
     }
 }
 
-fn target_of(notification: &UNNotification) -> String {
+fn info_string(notification: &UNNotification, key: &str) -> String {
     let info = notification.request().content().userInfo();
-    let key = NSString::from_str(MAC_TARGET_KEY);
+    let key = NSString::from_str(key);
     let key: &AnyObject = &key;
     info.objectForKey(key)
         .and_then(|value| value.downcast::<NSString>().ok())
@@ -399,13 +437,7 @@ define_class!(
             completion_handler: &block2::DynBlock<dyn Fn()>,
         ) {
             let notification = response.notification();
-            let action = response.actionIdentifier();
-            // SAFETY: a framework constant, valid for the process's lifetime.
-            let action = if &*action == unsafe { UNNotificationDefaultActionIdentifier } {
-                MAC_OPEN_ACTION.to_owned()
-            } else {
-                action.to_string()
-            };
+            let action = action_of(&response.actionIdentifier());
             let text = response
                 .downcast_ref::<UNTextInputNotificationResponse>()
                 .map(|reply| reply.userText().to_string());
@@ -420,7 +452,7 @@ define_class!(
                         .content()
                         .threadIdentifier()
                         .to_string(),
-                    target: target_of(&notification),
+                    target: info_string(&notification, MAC_TARGET_KEY),
                 },
             );
             completion_handler.call(());
@@ -447,5 +479,32 @@ impl NotificationDelegate {
         let this = Self::alloc().set_ivars(DelegateIvars { events });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::NSString;
+    use objc2_user_notifications::{
+        UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
+    };
+
+    use super::{MAC_OPEN_ACTION, action_of};
+
+    #[test]
+    fn a_click_on_the_notification_reports_the_open_action() {
+        // SAFETY: framework constants, valid for the process's lifetime.
+        let (default, dismiss) = unsafe {
+            (
+                UNNotificationDefaultActionIdentifier,
+                UNNotificationDismissActionIdentifier,
+            )
+        };
+        assert_eq!(action_of(default), MAC_OPEN_ACTION);
+        assert_ne!(action_of(dismiss), MAC_OPEN_ACTION);
+        assert_eq!(
+            action_of(&NSString::from_str("inline-reply")),
+            "inline-reply"
+        );
     }
 }

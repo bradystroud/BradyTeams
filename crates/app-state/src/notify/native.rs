@@ -119,6 +119,31 @@ pub fn category_actions(category: NativeCategory, labels: &NativeLabels) -> Vec<
         .collect()
 }
 
+/// The folder in the account's data folder that holds sender pictures until Notification Center
+/// takes them. A sign-out removes it with the account.
+pub const PICTURE_FOLDER: &str = "notification-pictures";
+
+/// The signed-in account a notification was posted for. Delivered notifications outlive the
+/// process, and another account of the same app can run beside this one, so a response acts only
+/// in the session that posted it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSession {
+    pub tenant_id: String,
+    pub user_id: String,
+}
+
+impl NativeSession {
+    /// Without the user id nothing can be matched, so no response acts.
+    pub fn is_known(&self) -> bool {
+        !self.user_id.is_empty()
+    }
+
+    /// Marks this session's entries in Notification Center, so removing them leaves the others.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.tenant_id, self.user_id)
+    }
+}
+
 /// What a click or an action on a delivered notification acts on. Travels in the notification's
 /// `userInfo`, so it still works after the toast and even the app process are gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,10 +156,12 @@ pub struct NativeTarget {
     pub org: Option<app_base::orgs::Org>,
     #[serde(default)]
     pub proposal_id: Option<String>,
+    #[serde(default)]
+    pub session: NativeSession,
 }
 
 impl NativeTarget {
-    pub fn of(toast: &ToastModel) -> NativeTarget {
+    pub fn of(toast: &ToastModel, session: &NativeSession) -> NativeTarget {
         NativeTarget {
             conversation_id: toast.conversation_id.clone(),
             message_id: toast.message_id.clone(),
@@ -144,6 +171,19 @@ impl NativeTarget {
                 .agent
                 .as_ref()
                 .and_then(|agent| agent.proposal_id().map(str::to_owned)),
+            session: session.clone(),
+        }
+    }
+
+    /// A chat known only by its thread, with no session: only a click may use it.
+    pub fn conversation(conversation_id: &str) -> NativeTarget {
+        NativeTarget {
+            conversation_id: conversation_id.to_owned(),
+            message_id: String::new(),
+            is_channel: false,
+            org: None,
+            proposal_id: None,
+            session: NativeSession::default(),
         }
     }
 
@@ -158,8 +198,9 @@ impl NativeTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeNotification {
-    /// Unique per notification: a second request with the same identifier would replace the
-    /// first, and each message keeps its own entry.
+    /// Unique per message: a second request with the same identifier replaces the first. An urgent
+    /// message keeps one identifier, so its reminders replace the entry and alert again instead
+    /// of adding one every two minutes.
     pub identifier: String,
     /// The conversation of a chat message: macOS groups by it, and reading the chat removes its
     /// notifications. Agent toasts and status changes have threads of their own, so reading a
@@ -183,6 +224,7 @@ pub fn native_notification(
     preview_on: bool,
     sound: bool,
     serial: i64,
+    session: &NativeSession,
 ) -> NativeNotification {
     let labels = MessageLabels {
         mark_read: String::new(),
@@ -199,8 +241,13 @@ pub fn native_notification(
     } else {
         NativeCategory::Plain
     };
+    let identifier = if toast.urgent {
+        format!("{}|{}|urgent", toast.conversation_id, toast.message_id)
+    } else {
+        format!("{}|{}|{serial}", toast.conversation_id, toast.message_id)
+    };
     NativeNotification {
-        identifier: format!("{}|{}|{serial}", toast.conversation_id, toast.message_id),
+        identifier,
         thread_id: thread_id(toast),
         title: payload.summary,
         subtitle: subtitle(toast, preview_on),
@@ -208,7 +255,7 @@ pub fn native_notification(
         category,
         sound,
         sender_id: toast.sender_id.clone(),
-        target: NativeTarget::of(toast),
+        target: NativeTarget::of(toast, session),
     }
 }
 
@@ -265,14 +312,14 @@ pub fn native_response(action_id: &str, text: Option<&str>) -> Option<NativeResp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use super::*;
     use crate::notify::rules::Preview;
     use crate::notify::stack::{AgentToast, AgentToastKind, Fade, ReplyState, ToastTimer};
 
-    fn toast(kind: ChatKind, preview: &str) -> ToastModel {
+    pub(crate) fn toast(kind: ChatKind, preview: &str) -> ToastModel {
         ToastModel {
             id: 4,
             conversation_id: "19:chat".into(),
@@ -299,13 +346,26 @@ mod tests {
         }
     }
 
-    fn group() -> ChatKind {
+    pub(crate) fn group() -> ChatKind {
         ChatKind::Group { member_count: 5 }
+    }
+
+    pub(crate) fn session() -> NativeSession {
+        NativeSession {
+            tenant_id: "tenant-a".into(),
+            user_id: "u-dana".into(),
+        }
     }
 
     #[test]
     fn a_direct_message_names_the_sender_without_a_subtitle() {
-        let native = native_notification(&toast(ChatKind::Direct, "Lunch?"), true, true, 7);
+        let native = native_notification(
+            &toast(ChatKind::Direct, "Lunch?"),
+            true,
+            true,
+            7,
+            &session(),
+        );
         assert_eq!(native.title, "Priya Nair");
         assert_eq!(native.subtitle, "");
         assert_eq!(native.body, "Lunch?");
@@ -314,11 +374,32 @@ mod tests {
         assert_eq!(native.category, NativeCategory::Message);
         assert!(native.sound);
         assert_eq!(native.sender_id.as_deref(), Some("u-priya"));
+        assert_eq!(native.target.session, session());
+    }
+
+    #[test]
+    fn an_urgent_message_keeps_its_identifier_and_other_messages_get_new_ones() {
+        let mut urgent = toast(group(), "Server down");
+        urgent.urgent = true;
+        let first = native_notification(&urgent, true, true, 1, &session());
+        let reminder = native_notification(&urgent, true, true, 2, &session());
+        assert_eq!(first.identifier, reminder.identifier);
+        let plain = toast(group(), "Build is green");
+        assert_ne!(
+            native_notification(&plain, true, true, 1, &session()).identifier,
+            native_notification(&plain, true, true, 2, &session()).identifier
+        );
     }
 
     #[test]
     fn a_group_message_is_titled_with_the_chat_and_names_the_sender_in_the_body() {
-        let native = native_notification(&toast(group(), "Build is green"), true, false, 1);
+        let native = native_notification(
+            &toast(group(), "Build is green"),
+            true,
+            false,
+            1,
+            &session(),
+        );
         assert_eq!(native.title, "Release planning");
         assert_eq!(native.subtitle, "");
         assert_eq!(native.body, "Priya: Build is green");
@@ -329,7 +410,7 @@ mod tests {
     fn an_urgent_group_message_keeps_the_chat_in_the_subtitle() {
         let mut urgent = toast(group(), "Server down");
         urgent.urgent = true;
-        let native = native_notification(&urgent, true, true, 1);
+        let native = native_notification(&urgent, true, true, 1, &session());
         assert_eq!(native.title, "Priya Nair sent an urgent message");
         assert_eq!(native.subtitle, "Release planning");
     }
@@ -340,7 +421,7 @@ mod tests {
             team: "Platform".into(),
             channel: "Releases".into(),
         };
-        let native = native_notification(&toast(kind, "@Dana approve?"), true, true, 1);
+        let native = native_notification(&toast(kind, "@Dana approve?"), true, true, 1, &session());
         assert_eq!(native.title, "Priya Nair");
         assert_eq!(native.subtitle, "Platform > Releases");
         assert!(native.target.is_channel);
@@ -349,7 +430,13 @@ mod tests {
 
     #[test]
     fn preview_off_hides_the_text_but_keeps_the_sender() {
-        let native = native_notification(&toast(ChatKind::Direct, "secret"), false, true, 1);
+        let native = native_notification(
+            &toast(ChatKind::Direct, "secret"),
+            false,
+            true,
+            1,
+            &session(),
+        );
         assert_eq!(native.title, "Priya Nair");
         assert_eq!(native.body, "New message");
         assert!(!format!("{native:?}").contains("secret"));
@@ -363,7 +450,7 @@ mod tests {
             name: "Contoso".into(),
             guest: true,
         });
-        let native = native_notification(&other, true, true, 1);
+        let native = native_notification(&other, true, true, 1, &session());
         assert_eq!(native.category, NativeCategory::Plain);
         assert_eq!(native.subtitle, "Contoso");
         assert_eq!(native.target.org.as_ref().unwrap().id, "tenant-b");
@@ -380,7 +467,7 @@ mod tests {
             title: "Claude proposes a reply".into(),
             body: "Summary ready".into(),
         });
-        let native = native_notification(&agent, true, false, 1);
+        let native = native_notification(&agent, true, false, 1, &session());
         assert_eq!(native.category, NativeCategory::MarkRead);
         assert_eq!(native.thread_id, AGENT_THREAD);
         assert_eq!(native.target.conversation_id, "19:chat");
@@ -394,7 +481,7 @@ mod tests {
         let mut status = toast(ChatKind::Direct, "Available");
         status.status_change = true;
         status.conversation_id.clear();
-        let native = native_notification(&status, false, false, 1);
+        let native = native_notification(&status, false, false, 1, &session());
         assert_eq!(native.category, NativeCategory::Plain);
         assert_eq!(native.thread_id, STATUS_THREAD);
         assert_eq!(native.body, "Available");
@@ -429,11 +516,12 @@ mod tests {
 
     #[test]
     fn the_target_survives_the_round_trip_through_user_info() {
-        let target = native_notification(&toast(group(), "Hi"), true, true, 1).target;
+        let target = native_notification(&toast(group(), "Hi"), true, true, 1, &session()).target;
         assert_eq!(NativeTarget::decode(&target.encode()), Some(target));
         assert_eq!(NativeTarget::decode("not json"), None);
         let older = NativeTarget::decode(r#"{"conversation_id":"c","message_id":"m"}"#).unwrap();
         assert!(!older.is_channel && older.org.is_none());
+        assert!(!older.session.is_known());
     }
 
     #[test]

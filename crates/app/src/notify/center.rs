@@ -58,6 +58,8 @@ use crate::single_instance;
 
 #[cfg(target_os = "macos")]
 mod mac_native;
+#[cfg(target_os = "macos")]
+use crate::notify::native_gate::{Alert, message_alert};
 
 const TICK: Duration = Duration::from_millis(33);
 const SLIDE_DURATION: Duration = Duration::from_millis(180);
@@ -172,6 +174,8 @@ impl NotificationCenter {
     ) -> Self {
         let mut settings = settings::load(&app.read(cx).store);
         settings.account = app.read(cx).account_chat_settings().notifications;
+        #[cfg(target_os = "macos")]
+        let mac = mac_native::MacState::start(&app.read(cx).account);
         let app_icon = active_appearance::current(cx).app_icon;
         let initial_presence = tray_presence_from(&app.read(cx), false);
         let tray = if app.read(cx).mode.demo || !settings.show_in_tray {
@@ -252,7 +256,7 @@ impl NotificationCenter {
             #[cfg(target_os = "linux")]
             desktop_avatar_cache: HashMap::new(),
             #[cfg(target_os = "macos")]
-            mac: mac_native::MacState::start(),
+            mac,
             last_tray_presence,
             app_icon,
             shown_badge: None,
@@ -635,7 +639,11 @@ impl NotificationCenter {
         // Notification Center plays the macOS sound itself, which Focus can silence. It needs no
         // download, so it plays in the demo too.
         #[cfg(target_os = "macos")]
-        if self.hand_to_native(outcome.id, decision.sound && audible, cx) {
+        if self.hand_to_native(
+            outcome.id,
+            message_alert(decision, audible, incoming.mentions_me),
+            cx,
+        ) {
             return;
         }
         if decision.sound && audible && !self.app.read(cx).mode.demo {
@@ -671,7 +679,7 @@ impl NotificationCenter {
         }
         let sound = decision.sound && self.throttle.allow(&message.conversation_id, now);
         #[cfg(target_os = "macos")]
-        if self.hand_to_native(id, sound, cx) {
+        if self.hand_to_native(id, Alert::of(sound), cx) {
             return;
         }
         if sound {
@@ -709,7 +717,7 @@ impl NotificationCenter {
         self.app
             .update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
         #[cfg(target_os = "macos")]
-        if self.hand_to_native(id, false, cx) {
+        if self.hand_to_native(id, Alert::Silent, cx) {
             return;
         }
         self.sync_windows(cx);
@@ -767,7 +775,7 @@ impl NotificationCenter {
                 .to_string();
         }
         #[cfg(target_os = "macos")]
-        if self.hand_to_native(id, decision.sound, cx) {
+        if self.hand_to_native(id, Alert::of(decision.sound), cx) {
             return;
         }
         if decision.sound && !self.app.read(cx).mode.demo {
@@ -859,7 +867,7 @@ impl NotificationCenter {
                 .to_string();
         }
         #[cfg(target_os = "macos")]
-        if self.hand_to_native(id, decision.sound, cx) {
+        if self.hand_to_native(id, Alert::of(decision.sound), cx) {
             return;
         }
         if decision.sound && !self.demo_mode {

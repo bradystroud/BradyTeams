@@ -21,7 +21,7 @@ mod macos_notifications;
 #[cfg(target_os = "macos")]
 pub use macos_notifications::{
     MAC_OPEN_ACTION, MacAccess, MacAction, MacCategory, MacEvent, MacNotification,
-    MacNotifications, bundle_identifier,
+    MacNotifications, bundle_identifier, remove_all_delivered,
 };
 #[cfg(not(windows))]
 mod stub;

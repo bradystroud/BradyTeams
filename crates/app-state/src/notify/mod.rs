@@ -2,6 +2,7 @@ pub mod desktop_payload;
 pub mod incoming;
 pub mod layout;
 pub mod native;
+pub mod native_gate;
 pub mod pause;
 pub mod rules;
 pub mod settings;

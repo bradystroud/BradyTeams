@@ -295,6 +295,7 @@ settings:
     style_native: macOS (Notification Center)
     style_in_app: In-app
     style_denied: "Notifications are off for BradyTeams in System Settings, so they show in the app"
+    style_waiting: "macOS is asking whether BradyTeams may show notifications. Until you answer, they show in the app"
     style_unavailable: "Notification Center needs the BradyTeams app, so notifications show in the app"
     open_system_settings: Open System Settings
   appearance:

@@ -421,8 +421,26 @@ impl ToastStack {
     }
 
     /// Puts back a toast that was taken out with [`ToastStack::remove`], as a new toast with its
-    /// own timer. Used when the OS notification center refuses a notification.
+    /// own timer. Used when the OS notification center refuses a notification. A chat message
+    /// joins the chat's toast if one is up, as a new message would.
     pub fn readmit(&mut self, mut toast: ToastModel, now: Instant) -> u64 {
+        let joins = toast.agent.is_none() && !toast.status_change && toast.org.is_none();
+        if joins
+            && let Some(existing) = self.toasts.iter_mut().find(|existing| {
+                existing.takes_new_messages() && existing.conversation_id == toast.conversation_id
+            })
+        {
+            existing.count += toast.count;
+            existing.mentions_me |= toast.mentions_me;
+            existing.urgent |= toast.urgent;
+            existing.message_id = toast.message_id;
+            existing.sender_id = toast.sender_id;
+            existing.sender_name = toast.sender_name;
+            existing.preview = toast.preview;
+            let mention = existing.mentions_me;
+            existing.timer.restart(now, mention);
+            return existing.id;
+        }
         self.next_id += 1;
         toast.id = self.next_id;
         toast.queued = self.toasts.len() >= MAX_VISIBLE;
@@ -812,5 +830,21 @@ mod tests {
         assert!(!toast.timer.expired(later + MESSAGE_DURATION));
         assert!(toast.timer.expired(later + MENTION_DURATION));
         assert!(stack.push(&incoming("b", false), later).id > readmitted);
+    }
+
+    #[test]
+    fn readmitted_messages_of_one_chat_join_one_toast() {
+        let mut stack = ToastStack::default();
+        let now = Instant::now();
+        let first = stack.push(&incoming("a", false), now).id;
+        let first = stack.remove(first).unwrap();
+        let second = stack.push(&incoming("a", true), now).id;
+        let second = stack.remove(second).unwrap();
+        let shown = stack.readmit(first, now);
+        assert_eq!(stack.readmit(second, now), shown);
+        let toast = stack.get(shown).unwrap();
+        assert_eq!(toast.count, 2);
+        assert!(toast.mentions_me);
+        assert_eq!(stack.visible().len(), 1);
     }
 }
