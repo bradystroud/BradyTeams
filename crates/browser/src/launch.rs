@@ -365,6 +365,66 @@ impl SystemLauncher {
     }
 }
 
+/// Next to the profile folder: the file an app process locks while it drives that profile.
+#[cfg(unix)]
+const PROFILE_CLAIM_SUFFIX: &str = ".claim";
+/// A process that just quit (restart, sign-out) may hold its claim a moment longer.
+#[cfg(unix)]
+const PROFILE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(unix)]
+const PROFILE_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// The profiles this process has claimed, with the locked files. Kept until the process
+/// exits: the lock is the claim.
+#[cfg(unix)]
+static PROFILE_CLAIMS: std::sync::Mutex<Vec<(String, std::fs::File)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+impl SystemLauncher {
+    /// Takes the profile for this process. A browser on a DevTools pipe is never shared:
+    /// every app process stops the browsers it finds on the profile and starts its own, so
+    /// two processes on one profile would end each other's browser for as long as both run.
+    /// The second one gets an error instead.
+    fn claim_profile(&self) -> Result<(), BrowserError> {
+        use std::os::fd::AsRawFd as _;
+
+        let path = format!("{}{PROFILE_CLAIM_SUFFIX}", self.config.profile);
+        let mut claims = PROFILE_CLAIMS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if claims.iter().any(|(claimed, _)| *claimed == path) {
+            return Ok(());
+        }
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let give_up = std::time::Instant::now() + PROFILE_CLAIM_WAIT;
+        // SAFETY: `file` is open for the whole call; flock only takes its descriptor.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(error.into());
+            }
+            if std::time::Instant::now() >= give_up {
+                return Err(BrowserError::Launch(std::io::Error::other(
+                    "another running instance of the app uses this sign-in browser profile",
+                )));
+            }
+            std::thread::sleep(PROFILE_CLAIM_POLL);
+        }
+        claims.push((path, file));
+        Ok(())
+    }
+}
+
 impl Launcher for SystemLauncher {
     fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError> {
         let mut child = self.command(request, false)?.spawn()?;
@@ -376,16 +436,21 @@ impl Launcher for SystemLauncher {
 
     #[cfg(unix)]
     fn spawn_piped(&self, request: &LaunchRequest) -> Result<PipedBrowser, BrowserError> {
+        self.claim_profile()?;
         let mut command = self.command(request, true)?;
+        // macOS has no pipe2: a pipe end is inheritable for a moment after it is made. Two
+        // browsers started at once could each take the other's ends and keep it alive.
+        let one_at_a_time = debug_pipe::SPAWNING.lock();
         let pipes = debug_pipe::Pipes::new()?;
         pipes.hand_to(&mut command);
         let mut child = command.spawn()?;
-        let (reader, writer) = pipes.into_app_ends()?;
         let (gone, exited) = watch::channel(false);
         std::thread::spawn(move || {
             let _ = child.wait();
             gone.send_replace(true);
         });
+        let (reader, writer) = pipes.into_app_ends()?;
+        drop(one_at_a_time);
         Ok(PipedBrowser {
             reader: Box::new(reader),
             writer: Box::new(writer),
@@ -394,6 +459,8 @@ impl Launcher for SystemLauncher {
     }
 
     fn stop_profile_browsers(&self) -> Result<(), BrowserError> {
+        #[cfg(unix)]
+        self.claim_profile()?;
         crate::process::stop_profile_browsers(self.config.platform, &self.config.profile)
     }
 
@@ -470,6 +537,17 @@ mod debug_pipe {
         }
         // SAFETY: `copy` was just made and nothing else owns it.
         Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+
+    /// Held while a browser's pipe ends exist outside close-on-exec.
+    pub(super) static SPAWNING: SpawnTurn = SpawnTurn(std::sync::Mutex::new(()));
+
+    pub(super) struct SpawnTurn(std::sync::Mutex<()>);
+
+    impl SpawnTurn {
+        pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.0.lock().unwrap_or_else(|error| error.into_inner())
+        }
     }
 
     impl Pipes {
@@ -719,6 +797,31 @@ mod tests {
                 .any(|argument| argument.contains("headless") || argument.contains("user-agent"))
         );
         assert_eq!(&arguments[4..], ["https://a/", "https://b/"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_another_process_holds_is_refused_and_ones_own_is_taken_once() {
+        use std::os::fd::AsRawFd as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let launcher = |name: &str| {
+            let mut config = crate::config::Config::detect().unwrap();
+            config.profile = folder.path().join(name).display().to_string();
+            SystemLauncher::new(config)
+        };
+        // Another open of the file stands in for another process: flock is per open.
+        let held = folder.path().join(format!("held{PROFILE_CLAIM_SUFFIX}"));
+        let other = std::fs::File::create(&held).unwrap();
+        // SAFETY: `other` is open; flock only takes its descriptor.
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let refused = launcher("held").claim_profile().unwrap_err();
+        assert!(refused.to_string().contains("another running instance"));
+        drop(other);
+        launcher("held").claim_profile().unwrap();
+
+        launcher("free").claim_profile().unwrap();
+        launcher("free").claim_profile().unwrap();
     }
 
     #[test]

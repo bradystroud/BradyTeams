@@ -308,7 +308,7 @@ impl CdpPipe {
         // The session is registered on the reader task, before it reads on: no event of the
         // new session can pass unseen.
         let reply: Reply = Box::new(move |outcome| {
-            let session = outcome.and_then(|result| {
+            let mut session = outcome.and_then(|result| {
                 result["sessionId"]
                     .as_str()
                     .map(str::to_owned)
@@ -317,8 +317,16 @@ impl CdpPipe {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            if let Ok(session) = &session {
-                shared.state().sessions.insert(session.clone(), sink);
+            if let Ok(id) = &session {
+                let mut state = shared.state();
+                // A pipe that closed meanwhile has ended its sessions already; one added now
+                // would never see its events end.
+                if state.outgoing.is_some() {
+                    state.sessions.insert(id.clone(), sink);
+                } else {
+                    drop(state);
+                    session = Err(closed());
+                }
             }
             if let Err(Ok(session)) = sender.send(session) {
                 CdpPipe { shared }.detach(&session);

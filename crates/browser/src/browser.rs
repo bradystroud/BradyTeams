@@ -383,7 +383,11 @@ impl Browser {
 
     pub async fn is_running(&self) -> bool {
         if let Some(pipe) = &self.inner.pipe {
-            return pipe.is_running();
+            // A process that is there but answers nothing is not a running browser, as with
+            // a debugging port that no longer answers.
+            let wait = self.inner.timeouts.probe;
+            let version = pipe.call("Browser.getVersion", json!({}), wait);
+            return pipe.is_running() && version.await.is_ok();
         }
         let running = if self.inner.bidi.is_none() {
             self.version().await.is_some()

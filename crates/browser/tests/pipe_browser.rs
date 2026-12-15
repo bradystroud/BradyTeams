@@ -27,6 +27,8 @@ struct Fake {
     opened: usize,
     sessions: usize,
     hung: bool,
+    /// The process stays but answers nothing.
+    frozen: bool,
     ignore_close: bool,
     fail: bool,
     /// The process dies before it reads its first command.
@@ -114,6 +116,7 @@ impl Launcher for FakeLauncher {
         state.tabs = numbered(&refs);
         state.attached.clear();
         state.hung = false;
+        state.frozen = false;
         state.ignore_close = false;
         let (app_writer, browser_reader) = tokio::io::duplex(64 * 1024);
         let (browser_writer, app_reader) = tokio::io::duplex(64 * 1024);
@@ -200,6 +203,9 @@ fn answer(state: &Mutex<Fake>, command: &Value) -> Option<Value> {
         let id = session.split('#').next()?.to_owned();
         state.tabs.iter().any(|(tab, _)| *tab == id).then_some(id)
     };
+    if state.frozen {
+        return None;
+    }
     let result = match (method, session) {
         ("Browser.getVersion", None) => json!({"product": "Chrome/154.0.0.1"}),
         ("Browser.close", None) => {
@@ -468,6 +474,21 @@ async fn stop_asks_the_browser_to_close_and_waits_for_the_process() {
     assert!(cookies.is_some() && cookies < close, "{commands:?}");
     assert_eq!(harness.launcher.log().last().unwrap(), "sweep");
     assert!(harness.port_untouched().await);
+}
+
+#[tokio::test]
+async fn a_browser_that_answers_nothing_is_not_running_and_is_replaced() {
+    let harness = harness().await;
+    harness.browser.ensure_running().await.unwrap();
+    harness.launcher.state.lock().unwrap().frozen = true;
+    assert!(!harness.browser.is_running().await);
+    harness.browser.ensure_running().await.unwrap();
+    assert!(harness.browser.is_running().await);
+    let launches = harness.launcher.log();
+    assert_eq!(
+        launches.iter().filter(|entry| *entry == "launch").count(),
+        2
+    );
 }
 
 #[tokio::test]

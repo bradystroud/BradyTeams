@@ -337,6 +337,33 @@ fn parse_profile_browser_pids(listing: &str, profile: &str) -> Vec<String> {
         .collect()
 }
 
+/// `ps` with a UTF-8 locale. In the empty environment of an app started from the Finder it
+/// writes every non-ASCII byte of a path as an escape, and no profile path would match.
+fn ps(arguments: &[&str]) -> Result<String, BrowserError> {
+    let output = crate::host::command("ps")
+        .args(arguments)
+        .env("LC_ALL", "en_US.UTF-8")
+        .output()?;
+    match output.status.code() {
+        // 1 is "no such process" for `-p`.
+        Some(0 | 1) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        _ => Err(BrowserError::Cdp("ps failed".into())),
+    }
+}
+
+/// Whether `pid` is, right now, the main process of a Chromium on `profile`. Asked again
+/// before each signal: the listing ages while an earlier browser is waited for, and a pid may
+/// have gone to another program since. `from_lock` is the pid Chromium wrote into the
+/// profile's own lock, which names the profile even where the command line cannot be matched.
+fn is_profile_browser(pid: &str, profile: &str, from_lock: bool) -> Result<bool, BrowserError> {
+    if !is_chrome_image(&ps(&["-p", pid, "-o", "comm="])?) {
+        return Ok(false);
+    }
+    let command = ps(&["-p", pid, "-ww", "-o", "command="])?;
+    Ok(!command.contains(" --type=")
+        && (from_lock || command_runs_chromium_profile(&command, profile)))
+}
+
 /// Stops every Chromium still running on `profile`: SIGTERM, then SIGKILL. The app starts its
 /// Chromium on a DevTools pipe and never joins a running one. A browser left on the profile,
 /// by a run that was killed or by a version that used a debugging port, would swallow the
@@ -345,11 +372,26 @@ pub(crate) fn stop_profile_browsers(platform: Platform, profile: &str) -> Result
     if !matches!(platform, Platform::Linux | Platform::Macos) {
         return Ok(());
     }
-    let listing = run("ps", &["-axww", "-o", "pid=,command="])?;
-    for pid in parse_profile_browser_pids(&listing, profile) {
+    let listing = ps(&["-axww", "-o", "pid=,command="])?;
+    let mut pids: Vec<(String, bool)> = parse_profile_browser_pids(&listing, profile)
+        .into_iter()
+        .map(|pid| (pid, false))
+        .collect();
+    if let Some(locked) = profile_lock_pid(profile).filter(|pid| alive(*pid)) {
+        let locked = locked.to_string();
+        if !pids.iter().any(|(pid, _)| *pid == locked) {
+            pids.push((locked, true));
+        }
+    }
+    for (pid, from_lock) in pids {
+        if !is_profile_browser(&pid, profile, from_lock)? {
+            continue;
+        }
         log::info!("stopping a browser left on the profile (pid {pid})");
         let now = Instant::now();
-        if stop_pid(platform, &pid, now, now + PROFILE_EXIT_WAIT).is_ok() {
+        if stop_pid(platform, &pid, now, now + PROFILE_EXIT_WAIT).is_ok()
+            || !is_profile_browser(&pid, profile, from_lock)?
+        {
             continue;
         }
         kill_pid(platform, &pid)?;
@@ -575,6 +617,19 @@ mod tests {
             "/app/chromium/chrome --remote-debugging-port=9222",
             profile
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_is_no_chromium_is_never_a_profile_browser() {
+        // This test binary: its command line is made to name the profile by passing it on,
+        // and even the pid from the profile's lock does not make it a browser.
+        let own = std::process::id().to_string();
+        let profile = "/tmp/rusty-teams-chrome";
+        assert!(!is_profile_browser(&own, profile, false).unwrap());
+        assert!(!is_profile_browser(&own, profile, true).unwrap());
+        // A pid that is gone.
+        assert!(!is_profile_browser("999999999", profile, true).unwrap());
     }
 
     #[test]
