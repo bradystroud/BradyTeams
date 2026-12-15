@@ -5,7 +5,7 @@
 //! the user refused or did not answer its prompt) may still hold a valid session, which an
 //! unread write would replace: the sets wait, and the keychain is read again now and then.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ pub(crate) struct VaultSaver {
     sender: Mutex<Option<Sender<String>>>,
     /// Sets sent and not yet written, held back or replaced by a newer one.
     pending: Arc<AtomicUsize>,
+    /// The newest set taken did not reach the keychain: its write failed, or it is held back.
+    unsaved: Arc<AtomicBool>,
 }
 
 impl VaultSaver {
@@ -50,14 +52,17 @@ impl VaultSaver {
     ) -> Arc<Self> {
         let (sender, saves) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
+        let unsaved = Arc::new(AtomicBool::new(false));
         let saver = Arc::new(VaultSaver {
             sender: Mutex::new(Some(sender)),
             pending: pending.clone(),
+            unsaved: unsaved.clone(),
         });
         let answers = answers(&saver);
+        let progress = Progress { pending, unsaved };
         std::thread::Builder::new()
             .name("webkit-cookie-vault".into())
-            .spawn(move || run(vault.as_ref(), saves, &pending, log, retry, answers))
+            .spawn(move || run(vault.as_ref(), saves, &progress, log, retry, answers))
             .expect("a thread for the cookie vault");
         saver
     }
@@ -74,8 +79,9 @@ impl VaultSaver {
         }
     }
 
-    /// Waits up to `wait` for the sets sent so far to be written or held back; `false` when
-    /// one is still being written.
+    /// Waits up to `wait` for the sets sent so far to be written. `true` only when the newest
+    /// one reached the keychain: `false` while one is still being written, or when the newest
+    /// write failed or is held back because the keychain could not be read.
     pub(crate) fn flush(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         while self.pending.load(Ordering::SeqCst) > 0 {
@@ -84,7 +90,7 @@ impl VaultSaver {
             }
             std::thread::sleep(FLUSH_POLL);
         }
-        true
+        !self.unsaved.load(Ordering::SeqCst)
     }
 
     /// No set is accepted after this; the thread ends once it wrote the last one.
@@ -95,10 +101,16 @@ impl VaultSaver {
     }
 }
 
+/// What [`VaultSaver::flush`] reads of the thread's work.
+struct Progress {
+    pending: Arc<AtomicUsize>,
+    unsaved: Arc<AtomicBool>,
+}
+
 fn run(
     vault: &dyn CookieVault,
     saves: Receiver<String>,
-    pending: &AtomicUsize,
+    progress: &Progress,
     log: fn(&str),
     retry: Duration,
     answers: Answers,
@@ -132,12 +144,12 @@ fn run(
                     cookies = newer;
                     taken += 1;
                 }
-                if readable {
-                    write(vault, &cookies, log);
-                } else {
+                let saved = readable && write(vault, &cookies, log);
+                if !readable {
                     held = Some(cookies);
                 }
-                pending.fetch_sub(taken, Ordering::SeqCst);
+                progress.unsaved.store(!saved, Ordering::SeqCst);
+                progress.pending.fetch_sub(taken, Ordering::SeqCst);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -150,7 +162,8 @@ fn run(
                 log("webkit: saved cookies readable again, none were saved");
                 readable = true;
                 if let Some(cookies) = held.take() {
-                    write(vault, &cookies, log);
+                    let saved = write(vault, &cookies, log);
+                    progress.unsaved.store(!saved, Ordering::SeqCst);
                 }
             }
             Ok(Some(saved)) => {
@@ -172,11 +185,16 @@ fn run(
     }
 }
 
-fn write(vault: &dyn CookieVault, cookies: &str, log: fn(&str)) {
-    if let Err(error) = vault.save(cookies) {
-        log(&format!(
-            "webkit: cookies not saved to the keychain: {error}"
-        ));
+/// Whether the set reached the keychain.
+fn write(vault: &dyn CookieVault, cookies: &str, log: fn(&str)) -> bool {
+    match vault.save(cookies) {
+        Ok(()) => true,
+        Err(error) => {
+            log(&format!(
+                "webkit: cookies not saved to the keychain: {error}"
+            ));
+            false
+        }
     }
 }
 
@@ -192,6 +210,8 @@ mod tests {
     struct FakeKeychain {
         reads: Mutex<VecDeque<Result<Option<String>, String>>>,
         saved: Mutex<Vec<String>>,
+        /// Saves fail while this is set, as with a keychain that refuses the write.
+        refusing: AtomicBool,
     }
 
     impl FakeKeychain {
@@ -206,6 +226,7 @@ mod tests {
             Arc::new(FakeKeychain {
                 reads: Mutex::new(reads),
                 saved: Mutex::default(),
+                refusing: AtomicBool::new(false),
             })
         }
 
@@ -222,6 +243,9 @@ mod tests {
 
         fn save(&self, cookies: &str) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(2));
+            if self.refusing.load(Ordering::SeqCst) {
+                return Err("refused".into());
+            }
             self.saved.lock().unwrap().push(cookies.to_owned());
             Ok(())
         }
@@ -271,14 +295,29 @@ mod tests {
         let (saver, first, late) = start(&keychain, Duration::from_millis(30));
         assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Unreadable));
         saver.save("empty".into());
-        // Held back, so a flush does not wait for it.
-        assert!(saver.flush(WAIT));
+        // Held back: a flush does not wait for it, and says it is not saved.
+        assert!(!saver.flush(WAIT));
         assert_eq!(late.recv_timeout(WAIT).as_deref(), Ok("old"));
         assert!(keychain.saved().is_empty());
         // Once read, the host's merged set is written.
         saver.save("merged".into());
         assert!(saver.flush(WAIT));
         assert_eq!(keychain.saved(), ["merged"]);
+    }
+
+    #[test]
+    fn a_flush_says_so_when_the_keychain_refused_the_newest_set() {
+        let keychain = FakeKeychain::reading(vec![Ok(None)]);
+        let (saver, first, _) = start(&keychain, WAIT);
+        assert_eq!(first.recv_timeout(WAIT), Ok(Loaded::Nothing));
+        keychain.refusing.store(true, Ordering::SeqCst);
+        saver.save("refused".into());
+        assert!(!saver.flush(WAIT));
+        assert!(keychain.saved().is_empty());
+        keychain.refusing.store(false, Ordering::SeqCst);
+        saver.save("written".into());
+        assert!(saver.flush(WAIT));
+        assert_eq!(keychain.saved(), ["written"]);
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn shut_down() {
     }
     host.saver.close();
     if !host.saver.flush(VAULT_FLUSH_WAIT) {
-        (host.config.log)("webkit: the last cookies did not reach the keychain in time");
+        (host.config.log)("webkit: the last cookies did not reach the keychain");
     }
     host.state.send_modify(|state| {
         state.ready = false;
