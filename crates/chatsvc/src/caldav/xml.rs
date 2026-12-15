@@ -1,5 +1,6 @@
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 #[derive(Debug, Clone, Default)]
 pub struct PropfindResponse {
@@ -18,16 +19,20 @@ pub struct PropfindResponse {
 
 pub fn parse_multistatus(xml: &str) -> Vec<PropfindResponse> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut responses = Vec::new();
     let mut current = PropfindResponse::default();
     let mut in_response = false;
     let mut buf = Vec::new();
     let mut path: Vec<String> = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let local = local_name(&e.name().as_ref());
+    let mut text = String::new();
+    while let Ok(event) = reader.read_event_into(&mut buf) {
+        match event {
+            Event::Text(t) => text.push_str(&t),
+            Event::CData(t) => text.push_str(&t),
+            Event::GeneralRef(reference) => push_reference(&mut text, &reference),
+            Event::Start(e) => {
+                note_multistatus_text(&mut current, &path, in_response, &mut text);
+                let local = local_name(e.name().as_ref());
                 path.push(local.clone());
                 if local == "response" {
                     in_response = true;
@@ -36,35 +41,18 @@ pub fn parse_multistatus(xml: &str) -> Vec<PropfindResponse> {
                 if local == "calendar" && path.iter().any(|p| p == "resourcetype") {
                     current.resource_type_calendar = true;
                 }
-                if local == "comp" {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == "name"
-                            && attr
-                                .unescape_value()
-                                .map(|v| v.eq_ignore_ascii_case("VEVENT"))
-                                .unwrap_or(false)
-                        {
-                            current.supports_vevent = true;
-                        }
-                    }
+                if local == "comp" && names_vevent(&e) {
+                    current.supports_vevent = true;
                 }
             }
-            Ok(Event::Empty(e)) => {
-                let local = local_name(&e.name().as_ref());
+            Event::Empty(e) => {
+                note_multistatus_text(&mut current, &path, in_response, &mut text);
+                let local = local_name(e.name().as_ref());
                 if local == "calendar" && path.iter().any(|p| p == "resourcetype") {
                     current.resource_type_calendar = true;
                 }
-                if local == "comp" {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == "name"
-                            && attr
-                                .unescape_value()
-                                .map(|v| v.eq_ignore_ascii_case("VEVENT"))
-                                .unwrap_or(false)
-                        {
-                            current.supports_vevent = true;
-                        }
-                    }
+                if local == "comp" && names_vevent(&e) {
+                    current.supports_vevent = true;
                 }
                 if local == "write" || local == "write-content" || local == "all" {
                     if path.iter().any(|p| p == "current-user-privilege-set") {
@@ -72,44 +60,16 @@ pub fn parse_multistatus(xml: &str) -> Vec<PropfindResponse> {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
-                let text = t.unescape().unwrap_or_default().to_string();
-                let leaf = path.last().cloned().unwrap_or_default();
-                if !in_response {
-                    continue;
-                }
-                match leaf.as_str() {
-                    "href" => {
-                        if path.iter().any(|p| p == "current-user-principal") {
-                            current.current_user_principal = Some(text);
-                        } else if path.iter().any(|p| p == "calendar-home-set") {
-                            current.calendar_home_set = Some(text);
-                        } else if path.iter().any(|p| p == "calendar-user-address-set") {
-                            current.calendar_user_addresses.push(text);
-                        } else if path.iter().any(|p| p == "schedule-outbox-URL") {
-                            current.schedule_outbox = Some(text);
-                        } else if current.href.is_empty() {
-                            current.href = text;
-                        }
-                    }
-                    "displayname" => current.displayname = Some(text),
-                    "calendar-color" | "color" => current.calendar_color = Some(text),
-                    "getctag" | "getetag" => {
-                        current.getctag = Some(text.trim_matches('"').to_owned())
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                let local = local_name(&e.name().as_ref());
+            Event::End(e) => {
+                note_multistatus_text(&mut current, &path, in_response, &mut text);
+                let local = local_name(e.name().as_ref());
                 if local == "response" && in_response {
                     responses.push(std::mem::take(&mut current));
                     in_response = false;
                 }
                 path.pop();
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -117,59 +77,85 @@ pub fn parse_multistatus(xml: &str) -> Vec<PropfindResponse> {
     responses
 }
 
+fn note_multistatus_text(
+    current: &mut PropfindResponse,
+    path: &[String],
+    in_response: bool,
+    pending: &mut String,
+) {
+    let Some(text) = take_text(pending) else {
+        return;
+    };
+    if !in_response {
+        return;
+    }
+    match path.last().map(String::as_str).unwrap_or_default() {
+        "href" => {
+            if path.iter().any(|p| p == "current-user-principal") {
+                current.current_user_principal = Some(text);
+            } else if path.iter().any(|p| p == "calendar-home-set") {
+                current.calendar_home_set = Some(text);
+            } else if path.iter().any(|p| p == "calendar-user-address-set") {
+                current.calendar_user_addresses.push(text);
+            } else if path.iter().any(|p| p == "schedule-outbox-URL") {
+                current.schedule_outbox = Some(text);
+            } else if current.href.is_empty() {
+                current.href = text;
+            }
+        }
+        "displayname" => current.displayname = Some(text),
+        "calendar-color" | "color" => current.calendar_color = Some(text),
+        "getctag" | "getetag" => current.getctag = Some(text.trim_matches('"').to_owned()),
+        _ => {}
+    }
+}
+
+fn names_vevent(element: &BytesStart<'_>) -> bool {
+    element.attributes().flatten().any(|attr| {
+        local_name(attr.key.as_ref()) == "name"
+            && attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map(|v| v.eq_ignore_ascii_case("VEVENT"))
+                .unwrap_or(false)
+    })
+}
+
 pub fn parse_calendar_query(xml: &str) -> Vec<(String, Option<String>, String)> {
     // href, etag, calendar-data
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut out = Vec::new();
-    let mut href = String::new();
-    let mut etag = None;
-    let mut data = String::new();
+    let mut item = CalendarItem::default();
     let mut in_response = false;
     let mut path: Vec<String> = Vec::new();
     let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let local = local_name(&e.name().as_ref());
+    let mut text = String::new();
+    while let Ok(event) = reader.read_event_into(&mut buf) {
+        match event {
+            Event::Text(t) => text.push_str(&t),
+            Event::CData(t) => text.push_str(&t),
+            Event::GeneralRef(reference) => push_reference(&mut text, &reference),
+            Event::Start(e) => {
+                note_calendar_text(&mut item, &path, in_response, &mut text);
+                let local = local_name(e.name().as_ref());
                 path.push(local.clone());
                 if local == "response" {
                     in_response = true;
-                    href.clear();
-                    etag = None;
-                    data.clear();
+                    item = CalendarItem::default();
                 }
             }
-            Ok(Event::Text(t)) => {
-                if !in_response {
-                    continue;
-                }
-                let text = t.unescape().unwrap_or_default().to_string();
-                let leaf = path.last().cloned().unwrap_or_default();
-                match leaf.as_str() {
-                    "href" if href.is_empty() => href = text,
-                    "getetag" => etag = Some(text.trim_matches('"').to_owned()),
-                    "calendar-data" => data.push_str(&text),
-                    _ => {}
-                }
-            }
-            Ok(Event::CData(t)) => {
-                if path.last().map(|s| s.as_str()) == Some("calendar-data") {
-                    data.push_str(&String::from_utf8_lossy(&t));
-                }
-            }
-            Ok(Event::End(e)) => {
-                let local = local_name(&e.name().as_ref());
+            Event::Empty(_) => note_calendar_text(&mut item, &path, in_response, &mut text),
+            Event::End(e) => {
+                note_calendar_text(&mut item, &path, in_response, &mut text);
+                let local = local_name(e.name().as_ref());
                 if local == "response" && in_response {
-                    if !data.is_empty() {
-                        out.push((href.clone(), etag.clone(), data.clone()));
+                    if !item.data.is_empty() {
+                        out.push((item.href.clone(), item.etag.clone(), item.data.clone()));
                     }
                     in_response = false;
                 }
                 path.pop();
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -177,9 +163,55 @@ pub fn parse_calendar_query(xml: &str) -> Vec<(String, Option<String>, String)> 
     out
 }
 
-fn local_name(name: &[u8]) -> String {
-    let full = String::from_utf8_lossy(name);
-    let after_ns = full.rsplit('}').next().unwrap_or(&full);
+#[derive(Default)]
+struct CalendarItem {
+    href: String,
+    etag: Option<String>,
+    data: String,
+}
+
+fn note_calendar_text(
+    item: &mut CalendarItem,
+    path: &[String],
+    in_response: bool,
+    pending: &mut String,
+) {
+    let Some(text) = take_text(pending) else {
+        return;
+    };
+    if !in_response {
+        return;
+    }
+    match path.last().map(String::as_str).unwrap_or_default() {
+        "href" if item.href.is_empty() => item.href = text,
+        "getetag" => item.etag = Some(text.trim_matches('"').to_owned()),
+        "calendar-data" => item.data.push_str(&text),
+        _ => {}
+    }
+}
+
+/// The reader reports the text of one element in pieces: plain text, CDATA sections and each
+/// `&...;` reference are events of their own. The pieces are joined in `pending` and read as one
+/// text when the next tag comes; white space around the whole text is dropped then, never
+/// around a piece.
+fn take_text(pending: &mut String) -> Option<String> {
+    let text = pending.trim_matches([' ', '\t', '\r', '\n']).to_owned();
+    pending.clear();
+    (!text.is_empty()).then_some(text)
+}
+
+/// A reference to an entity this parser does not know adds nothing: the document's DTD is
+/// never read, so only character references and the five entities of XML have a value.
+fn push_reference(text: &mut String, reference: &BytesRef<'_>) {
+    match reference.resolve_char_ref() {
+        Ok(Some(character)) => text.push(character),
+        Ok(None) => text.push_str(resolve_predefined_entity(reference).unwrap_or_default()),
+        Err(_) => {}
+    }
+}
+
+fn local_name(name: &str) -> String {
+    let after_ns = name.rsplit('}').next().unwrap_or(name);
     after_ns
         .rsplit(':')
         .next()
