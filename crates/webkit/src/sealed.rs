@@ -15,6 +15,8 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 
 const MAGIC: &[u8; 8] = b"RTWKSNAP";
+/// Every change to this file's layout or to the snapshot's JSON (`crate::snapshot`) must bump
+/// it: a build opens only its own version, and treats any other as no snapshot.
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = MAGIC.len() + 1;
 const KEY_LEN: usize = 32;
@@ -30,8 +32,9 @@ pub trait KeySlot: Send + Sync {
 /// Why a saved snapshot did not come back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
-    /// The key could not be read (a locked Keychain, a refused prompt). The snapshot may still
-    /// be good, so nothing may replace it until a read succeeds.
+    /// The key or the file could not be read (a locked Keychain, a refused prompt, a file the
+    /// process may not read). The snapshot may still be good, so nothing may replace it until a
+    /// read succeeds.
     Unreadable(String),
     /// The snapshot cannot be opened: damaged, of another version, or its key is gone or wrong.
     /// The view starts signed out, and its next snapshot replaces this one.
@@ -100,7 +103,11 @@ impl SessionVault for SealedFile {
         let sealed = match std::fs::read(&self.path) {
             Ok(sealed) => sealed,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(LoadError::Discarded(format!("not readable: {error}"))),
+            Err(error) => {
+                return Err(LoadError::Unreadable(format!(
+                    "the snapshot file is not readable: {error}"
+                )));
+            }
         };
         let key = match self.slot.load() {
             Err(error) => return Err(LoadError::Unreadable(error)),
@@ -320,6 +327,16 @@ mod tests {
         slot.unreadable
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(file.load(), Ok(Some(b"session".to_vec())));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_unreadable_not_discarded() {
+        let folder = tempfile::tempdir().unwrap();
+        // A folder in the file's place: reading it fails with an error other than NotFound.
+        std::fs::create_dir(folder.path().join("webkit-session")).unwrap();
+        let slot = Arc::new(FakeSlot::default());
+        let file = sealed_file(folder.path(), &slot);
+        assert!(matches!(file.load(), Err(LoadError::Unreadable(_))));
     }
 
     #[test]

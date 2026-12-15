@@ -62,10 +62,17 @@ impl Snapshot {
         serde_json::to_vec(self).unwrap_or_default()
     }
 
-    /// A saved snapshot, without the cookies that expired meanwhile.
+    /// A saved snapshot, without the cookies that expired meanwhile. The error says where the
+    /// JSON broke, never what it holds: serde's own message may quote a value.
     pub(crate) fn read(bytes: &[u8], now: f64) -> Result<Snapshot, String> {
-        let mut snapshot: Snapshot =
-            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let mut snapshot: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
+            format!(
+                "{:?} error at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            )
+        })?;
         snapshot.cookies.retain(|cookie| cookie.expires > now);
         Ok(snapshot)
     }
@@ -98,7 +105,7 @@ impl Snapshot {
     pub(crate) fn storage(&self) -> Result<Vec<u8>, String> {
         STANDARD
             .decode(&self.storage)
-            .map_err(|error| error.to_string())
+            .map_err(|_| "its local storage is not valid base64".to_owned())
     }
 }
 
@@ -225,10 +232,20 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_snapshot_is_an_error() {
+    fn a_damaged_snapshot_is_an_error_that_quotes_no_value() {
         assert!(Snapshot::read(b"not json", NOW).is_err());
-        let bad_storage = br#"{"cookies":[],"storage":"not base64!"}"#;
-        assert!(Snapshot::read(bad_storage, NOW).unwrap().storage().is_err());
+        // serde's own message would quote the string: invalid type: string "SECRET-VALUE".
+        let wrong_type = br#"{"cookies":[{"name":"n","value":"v","domain":"d","path":"/",
+            "secure":true,"http_only":true,"same_site":null,"expires":"SECRET-VALUE"}],
+            "storage":""}"#;
+        let error = Snapshot::read(wrong_type, NOW).unwrap_err();
+        assert!(!error.contains("SECRET"), "{error}");
+        let bad_storage = br#"{"cookies":[],"storage":"SECRET!"}"#;
+        let error = Snapshot::read(bad_storage, NOW)
+            .unwrap()
+            .storage()
+            .unwrap_err();
+        assert!(!error.contains("SECRET"), "{error}");
     }
 
     #[test]
