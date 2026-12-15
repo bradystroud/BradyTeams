@@ -4,7 +4,9 @@
 //!
 //! It also proves that persistent cookies never reach WebKit's cookie file: the file is watched
 //! for the whole run, and a second process gets the cookies back from the keychain alone. The
-//! keychain item uses a service of its own and is deleted at the end.
+//! keychain item uses a service of its own and is deleted at the end. Further processes show
+//! when WebKit writes that file: not while the store is open once no persistent cookie is
+//! left, but when the process ends, even when it is killed.
 //!
 //! WebKit needs the main thread, which libtest keeps for itself, so this test has its own `main`.
 //! It touches no Microsoft page and opens no window unless `WEBKIT_LIVE_WINDOW` is set.
@@ -22,12 +24,17 @@ fn main() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    if let [store, control, ..] = after(macos::REMOVE).as_slice() {
-        macos::remove(store, control);
+    let removed = after(macos::REMOVE);
+    if !removed.is_empty() {
+        macos::remove(&removed);
         return;
     }
     if let [store, tag, ..] = after(macos::RESTORE).as_slice() {
         macos::restore(store, tag);
+        return;
+    }
+    if let [store, secret, end, ..] = after(macos::ON_DISK).as_slice() {
+        macos::on_disk(store, secret, end);
         return;
     }
     if !arguments
@@ -48,6 +55,7 @@ mod macos {
     use std::cell::Cell;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::Command;
     use std::rc::Rc;
@@ -85,6 +93,9 @@ mod macos {
 
     pub const REMOVE: &str = "--remove-store";
     pub const RESTORE: &str = "--restore";
+    pub const ON_DISK: &str = "--on-disk";
+    /// How the `ON_DISK` process ends.
+    const ENDS: [&str; 2] = ["exit", "kill"];
 
     pub fn run() {
         let show_window = std::env::var_os(SHOW_WINDOW).is_some();
@@ -99,7 +110,7 @@ mod macos {
             "a store that was never made counts as removed"
         );
         println!("removing a store that never existed: ok");
-        let secrets = [format!("K{tag}"), format!("W{tag}")];
+        let secrets = [format!("K{tag}"), format!("W{tag}"), format!("B{tag}")];
         let watch = CookieFileWatch::start(&store, &secrets);
         let before = web_content_processes();
         let transport = webkit::start(config(store, &origin, show_window, Some(PARK_DELAY)));
@@ -123,7 +134,10 @@ mod macos {
             .ok()
             .flatten()
             .unwrap_or_default();
-        if kept.contains(&format!("kept_{tag}")) && kept.contains(&format!("written_{tag}")) {
+        if kept.contains(&format!("kept_{tag}"))
+            && kept.contains(&format!("written_{tag}"))
+            && kept.contains(&format!("B{tag}-8"))
+        {
             println!("the persistent cookies are in the keychain: ok");
         } else {
             eprintln!("the keychain does not hold the persistent cookies");
@@ -133,20 +147,29 @@ mod macos {
         passed &= child(&[RESTORE, &store.to_string(), &tag]);
         passed &= watch.finish();
         let control = Uuid::new_v4();
-        let secret = format!("C{tag}");
-        passed &= control_cookie_reaches_disk(&control, &secret);
-        passed &= swept_off_disk(&control, &origin, &secret);
+        passed &= control_cookies_reach_disk(&control, &tag);
+        passed &= swept_off_disk(&control, &origin, &tag);
+        let ended: Vec<Uuid> = ENDS.iter().map(|_| Uuid::new_v4()).collect();
+        for (end, store) in ENDS.iter().zip(&ended) {
+            passed &= rewritten_when_the_process_ends(store, &tag, end);
+        }
 
         // As at a sign-out, the store goes at the start of a process that has no view yet:
         // WebKit keeps a store in use while its cached page processes live.
-        passed &= child(&[REMOVE, &store.to_string(), &control.to_string()]);
+        let mut stores = vec![store.to_string(), control.to_string()];
+        stores.extend(ended.iter().map(Uuid::to_string));
+        let mut arguments = vec![REMOVE];
+        arguments.extend(stores.iter().map(String::as_str));
+        passed &= child(&arguments);
         match passed {
             true => println!("live WebKit test passed"),
             false => std::process::exit(1),
         }
     }
 
-    /// The second process: the same store and keychain item, a new server and port.
+    /// The second process: the same store and keychain item, a new server and port. It ends
+    /// right after its page set a persistent cookie, before the host looked at the store:
+    /// WebKit would write that cookie to its file as the process ends.
     pub fn restore(store: &str, tag: &str) {
         application(false);
         let store: Uuid = store.parse().expect("a store identifier");
@@ -174,12 +197,14 @@ mod macos {
 
     /// Runs where the app's sign-out does: before anything made the application object, which
     /// GPUI creates itself as its own subclass.
-    pub fn remove(store: &str, control: &str) {
-        let store: Uuid = store.parse().expect("a store identifier");
-        let control: Uuid = control.parse().expect("a store identifier");
-        let failed = webkit::remove_data_stores(&[store, control], Duration::from_secs(20));
+    pub fn remove(stores: &[String]) {
+        let stores: Vec<Uuid> = stores
+            .iter()
+            .map(|store| store.parse().expect("a store identifier"))
+            .collect();
+        let failed = webkit::remove_data_stores(&stores, Duration::from_secs(20));
         let application_made = !unsafe { NSApp }.is_null();
-        let vaults = [TestVault::new(&store), TestVault::new(&control)];
+        let vaults: Vec<TestVault> = stores.iter().map(TestVault::new).collect();
         let deleted = vaults.iter().try_for_each(|vault| {
             vault
                 .entry()
@@ -352,29 +377,23 @@ mod macos {
         }
     }
 
-    /// A store the host does not run keeps a persistent cookie the way WebKit does by default.
-    /// Its cookie file must show the cookie; otherwise the watch above proves nothing.
-    fn control_cookie_reaches_disk(store: &Uuid, secret: &str) -> bool {
-        let mtm = MainThreadMarker::new().expect("main thread");
-        let id = NSUUID::from_string(&NSString::from_str(&store.to_string())).unwrap();
-        let data = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm) };
+    /// Sets `name` in a store the host does not run, as a session cookie without `expires`.
+    fn set_cookie(data: &WKWebsiteDataStore, name: &str, value: &str, expires: Option<f64>) {
         let text = |value: &str| -> Retained<AnyObject> { NSString::from_str(value).into() };
-        let keys: [&NSString; 5] = unsafe {
-            [
+        let mut keys: Vec<&NSString> = unsafe {
+            vec![
                 NSHTTPCookieName,
                 NSHTTPCookieValue,
                 NSHTTPCookieDomain,
                 NSHTTPCookiePath,
-                NSHTTPCookieExpires,
             ]
         };
-        let values: [Retained<AnyObject>; 5] = [
-            text("control"),
-            text(secret),
-            text("127.0.0.1"),
-            text("/"),
-            NSDate::dateWithTimeIntervalSinceNow(86_400.).into(),
-        ];
+        let mut values: Vec<Retained<AnyObject>> =
+            vec![text(name), text(value), text("127.0.0.1"), text("/")];
+        if let Some(seconds) = expires {
+            keys.push(unsafe { NSHTTPCookieExpires });
+            values.push(NSDate::dateWithTimeIntervalSinceNow(seconds).into());
+        }
         let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
         let properties = NSDictionary::from_slices(&keys, &values);
         let cookie = unsafe { NSHTTPCookie::cookieWithProperties(&properties) }.unwrap();
@@ -389,55 +408,146 @@ mod macos {
         while !set.get() && started.elapsed() < WAIT {
             spin(0.05);
         }
+    }
+
+    fn data_store(store: &Uuid) -> Retained<WKWebsiteDataStore> {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let id = NSUUID::from_string(&NSString::from_str(&store.to_string())).unwrap();
+        unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm) }
+    }
+
+    fn file_holds(store: &Uuid, secret: &str) -> bool {
+        std::fs::read(cookie_file(store))
+            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret))
+    }
+
+    /// A store the host does not run keeps persistent cookies the way WebKit does by default.
+    /// Its cookie file must show them; otherwise the watch above proves nothing. They stand for
+    /// cookies a crash left there: `older_` also has a newer value in the keychain, `left_` none.
+    fn control_cookies_reach_disk(store: &Uuid, tag: &str) -> bool {
+        let data = data_store(store);
+        let day = Some(86_400.);
+        set_cookie(&data, &format!("older_{tag}"), &format!("O{tag}"), day);
+        set_cookie(&data, &format!("left_{tag}"), &format!("L{tag}"), day);
         spin(COOKIE_FILE_SETTLE);
         drop(data);
-        let path = cookie_file(store);
-        let written = std::fs::read(&path)
-            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret));
+        let written =
+            file_holds(store, &format!("O{tag}")) && file_holds(store, &format!("L{tag}"));
         match written {
-            true => println!("control: a store without the vault writes the cookie to disk: ok"),
+            true => println!("control: a store without the vault writes its cookies to disk: ok"),
             false => eprintln!(
-                "control: no cookie in {}; the watch looks in the wrong place",
-                path.display()
+                "control: no cookies in {}; the watch looks in the wrong place",
+                cookie_file(store).display()
             ),
         }
         written
     }
 
-    /// The host on a store whose cookie file already holds a persistent cookie, as one made
-    /// before the vault: its first look moves the cookie into the keychain, and WebKit's next
-    /// write of the file leaves the cookie out.
-    fn swept_off_disk(store: &Uuid, origin: &str, secret: &str) -> bool {
+    /// The host on a store whose cookie file holds persistent cookies, as one a crash left
+    /// behind: the keychain's newer value wins, the cookie it lacks moves into it, and the file
+    /// goes.
+    fn swept_off_disk(store: &Uuid, origin: &str, tag: &str) -> bool {
+        let vault = TestVault::new(store);
+        let newer = json!({"cookies": [{
+            "name": format!("older_{tag}"),
+            "value": format!("N{tag}"),
+            "domain": "127.0.0.1",
+            "path": "/",
+            "secure": false,
+            "http_only": false,
+            "same_site": null,
+            "expires": unix_now() + 86_400. * 2.,
+        }]});
+        vault.save(&newer.to_string()).expect("a keychain item");
         let mut config = config(*store, origin, false, None);
         config.apps = &App::PERSONAL;
         config.load_start_pages = false;
         let transport = webkit::start(config);
-        let vault = TestVault::new(store);
         let started = Instant::now();
-        let mut kept = false;
-        while !kept && started.elapsed() < WAIT {
+        let mut kept = String::new();
+        while !kept.contains(&format!("L{tag}")) && started.elapsed() < WAIT {
             spin(0.1);
-            kept = vault
-                .load()
-                .ok()
-                .flatten()
-                .is_some_and(|cookies| cookies.contains(secret));
+            kept = vault.load().ok().flatten().unwrap_or_default();
         }
         spin(COOKIE_FILE_SETTLE);
         autoreleasepool(|_| webkit::shut_down());
         drop(transport);
-        let path = cookie_file(store);
-        let on_disk = std::fs::read(&path)
-            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret));
-        match (kept, on_disk) {
-            (true, false) => {
-                println!("a cookie already on disk moves to the keychain and leaves the file: ok");
+        let kept = vault.load().ok().flatten().unwrap_or_default();
+        let outcome = (
+            kept.contains(&format!("N{tag}")),
+            kept.contains(&format!("O{tag}")),
+            kept.contains(&format!("L{tag}")),
+            file_holds(store, &format!("O{tag}")) || file_holds(store, &format!("L{tag}")),
+        );
+        match outcome {
+            (true, false, true, false) => {
+                println!(
+                    "the keychain's value wins over the cookie file's, a cookie only on disk \
+                     moves to the keychain, and the file goes: ok"
+                );
                 true
             }
-            (kept, on_disk) => {
+            (newer, older, left, on_disk) => {
                 eprintln!(
-                    "sweep: in the keychain {kept}, still in {} {on_disk}",
-                    path.display()
+                    "sweep: keychain newer {newer}, older {older}, left {left}; still on disk \
+                     {on_disk} ({})",
+                    cookie_file(store).display()
+                );
+                false
+            }
+        }
+    }
+
+    /// A process without the host: a persistent cookie reaches the cookie file, then becomes a
+    /// session cookie. While the store is open WebKit leaves the file as it is; then the process
+    /// ends as `end` says.
+    pub fn on_disk(store: &str, secret: &str, end: &str) {
+        application(false);
+        let store: Uuid = store.parse().expect("a store identifier");
+        let data = data_store(&store);
+        set_cookie(&data, "lingering", secret, Some(86_400.));
+        let started = Instant::now();
+        while !file_holds(&store, secret) && started.elapsed() < WAIT {
+            spin(0.05);
+        }
+        set_cookie(&data, "lingering", secret, None);
+        spin(COOKIE_FILE_SETTLE);
+        if !file_holds(&store, secret) {
+            eprintln!("the cookie file changed while the store was open");
+            std::process::exit(1);
+        }
+        println!("while the store is open, a cookie made a session cookie stays in the file: ok");
+        if end == "kill" {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", &std::process::id().to_string()])
+                .status();
+            spin(WAIT.as_secs_f64());
+            std::process::exit(1);
+        }
+    }
+
+    fn rewritten_when_the_process_ends(store: &Uuid, tag: &str, end: &str) -> bool {
+        let secret = format!("E{end}{tag}");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([ON_DISK, &store.to_string(), &secret, end])
+            .status();
+        let ended_as_asked = status.is_ok_and(|status| match end {
+            "kill" => status.signal() == Some(9),
+            _ => status.success(),
+        });
+        let started = Instant::now();
+        while file_holds(store, &secret) && started.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let left = file_holds(store, &secret);
+        match (ended_as_asked, left) {
+            (true, false) => {
+                println!("the process ended ({end}) and WebKit wrote the file without it: ok");
+                true
+            }
+            (ended, left) => {
+                eprintln!(
+                    "on-disk process ({end}): ended as asked {ended}, still in the file {left}"
                 );
                 false
             }
@@ -612,6 +722,21 @@ mod macos {
             "{sent}"
         );
         println!("cookies (get, set, HttpOnly, sent to the server): ok");
+
+        // A burst of renewals of one cookie: the host looks once the store is quiet, and the
+        // last value is the one the store and the keychain keep.
+        evaluate(
+            &tab,
+            "(async () => { for (let n = 1; n <= 8; n++) { await fetch('/burst?n=' + n); \
+             await new Promise((done) => setTimeout(done, 60)); } })()",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let cookies = call(&tab, "Storage.getCookies", json!({})).await;
+        let burst = find_cookie(&cookies, &format!("burst_{tag}")).expect("the burst cookie");
+        assert_eq!(burst["value"], json!(format!("B{tag}-8")), "{burst}");
+        assert_eq!(burst["session"], json!(false), "{burst}");
+        println!("after a burst of renewals the last value is kept: ok");
 
         // Another origin is a sign-in page to the view: evaluations do not run there.
         let sign_in = format!("http://localhost:{port}/login");
@@ -868,6 +993,14 @@ mod macos {
                 "<!doctype html><title>sign in</title><p>sign in</p>".to_owned(),
             ),
             "/echo" => ("text/plain", String::new(), cookie),
+            burst if burst.starts_with("/burst?n=") => (
+                "text/plain",
+                format!(
+                    "Set-Cookie: burst_{tag}=B{tag}-{}; Max-Age=7776000; Path=/\r\n",
+                    &burst["/burst?n=".len()..]
+                ),
+                String::new(),
+            ),
             "/robots.txt" => (
                 "text/plain",
                 String::new(),

@@ -648,10 +648,11 @@ impl BrowserHost {
 
     pub fn stop(&self) {
         #[cfg(target_os = "macos")]
-        if let Some(webkit) = self.webkit()
-            && !webkit.flush_cookies(COOKIE_FLUSH_WAIT)
-        {
-            app_base::diagnostics::record("sign-in view: cookies not saved before quitting");
+        if let Some(webkit) = self.webkit() {
+            webkit::before_exit();
+            if !webkit.flush_cookies(COOKIE_FLUSH_WAIT) {
+                app_base::diagnostics::record("sign-in view: cookies not saved before quitting");
+            }
         }
         let Some(browser) = self.browser() else {
             return;

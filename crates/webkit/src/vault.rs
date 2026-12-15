@@ -4,6 +4,7 @@
 //! until when, and brings them back on the next start. Pure, so it is tested on every platform.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,20 +81,46 @@ impl Vault {
         self.cookies.len()
     }
 
-    /// The cookies to put back, as session cookies, into a store that holds `store` at start.
-    /// One the store still holds as a persistent cookie is newer than the kept one: it was set
-    /// after the last save, and [`Vault::sync`] takes it over next.
-    pub(crate) fn restore(&self, store: &[CookieFacts]) -> Vec<CookieFacts> {
-        let persistent: Vec<Key> = store
-            .iter()
-            .filter(|cookie| cookie.expires.is_some())
-            .map(key_of)
-            .collect();
-        self.cookies
-            .iter()
-            .filter(|(key, _)| !persistent.contains(key))
-            .map(|(_, kept)| session_cookie(kept))
-            .collect()
+    /// Every kept cookie, as the session cookie the store holds it as. At start it replaces any
+    /// copy WebKit read from its cookie file: that copy is at least as old as the kept one.
+    pub(crate) fn restore(&self) -> Vec<CookieFacts> {
+        self.cookies.values().map(session_cookie).collect()
+    }
+
+    /// Takes over the persistent cookies of `store` whose keys the set does not hold, e.g. from
+    /// the cookie file of a store that had no set yet. Returns how many it took.
+    pub(crate) fn adopt(&mut self, store: &[CookieFacts]) -> usize {
+        let mut adopted = 0;
+        for cookie in store {
+            let Some(expires) = cookie.expires else {
+                continue;
+            };
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.cookies.entry(key_of(cookie))
+            {
+                slot.insert(kept(cookie, expires));
+                adopted += 1;
+            }
+        }
+        adopted
+    }
+
+    /// Takes the cookies of `saved` that neither the set nor `store` holds, and returns them
+    /// as the session cookies the store should get: a saved set read late, after the store
+    /// already ran without it. What the store or the set holds now is newer and stays.
+    pub(crate) fn take_missing(&mut self, saved: Vault, store: &[CookieFacts]) -> Vec<CookieFacts> {
+        let held: BTreeSet<Key> = store.iter().map(key_of).collect();
+        let mut added = Vec::new();
+        for (key, kept) in saved.cookies {
+            if held.contains(&key) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.cookies.entry(key) {
+                added.push(session_cookie(&kept));
+                slot.insert(kept);
+            }
+        }
+        added
     }
 
     /// Takes over the persistent cookies of `store`, the whole cookie store, and forgets those the
@@ -167,6 +194,60 @@ impl Vault {
             expires,
         };
         self.cookies.insert(key, kept.clone()) != Some(kept)
+    }
+}
+
+/// How long the store must be quiet before a look: a look writes the session copies a moment
+/// after it read the store, and a response that sets the same cookie in between would lose to
+/// the older copy. A redirect chain sets its cookies in quick succession; WebKit itself writes
+/// its cookie file only after about 2 seconds without a change, so a look after this much
+/// quiet still comes first.
+pub(crate) const LOOK_QUIET: Duration = Duration::from_millis(400);
+/// A store that never goes quiet is looked at after this long anyway, so the set stays fresh.
+pub(crate) const LOOK_AT_THE_LATEST: Duration = Duration::from_secs(10);
+
+/// When the next look at the store is due, from the changes it reported.
+#[derive(Debug, Default)]
+pub(crate) struct LookTimer {
+    first_change: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LookDue {
+    Now,
+    /// Ask again after this long.
+    Later(Duration),
+    /// No change waits for a look.
+    Idle,
+}
+
+impl LookTimer {
+    /// A change waits for its look.
+    pub(crate) fn waiting(&self) -> bool {
+        self.first_change.is_some()
+    }
+
+    /// A change came; returns whether a timer must be set, after how long, because none runs.
+    pub(crate) fn changed(&mut self, now: Instant) -> Option<Duration> {
+        let waiting = self.first_change.is_some();
+        self.first_change.get_or_insert(now);
+        self.last_change = Some(now);
+        (!waiting).then_some(LOOK_QUIET)
+    }
+
+    /// The timer fired: look now, or set it again.
+    pub(crate) fn due(&mut self, now: Instant) -> LookDue {
+        let (Some(first), Some(last)) = (self.first_change, self.last_change) else {
+            return LookDue::Idle;
+        };
+        let quiet = now.saturating_duration_since(last);
+        let waited = now.saturating_duration_since(first);
+        if quiet >= LOOK_QUIET || waited >= LOOK_AT_THE_LATEST {
+            *self = LookTimer::default();
+            return LookDue::Now;
+        }
+        LookDue::Later((LOOK_QUIET - quiet).min(LOOK_AT_THE_LATEST - waited))
     }
 }
 
@@ -291,23 +372,88 @@ mod tests {
         );
         let read = Vault::read(&vault.write(), NOW + 11.0);
         assert_eq!(read.len(), 1);
-        assert_eq!(read.restore(&[]), [cookie("a", "1", None)]);
+        assert_eq!(read.restore(), [cookie("a", "1", None)]);
         assert_eq!(Vault::read("not json", NOW).len(), 0);
     }
 
     #[test]
-    fn a_newer_persistent_cookie_in_the_store_is_not_overwritten_at_start() {
+    fn the_set_wins_over_an_older_copy_in_the_cookie_file() {
+        // A stall let WebKit write v1; the renewal v2 reached only the set.
         let mut vault = Vault::default();
-        vault.sync(&[cookie("a", "old", Some(LATER))], NOW);
-        assert!(
-            vault
-                .restore(&[cookie("a", "new", Some(LATER + 5.0))])
-                .is_empty()
+        vault.sync(&[cookie("a", "v2", Some(LATER))], NOW);
+        assert_eq!(vault.restore(), [cookie("a", "v2", None)]);
+        let on_disk = [
+            cookie("a", "v1", Some(LATER - 60.0)),
+            cookie("b", "1", Some(LATER)),
+        ];
+        assert_eq!(vault.adopt(&on_disk), 1);
+        assert_eq!(vault.expiry(&cookie("a", "v2", None)), Some(LATER));
+        assert_eq!(vault.expiry(&cookie("a", "v1", None)), None);
+        assert_eq!(vault.expiry(&cookie("b", "1", None)), Some(LATER));
+        // Session cookies in the store are never taken.
+        assert_eq!(vault.adopt(&[cookie("c", "1", None)]), 0);
+    }
+
+    #[test]
+    fn a_set_read_late_adds_only_what_the_store_lacks() {
+        let mut vault = Vault::default();
+        vault.sync(&[cookie("a", "new", Some(LATER))], NOW);
+        let mut saved = Vault::default();
+        saved.sync(
+            &[
+                cookie("a", "old", Some(LATER)),
+                cookie("b", "1", Some(LATER)),
+                cookie("c", "old", Some(LATER)),
+            ],
+            NOW,
         );
+        // The store set `c` again this run, as a session cookie.
+        let store = [cookie("a", "new", None), cookie("c", "new", None)];
+        assert_eq!(vault.take_missing(saved, &store), [cookie("b", "1", None)]);
+        assert_eq!(vault.expiry(&cookie("a", "new", None)), Some(LATER));
+        assert_eq!(vault.expiry(&cookie("c", "old", None)), None);
+        assert_eq!(vault.len(), 2);
+    }
+
+    #[test]
+    fn a_look_waits_until_the_store_is_quiet() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut timer = LookTimer::default();
+        assert_eq!(timer.due(at(0)), LookDue::Idle);
+        assert!(!timer.waiting());
+        // A redirect chain sets the same cookie three times, 150 ms apart.
+        assert_eq!(timer.changed(at(0)), Some(LOOK_QUIET));
+        assert!(timer.waiting());
+        assert_eq!(timer.changed(at(150)), None);
+        assert_eq!(timer.changed(at(300)), None);
         assert_eq!(
-            vault.restore(&[cookie("a", "stale", None)]),
-            [cookie("a", "old", None)]
+            timer.due(at(400)),
+            LookDue::Later(Duration::from_millis(300))
         );
+        assert_eq!(timer.due(at(700)), LookDue::Now);
+        assert!(!timer.waiting());
+        assert_eq!(timer.due(at(800)), LookDue::Idle);
+        assert_eq!(timer.changed(at(900)), Some(LOOK_QUIET));
+    }
+
+    #[test]
+    fn a_store_that_never_goes_quiet_is_looked_at_anyway() {
+        let start = Instant::now();
+        let mut timer = LookTimer::default();
+        let mut now = start;
+        timer.changed(now);
+        loop {
+            now += Duration::from_millis(300);
+            timer.changed(now);
+            match timer.due(now) {
+                LookDue::Now => break,
+                LookDue::Later(wait) => assert!(wait <= LOOK_QUIET),
+                LookDue::Idle => panic!("a change waits"),
+            }
+        }
+        assert!(now.duration_since(start) >= LOOK_AT_THE_LATEST);
+        assert!(now.duration_since(start) < LOOK_AT_THE_LATEST + LOOK_QUIET);
     }
 
     #[test]

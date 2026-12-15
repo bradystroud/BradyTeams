@@ -42,9 +42,9 @@ use crate::cookies::{self, CookieFacts, CookieSpec, CookieTarget, SameSite};
 use crate::flow::{Action, Destination, Flow, LOGIN_SHOW_DELAY, START_RETRY_DELAY};
 use crate::pages::Pages;
 use crate::policy::{self, ExternalOpens, Navigation, Popup, Rules};
-use crate::saver::VaultSaver;
+use crate::saver::{Answers, Loaded, VaultSaver};
 use crate::transport::{HostState, Post, UiRequest, WebKitTransport};
-use crate::vault::{CookieVault, Vault};
+use crate::vault::{CookieVault, LookDue, LookTimer, Vault};
 
 const WINDOW_WIDTH: f64 = 560.;
 const WINDOW_HEIGHT: f64 = 720.;
@@ -52,6 +52,9 @@ const SAFARI_PATH: &str = "/Applications/Safari.app";
 const JS_EXCEPTION_MESSAGE: &str = "WKJavaScriptExceptionMessage";
 /// How long [`shut_down`] waits for the last cookies to reach the keychain.
 const VAULT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+/// How often a keychain that could not be read is read again while cookies wait to be saved;
+/// each read may ask the user again.
+const VAULT_RETRY: Duration = Duration::from_secs(10 * 60);
 /// A load the view itself replaced or a policy decision stopped; neither is a failed page.
 const NSURL_ERROR_CANCELLED: isize = -999;
 const FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE: isize = 102;
@@ -87,20 +90,31 @@ pub fn start(config: HostConfig) -> Arc<WebKitTransport> {
     let pages = config.pages.clone();
     // Posted before any request of the transport, so each of them finds the queue.
     DispatchQueue::main().exec_async(|| EARLY.with(|early| *early.borrow_mut() = Some(Vec::new())));
-    let saver = VaultSaver::spawn(config.vault.clone(), config.log);
-    let host_saver = saver.clone();
-    std::thread::Builder::new()
-        .name("webkit-cookie-restore".into())
-        .spawn(move || {
-            let saved = config.vault.load().unwrap_or_else(|error| {
-                (config.log)(&format!("webkit: saved cookies not readable: {error}"));
-                None
-            });
-            DispatchQueue::main().exec_async(move || launch(config, state, saved, host_saver));
-        })
-        .expect("a thread to read the saved cookies");
+    let (vault, log) = (config.vault.clone(), config.log);
+    let saver = VaultSaver::spawn(vault, log, VAULT_RETRY, move |saver| {
+        let saver = saver.clone();
+        Answers {
+            loaded: Box::new(move |loaded| {
+                DispatchQueue::main().exec_async(move || launch(config, state, loaded, saver));
+            }),
+            recovered: Box::new(|saved| {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(host) = host() {
+                        host.recover(saved);
+                    }
+                });
+            }),
+        }
+    });
     let post: Post = Arc::new(|request| DispatchQueue::main().exec_async(move || handle(request)));
     Arc::new(WebKitTransport::new(post, receiver, pages).with_saver(saver))
+}
+
+/// Call on the main thread just before the process ends; see [`Host::drop_unlooked_cookies`].
+pub fn before_exit() {
+    if let Some(host) = host() {
+        host.drop_unlooked_cookies();
+    }
 }
 
 /// Closes every view and window, so the data store is no longer in use, and waits for the last
@@ -118,6 +132,7 @@ pub fn shut_down() {
     let Some(host) = HOST.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
+    host.drop_unlooked_cookies();
     for popup in host.popups.borrow_mut().drain(..) {
         detach_popup(&popup);
         popup.window.close();
@@ -226,12 +241,13 @@ struct Host {
     cookie_writes: Cell<usize>,
     cookie_look_wanted: Cell<bool>,
     cookie_look_running: Cell<bool>,
+    look_timer: RefCell<LookTimer>,
 }
 
 fn launch(
     config: HostConfig,
     state: watch::Sender<HostState>,
-    saved: Option<String>,
+    loaded: Loaded,
     saver: Arc<VaultSaver>,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -274,9 +290,10 @@ fn launch(
             },
         );
     }
-    let vault = saved
-        .map(|text| Vault::read(&text, unix_now()))
-        .unwrap_or_default();
+    let vault = match loaded {
+        Loaded::Saved(text) => Vault::read(&text, unix_now()),
+        Loaded::Nothing | Loaded::Unreadable => Vault::default(),
+    };
     let flow = Flow::new(
         config.pages.clone(),
         config.apps,
@@ -306,6 +323,7 @@ fn launch(
         cookie_writes: Cell::new(0),
         cookie_look_wanted: Cell::new(false),
         cookie_look_running: Cell::new(false),
+        look_timer: RefCell::new(LookTimer::default()),
     });
     HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
     unsafe {
@@ -1100,67 +1118,60 @@ impl Host {
                 .iter()
                 .map(|cookie| facts_of(&cookie))
                 .collect();
-            let restore = host.vault.borrow().restore(&present);
-            let count = restore.len();
-            let on_disk = present.iter().any(|cookie| cookie.expires.is_some());
-            host.write_cookies(session_writes(&restore), move |host| match on_disk {
-                true => host.sweep_cookie_file(count),
-                false => host.restored(count),
-            });
+            let on_disk = present
+                .iter()
+                .filter(|cookie| cookie.expires.is_some())
+                .count();
+            if host.vault.borrow_mut().adopt(&present) > 0 {
+                host.save_vault();
+            }
+            match on_disk {
+                0 => host.put_back_saved(),
+                _ => host.sweep_cookie_file(on_disk),
+            }
         });
         unsafe { self.cookie_store().getAllCookies(&block) };
     }
 
     /// The store started with persistent cookies, which WebKit read from its cookie file: left
-    /// by a build without the vault, or written before they became session cookies. WebKit
-    /// rewrites that file only when a persistent cookie remains, so converting them is not
-    /// enough: they move into the vault, the store's cookie data goes, file included, and the
-    /// session copies come back, all before a page loads.
-    fn sweep_cookie_file(self: &Rc<Self>, restored: usize) {
-        let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-            let Some(this) = host() else {
+    /// by a build without the vault, or by a process that ended before it looked at them. The
+    /// set already took the cookies it did not hold, and keeps its own value for the others: a
+    /// file can be older than the set's last save. While the store is open WebKit does not
+    /// write that file again once no persistent cookie is left, so the store's cookie data goes,
+    /// file included, and the set's session copies come back, all before a page loads.
+    fn sweep_cookie_file(self: &Rc<Self>, on_disk: usize) {
+        let removed = RcBlock::new(move || {
+            let Some(host) = host() else {
                 return;
             };
-            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
-                .iter()
-                .map(|cookie| facts_of(&cookie))
-                .collect();
-            let moved = present
-                .iter()
-                .filter(|cookie| cookie.expires.is_some())
-                .count();
-            if this.vault.borrow_mut().sync(&present, unix_now()).changed {
-                this.save_vault();
-            }
-            let removed = RcBlock::new(move || {
-                let Some(host) = host() else {
-                    return;
-                };
-                let writes = session_writes(&host.vault.borrow().restore(&[]));
-                host.write_cookies(writes, move |host| {
-                    (host.config.log)(&format!(
-                        "webkit: cookies moved from the cookie file to the keychain: {moved}"
-                    ));
-                    host.restored(restored);
-                });
-            });
-            let cookie_data = NSSet::from_slice(&[unsafe { WKWebsiteDataTypeCookies }]);
-            unsafe {
-                this.store
-                    .removeDataOfTypes_modifiedSince_completionHandler(
-                        &cookie_data,
-                        &NSDate::distantPast(),
-                        &removed,
-                    )
-            };
+            (host.config.log)(&format!(
+                "webkit: {on_disk} cookies taken off the cookie file"
+            ));
+            host.put_back_saved();
         });
-        unsafe { self.cookie_store().getAllCookies(&block) };
+        let cookie_data = NSSet::from_slice(&[unsafe { WKWebsiteDataTypeCookies }]);
+        unsafe {
+            self.store
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &cookie_data,
+                    &NSDate::distantPast(),
+                    &removed,
+                )
+        };
+    }
+
+    fn put_back_saved(self: &Rc<Self>) {
+        let saved = self.vault.borrow().restore();
+        let count = saved.len();
+        let writes = session_writes(&saved, self.config.log);
+        self.write_cookies(writes, move |host| host.restored(count));
     }
 
     fn restored(self: &Rc<Self>, count: usize) {
         (self.config.log)(&format!("webkit: {count} saved cookies restored"));
         self.cookies_restored.set(true);
-        self.cookies_changed();
+        self.cookie_look_wanted.set(true);
+        self.look_at_cookies();
         if self.config.load_start_pages {
             let actions: Vec<Action> = self
                 .config
@@ -1185,16 +1196,54 @@ impl Host {
         }
     }
 
+    /// The keychain answered after it could not be read at start: the cookies it kept that
+    /// the store has not got since come back, and the merged set is saved.
+    fn recover(self: &Rc<Self>, saved: String) {
+        let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let Some(host) = host() else {
+                return;
+            };
+            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+                .iter()
+                .map(|cookie| facts_of(&cookie))
+                .collect();
+            let saved = Vault::read(&saved, unix_now());
+            let added = host.vault.borrow_mut().take_missing(saved, &present);
+            host.save_vault();
+            (host.config.log)(&format!(
+                "webkit: {} saved cookies restored late",
+                added.len()
+            ));
+            let writes = session_writes(&added, host.config.log);
+            host.write_cookies(writes, |_| {});
+        });
+        unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
     /// Something in the store changed: a response or the page set a cookie, or the host did.
+    /// The look waits until the store is quiet ([`crate::vault::LOOK_QUIET`]).
     fn cookies_changed(self: &Rc<Self>) {
-        self.cookie_look_wanted.set(true);
-        self.look_at_cookies();
+        if let Some(delay) = self.look_timer.borrow_mut().changed(Instant::now()) {
+            after(delay, |host| host.look_due());
+        }
+    }
+
+    fn look_due(self: &Rc<Self>) {
+        let due = self.look_timer.borrow_mut().due(Instant::now());
+        match due {
+            LookDue::Now => {
+                self.cookie_look_wanted.set(true);
+                self.look_at_cookies();
+            }
+            LookDue::Later(delay) => after(delay, |host| host.look_due()),
+            LookDue::Idle => {}
+        }
     }
 
     /// Moves the store's persistent cookies into the vault and stores them again as session
-    /// cookies, which WebKit keeps off its cookie file. WebKit writes that file a moment after a
-    /// change, so this runs at once; one look at a time, and none while the host's own writes
-    /// are in flight, since the store would not hold them yet.
+    /// cookies, which WebKit keeps off its cookie file: each original goes first, so one whose
+    /// copy cannot be made does not stay persistent. One look at a time, and none while the
+    /// host's own writes are in flight, since the store would not hold them yet.
     fn look_at_cookies(self: &Rc<Self>) {
         if !self.cookies_restored.get()
             || self.cookie_writes.get() > 0
@@ -1210,29 +1259,59 @@ impl Host {
                 return;
             };
             host.cookie_look_running.set(false);
-            let present: Vec<CookieFacts> = unsafe { cookies.as_ref() }
+            let store: Vec<(CookieFacts, Retained<NSHTTPCookie>)> = unsafe { cookies.as_ref() }
                 .iter()
-                .map(|cookie| facts_of(&cookie))
+                .map(|cookie| (facts_of(&cookie), cookie))
                 .collect();
+            let present: Vec<CookieFacts> = store.iter().map(|(facts, _)| facts.clone()).collect();
             let changes = host.vault.borrow_mut().sync(&present, unix_now());
             if changes.changed {
                 host.save_vault();
             }
-            let session = changes.session.iter().map(|cookie| (cookie, false));
-            let expired = changes.expired.iter().map(|cookie| (cookie, true));
-            let writes = session
-                .chain(expired)
-                .filter_map(|(cookie, delete)| {
-                    let cookie = ns_cookie(&session_spec(cookie))?;
-                    Some(match delete {
-                        true => CookieWrite::Delete(cookie),
-                        false => CookieWrite::Set(cookie),
-                    })
-                })
+            let original = |cookie: &CookieFacts| {
+                store
+                    .iter()
+                    .find(|(facts, _)| same_cookie(facts, cookie))
+                    .map(|(_, original)| CookieWrite::Delete(original.clone()))
+            };
+            let deletes: Vec<CookieWrite> = changes
+                .session
+                .iter()
+                .chain(&changes.expired)
+                .filter_map(original)
                 .collect();
-            host.write_cookies(writes, |host| host.look_at_cookies());
+            let copies = session_writes(&changes.session, host.config.log);
+            host.write_cookies(deletes, move |host| {
+                host.write_cookies(copies, |host| host.look_at_cookies())
+            });
         });
         unsafe { self.cookie_store().getAllCookies(&block) };
+    }
+
+    /// WebKit writes the persistent cookies of an open store to its cookie file when the
+    /// process ends, even a killed one, and a cookie that changed since the last look may still
+    /// be persistent. When one did, the store's cookies go now, without waiting for WebKit's
+    /// answer: the session cookies end with the process anyway, and the vault keeps what the
+    /// last look saw.
+    fn drop_unlooked_cookies(&self) {
+        let unlooked = self.look_timer.borrow().waiting()
+            || self.cookie_look_wanted.get()
+            || self.cookie_look_running.get()
+            || self.cookie_writes.get() > 0;
+        if !unlooked {
+            return;
+        }
+        (self.config.log)("webkit: cookies changed since the last look are dropped, not written");
+        let cookie_data = NSSet::from_slice(&[unsafe { WKWebsiteDataTypeCookies }]);
+        let ignored = RcBlock::new(|| {});
+        unsafe {
+            self.store
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &cookie_data,
+                    &NSDate::distantPast(),
+                    &ignored,
+                )
+        };
     }
 
     fn save_vault(&self) {
@@ -1335,12 +1414,27 @@ impl Host {
     }
 }
 
-fn session_writes(cookies: &[CookieFacts]) -> Vec<CookieWrite> {
+/// The session copies of `cookies`; one that Foundation does not accept is left out and logged,
+/// by name and domain only.
+fn session_writes(cookies: &[CookieFacts], log: fn(&str)) -> Vec<CookieWrite> {
     cookies
         .iter()
-        .filter_map(|cookie| ns_cookie(&session_spec(cookie)))
-        .map(CookieWrite::Set)
+        .filter_map(|cookie| {
+            let copy = ns_cookie(&session_spec(cookie));
+            if copy.is_none() {
+                log(&format!(
+                    "webkit: cookie {} of {} cannot be stored as a session cookie",
+                    cookie.name, cookie.domain
+                ));
+            }
+            copy.map(CookieWrite::Set)
+        })
         .collect()
+}
+
+/// The same cookie, as in RFC 6265: same name, domain and path.
+fn same_cookie(a: &CookieFacts, b: &CookieFacts) -> bool {
+    a.name == b.name && a.domain == b.domain && a.path == b.path
 }
 
 fn detach_popup(popup: &PopupView) {

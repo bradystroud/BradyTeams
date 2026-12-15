@@ -20,7 +20,7 @@ mod transport;
 mod vault;
 
 #[cfg(target_os = "macos")]
-pub use host::{HostConfig, shut_down, start};
+pub use host::{HostConfig, before_exit, shut_down, start};
 pub use pages::Pages;
 pub use policy::{Rules, data_store_id, safari_application_name, vault_entry};
 #[cfg(target_os = "macos")]
