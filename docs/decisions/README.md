@@ -57,5 +57,6 @@ Statuses: `proposed`, `accepted`, `superseded`.
 | [0041](0041-macos-chromium-is-driven-over-a-pipe.md) | On macOS a Chromium sign-in browser is driven over a pipe, not a port |
 | [0042](0042-mcp-token-and-agent-keys-in-the-keyring.md) | The MCP token and agent API keys live in the OS keyring |
 | [0043](0043-macos-signs-in-through-a-built-in-webkit-view.md) | macOS signs in through a built-in WebKit view |
+| [0043](0043-macos-messages-go-to-notification-center.md) | On macOS, message notifications go to Notification Center |
 
 Records `0001` to `0021` are the decisions already shipped. `0024` to `0031` are proposed. `0027` supersedes `0006`. `0032` replaces the "no rename" line of `0013`. `0001` follows Daniel's call-window note in `GUARDRAILS.md`. `0025` and `0031` are proposed for [#169](https://github.com/danieldaeschle/rusty-teams/issues/169).
