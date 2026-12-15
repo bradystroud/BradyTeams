@@ -1,11 +1,12 @@
 use serde_json::Value;
+use session::trusted_url::{HostRule, trusted_https_url};
 use session::{Method, Request, SPACES, Scope, Session};
 
 use crate::error::{Error, Result};
 use crate::signaling::{CHATSVC_REGION, MeetingTarget};
 use crate::trouter_events::find_key;
 
-const WHITEBOARD_HOST: &str = "whiteboard.microsoft.com";
+const WHITEBOARD_HOSTS: [HostRule; 1] = [HostRule::Domain("whiteboard.microsoft.com")];
 const BOARD_SCOPE: &str = "user_impersonation";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,10 +18,17 @@ pub struct ContentShare {
     pub whiteboard: bool,
 }
 
-/// A whiteboard share is told apart by the board host in the share URL or by its name.
-fn is_whiteboard(identifier: &str, subject: &str, url: Option<&str>) -> bool {
+/// A whiteboard share is told apart by a board URL or by its name.
+fn is_whiteboard(identifier: &str, subject: &str, board_url: Option<&str>) -> bool {
     let named = |text: &str| text.to_ascii_lowercase().contains("whiteboard");
-    url.is_some_and(|url| url.contains(WHITEBOARD_HOST)) || named(identifier) || named(subject)
+    board_url.is_some() || named(identifier) || named(subject)
+}
+
+/// The share URL when it is on the board service. The presenter chooses this URL and the call
+/// opens it from its own Whiteboard button, so any other address is dropped and the board is
+/// asked from the meeting instead.
+fn board_share_url(raw: &str) -> Option<String> {
+    trusted_https_url(raw, &WHITEBOARD_HOSTS).map(String::from)
 }
 
 pub fn content_share(body: &Value) -> Option<ContentShare> {
@@ -31,10 +39,7 @@ pub fn content_share(body: &Value) -> Option<ContentShare> {
             .unwrap_or_default()
             .to_owned()
     };
-    let url = state["url"]
-        .as_str()
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
+    let url = state["url"].as_str().and_then(board_share_url);
     let presenter = find_key(body, "presenter").and_then(|presenter| match presenter {
         Value::String(mri) => Some(mri.clone()),
         other => other["id"]
@@ -128,6 +133,30 @@ mod tests {
         assert_eq!(parsed.presenter.as_deref(), Some("8:orgid:ana"));
         assert_eq!(parsed.session_id, "s-1");
         assert!(parsed.url.as_deref().unwrap().contains("encodedShareLink"));
+    }
+
+    #[test]
+    fn a_share_url_off_the_board_service_is_dropped() {
+        for url in [
+            "https://example.com/board",
+            "https://example.com/?next=whiteboard.microsoft.com",
+            "https://whiteboard.microsoft.com.example.com/x",
+            "https://whiteboard.microsoft.com@example.com/x",
+            "http://app.whiteboard.microsoft.com/x",
+            "msteams:whiteboard.microsoft.com",
+        ] {
+            let parsed = content_share(&share(url, "Microsoft Whiteboard")).unwrap();
+            assert!(parsed.whiteboard, "{url}");
+            assert_eq!(parsed.url, None, "{url}");
+        }
+        assert!(
+            !content_share(&share(
+                "https://example.com/?next=whiteboard.microsoft.com",
+                "Slides"
+            ))
+            .unwrap()
+            .whiteboard
+        );
     }
 
     #[test]
