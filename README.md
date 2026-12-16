@@ -74,7 +74,7 @@ Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>
 - Use the running app from a terminal or a script: `cargo install --path crates/bteams`
 - `bteams chats`, `bteams find <name>`, `bteams read <chat>`, `bteams send <chat> <text>`, `bteams react <chat> <message-id> like`, `bteams search <words>`, `bteams recent`, `bteams watch`, `bteams meetings`, `bteams transcript <meeting-chat-id>`
 - A chat is its id or a part of its name. `--json` prints the raw result. `bteams tools` and `bteams call <tool> '<json>'` reach every MCP tool
-- It is a client of the local MCP server: turn the server on and allow chats in Settings > MCP. Writing and "Review before sending" apply as they do for agents
+- It is a client of the local MCP server: turn the server on and allow chats in Settings > MCP. Writing and "Review before sending" apply as they do for agents. On macOS the first run asks for keychain access to the MCP token: choose Always Allow
 
 **App**
 

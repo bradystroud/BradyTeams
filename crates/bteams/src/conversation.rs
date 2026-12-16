@@ -28,7 +28,7 @@ impl Conversation {
         let name = channel["channel"].as_str().unwrap_or_default();
         Some(Conversation {
             id: channel["id"].as_str()?.to_owned(),
-            title: format!("{team} > {name}"),
+            title: format!("{team} / {name}"),
             kind: "channel".to_owned(),
             last_message_at: channel["last_message_at"].as_str().map(str::to_owned),
             unread: channel["unread"].as_bool().unwrap_or(false),
@@ -37,12 +37,19 @@ impl Conversation {
 }
 
 /// Teams conversation ids look like `19:...@thread.v2`, `19:...@unq.gbl.spaces` or
-/// `48:notes`; a chat name never starts with a digit run and a colon.
+/// `48:notes`: digits, a colon, then no spaces. A chat name such as "1:1 Ada" or
+/// "9:30 standup" has a space, so it stays a name.
 pub fn looks_like_id(reference: &str) -> bool {
     let Some((prefix, rest)) = reference.split_once(':') else {
         return false;
     };
-    !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_digit()) && !rest.is_empty()
+    !prefix.is_empty()
+        && prefix.bytes().all(|byte| byte.is_ascii_digit())
+        && !rest.is_empty()
+        && !rest.chars().any(char::is_whitespace)
+        && (rest.contains('@')
+            || (rest.starts_with(|first: char| first.is_ascii_alphabetic())
+                && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())))
 }
 
 /// Every word of the query must be in the title, in any order, case ignored.
@@ -65,11 +72,12 @@ pub fn pick<'a>(
     let exact: Vec<_> = matches
         .iter()
         .copied()
-        .filter(|conversation| conversation.title.eq_ignore_ascii_case(reference.trim()))
+        .filter(|conversation| conversation.title.to_lowercase() == reference.trim().to_lowercase())
         .collect();
     match (matches.as_slice(), exact.as_slice()) {
         ([], _) => Err(format!(
-            "no chat or channel matches \"{reference}\" (only chats allowed in Settings > MCP are visible)"
+            "no chat or channel matches \"{reference}\" (only the 200 newest chats allowed in \
+             Settings > MCP are searched by name; use the id for an older one)"
         )),
         ([only], _) | (_, [only]) => Ok(only),
         (many, _) => {
@@ -106,6 +114,9 @@ mod tests {
         assert!(!looks_like_id("Ada Example"));
         assert!(!looks_like_id("Re: budget"));
         assert!(!looks_like_id("19:"));
+        assert!(!looks_like_id("1:1 Ada / Bob"));
+        assert!(!looks_like_id("9:30 standup"));
+        assert!(!looks_like_id("9:30"));
     }
 
     #[test]

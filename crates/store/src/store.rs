@@ -118,6 +118,21 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens a database that another process (the running app) owns, to read settings and
+    /// secrets only. It never migrates, so a different version of the reader cannot change the
+    /// owner's schema, and it leaves file permissions alone. Every write fails.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let connection = open_reader(path)?;
+        Ok(Store {
+            connection: Mutex::new(connection),
+            readers: Vec::new(),
+            google_tokens: Mutex::new(HashMap::new()),
+            google_token_read_failures: Mutex::new(HashMap::new()),
+            secrets: crate::secrets::Backend::Keyring,
+            secret_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }

@@ -2463,3 +2463,27 @@ fn a_chat_without_a_last_message_keeps_the_time_of_its_last_real_activity() {
         Some(at(3))
     );
 }
+
+#[test]
+fn a_read_only_open_reads_meta_and_never_migrates_or_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cache.sqlite3");
+    let owner = Store::open(&path).unwrap();
+    owner.set_meta("mcp.settings", "port=4321").unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 9999")
+        .unwrap();
+
+    let reader = Store::open_read_only(&path).unwrap();
+    assert_eq!(
+        reader.meta("mcp.settings").unwrap().as_deref(),
+        Some("port=4321")
+    );
+    assert!(reader.set_meta("mcp.settings", "changed").is_err());
+    let version: i64 = Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 9999);
+}

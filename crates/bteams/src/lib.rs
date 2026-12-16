@@ -19,6 +19,8 @@ use crate::conversation::Conversation;
 /// Shown to the user next to a draft or a sent message, like an agent's name.
 const AGENT_NAME: &str = "bteams";
 const MAX_LIST: usize = 200;
+const MIN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -88,7 +90,7 @@ pub enum Command {
         /// Conversation id, or a part of the chat or channel name.
         conversation: String,
         /// Message text, Markdown allowed.
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
         text: Vec<String>,
         /// Reply in the thread of this message (channels).
         #[arg(long)]
@@ -171,6 +173,20 @@ pub struct Client {
 }
 
 impl Client {
+    /// Tries each endpoint in turn: the app answers only the one whose token it holds.
+    pub async fn connect_any(endpoints: Vec<McpEndpoint>) -> Result<Client, String> {
+        let mut first_error = None;
+        for endpoint in endpoints {
+            match Client::connect(endpoint).await {
+                Ok(client) => return Ok(client),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| "no endpoint to try".to_owned()))
+    }
+
     pub async fn connect(endpoint: McpEndpoint) -> Result<Client, String> {
         let session = ToolSession::connect(&endpoint).await.map_err(|error| {
             let reason = if error.contains("error sending request") {
@@ -368,7 +384,7 @@ pub async fn run(cli: &Cli, client: &Client, out: &mut dyn FnMut(&str)) -> Resul
                 )
                 .await
                 .map_err(|error| {
-                    if error.contains("emoji") {
+                    if error.contains("not a reaction") {
                         format!("{error}\nNames you can use: {}", emoji::names())
                     } else {
                         error
@@ -507,12 +523,36 @@ async fn watch(
             .unwrap_or_else(|| id.to_owned())
     };
     let mut since: Option<u64> = None;
+    let mut reconnected: Option<Client> = None;
+    let mut backoff = MIN_RETRY;
     loop {
         let mut arguments = json!({ "timeout_seconds": 50 });
         if let Some(since) = since {
             arguments["since"] = json!(since);
         }
-        let result = client.call("wait_for_event", arguments).await?;
+        let current = reconnected.as_ref().unwrap_or(client);
+        let result = match current.call("wait_for_event", arguments).await {
+            Ok(result) => {
+                backoff = MIN_RETRY;
+                result
+            }
+            Err(error) if once => return Err(error),
+            Err(error) => {
+                // A restart, sleep or expired session ends the MCP session. Event numbers
+                // start again with a new app process, so the cursor starts again too.
+                eprintln!(
+                    "bteams: lost the app ({error}), trying again in {} s",
+                    backoff.as_secs()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_RETRY);
+                since = None;
+                if let Ok(client) = Client::connect(current.endpoint.clone()).await {
+                    reconnected = Some(client);
+                }
+                continue;
+            }
+        };
         since = result["next"].as_u64().or(since);
         for event in values(&result, "events") {
             let wanted = only

@@ -194,7 +194,7 @@ async fn chats_lists_only_allowed_chats() {
 async fn find_matches_chats_and_channels_by_name() {
     let harness = Harness::start(true).await;
     let printed = harness.run(&["find", "general"]).await.unwrap();
-    assert!(printed.contains("Platform > General"));
+    assert!(printed.contains("Platform / General"));
     let printed = harness.run(&["--json", "find", "plan"]).await.unwrap();
     let found: serde_json::Value = serde_json::from_str(&printed).unwrap();
     assert_eq!(found["conversations"].as_array().unwrap().len(), 2);
@@ -282,4 +282,35 @@ async fn a_wrong_token_is_refused() {
     })
     .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn send_keeps_text_that_starts_with_a_hyphen() {
+    let harness = Harness::start(true).await;
+    harness
+        .run(&["send", "Planning", "-5", "degrees"])
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.hub.pending_proposal(PLANNING).unwrap().text,
+        "-5 degrees"
+    );
+}
+
+#[tokio::test]
+async fn connect_any_skips_an_endpoint_with_a_wrong_token() {
+    let harness = Harness::start(true).await;
+    let url = format!("http://{}/mcp", harness.server.addr);
+    let client = Client::connect_any(vec![
+        McpEndpoint {
+            url: url.clone(),
+            token: "stale".to_owned(),
+        },
+        McpEndpoint {
+            url,
+            token: TOKEN.to_owned(),
+        },
+    ])
+    .await;
+    assert!(client.is_ok());
 }
