@@ -374,16 +374,7 @@ impl Session {
         requests: &[&Request],
         scope: &Scope,
     ) -> Result<(Vec<ApiResponse>, Path)> {
-        if let Some(native) = &self.native
-            && let Some(results) = native
-                .run(
-                    self,
-                    requests,
-                    scope,
-                    self.force_refresh.load(Ordering::SeqCst) > 0,
-                )
-                .await
-        {
+        if let Some(results) = self.run_native(requests, scope).await {
             return Ok((results, Path::Native));
         }
         if let Some(trace) = trace::current() {
@@ -455,6 +446,11 @@ impl Session {
                 while Instant::now() < deadline {
                     sleep(self.config.token_poll).await;
                     self.drop_all().await;
+                    // A token the page can give now is used from Rust first: the page loads and
+                    // sends a whole request much more slowly while the app is still starting.
+                    if let Some(results) = self.run_native(requests, scope).await {
+                        return Ok((results, Path::Native));
+                    }
                     if let Some(results) = self.run_in_any_tab(requests, scope, &mut search).await?
                     {
                         return Ok((results, Path::Page));
@@ -484,6 +480,18 @@ impl Session {
             scope: scope.to_string(),
             detail,
         })
+    }
+
+    async fn run_native(&self, requests: &[&Request], scope: &Scope) -> Option<Vec<ApiResponse>> {
+        let native = self.native.as_ref()?;
+        native
+            .run(
+                self,
+                requests,
+                scope,
+                self.force_refresh.load(Ordering::SeqCst) > 0,
+            )
+            .await
     }
 
     async fn run_in_any_tab(
