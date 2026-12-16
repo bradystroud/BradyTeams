@@ -13,7 +13,7 @@ use graph::Graph;
 use session::{Session, SessionConfig, Transport};
 use store::Store;
 use store::account::Account;
-use teams_core::{ChatsvcFolderSource, CoreEvent, SyncEngine};
+use teams_core::{ChatsvcFolderSource, CoreEvent, SyncConfig, SyncEngine};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
@@ -409,7 +409,11 @@ async fn supervise(
             Some(home) => graph.with_home_drive(home.clone()),
             None => graph,
         };
-        SyncEngine::new(graph, store.clone())
+        let config = SyncConfig {
+            background_chat_states: true,
+            ..SyncConfig::default()
+        };
+        SyncEngine::with_config(graph, store.clone(), config)
             .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
     };
     let engine = image_directory(&account)
@@ -718,6 +722,10 @@ async fn refresh_loop(
         let started = Instant::now();
         // Before the read: a live connect from here on may come after the chat list snapshot.
         first_read_started.store(true, Ordering::SeqCst);
+        // Returns at once while a read is going. Hidden, muted and read states can come after the
+        // chat list: reading every conversation can take half a minute behind a proxy.
+        let states_engine = engine.clone();
+        tokio::spawn(async move { states_engine.refresh_chat_states_now().await });
         match engine.refresh_sidebar().await {
             Ok(_) => {
                 if !std::mem::replace(&mut forwards_healing, true) {

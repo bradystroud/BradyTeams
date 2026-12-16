@@ -1136,3 +1136,64 @@ async fn mark_unread_from_a_message_backs_up_one_millisecond() {
         created_at.timestamp_millis() - 1
     )));
 }
+fn background_states() -> SyncConfig {
+    SyncConfig {
+        background_chat_states: true,
+        ..SyncConfig::default()
+    }
+}
+#[tokio::test]
+async fn background_chat_states_come_after_the_chat_list_and_stay_for_later_refreshes() {
+    let fake = Arc::new(Fake::default());
+    *fake.chats.lock().unwrap() = vec![
+        chat(CHAT, Some("Planning"), 5, 5, ME, false),
+        chat("19:dropped@thread.v2", Some("Dropped"), 3, 3, ME, false),
+    ];
+    fake.muted_states
+        .lock()
+        .unwrap()
+        .push((CHAT.to_owned(), true));
+    fake.hidden_states
+        .lock()
+        .unwrap()
+        .push(("19:dropped@thread.v2".to_owned(), true));
+    let engine = engine_with(&fake, background_states());
+    engine.refresh_sidebar().await.unwrap();
+    let sidebar = engine.sidebar().unwrap();
+    assert_eq!(sidebar.chats.len(), 2);
+    assert!(sidebar.chats.iter().all(|chat| !chat.muted));
+
+    let mut events = engine.subscribe();
+    assert!(engine.refresh_chat_states_now().await);
+    let mut changed = false;
+    while let Ok(event) = events.try_recv() {
+        changed |= matches!(event, CoreEvent::SidebarChanged);
+    }
+    assert!(changed);
+    let chats = engine.sidebar().unwrap().chats;
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].title, "Planning");
+    assert!(chats[0].muted);
+
+    engine.refresh_sidebar().await.unwrap();
+    let chats = engine.sidebar().unwrap().chats;
+    assert_eq!(chats.len(), 1);
+    assert!(chats[0].muted);
+}
+#[tokio::test]
+async fn a_failed_background_state_read_keeps_the_last_states() {
+    let fake = Arc::new(Fake::default());
+    *fake.chats.lock().unwrap() = vec![chat(CHAT, Some("Planning"), 5, 5, ME, false)];
+    fake.muted_states
+        .lock()
+        .unwrap()
+        .push((CHAT.to_owned(), true));
+    let engine = engine_with(&fake, background_states());
+    engine.refresh_sidebar().await.unwrap();
+    assert!(engine.refresh_chat_states_now().await);
+
+    *fake.muted_fails.lock().unwrap() = true;
+    assert!(!engine.refresh_chat_states_now().await);
+    engine.refresh_sidebar().await.unwrap();
+    assert!(engine.sidebar().unwrap().chats[0].muted);
+}

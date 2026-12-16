@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chatsvc::{ConversationState, MentionActivity};
 use chrono::{DateTime, Duration, Utc};
@@ -78,7 +79,7 @@ impl<R: Remote> SyncEngine<R> {
         let mut continuation = None;
         // The first page does not depend on the other three, so fetch it alongside them.
         let (states, app_horizon_ms, mentions, first_page) = tokio::join!(
-            self.refresh_chat_states(),
+            self.chat_states_for_refresh(),
             self.refresh_app_channel_horizon(),
             self.refresh_activity_feed(),
             self.remote.chats_page(self.config.chat_page_size)
@@ -126,6 +127,47 @@ impl<R: Remote> SyncEngine<R> {
             self.remember_chat_continuation(continuation.filter(|_| !complete))?;
         }
         Ok(refresh)
+    }
+
+    /// The states a chat refresh applies. With [`crate::engine::SyncConfig::background_chat_states`] these are
+    /// the ones last read, or none before the first read: reading every conversation can take
+    /// half a minute, and [`Self::refresh_chat_states_now`] applies them when they arrive.
+    async fn chat_states_for_refresh(&self) -> Option<Vec<ConversationState>> {
+        if !self.config.background_chat_states {
+            return self.refresh_chat_states().await;
+        }
+        let states = self.chat_states.lock().unwrap();
+        (!states.is_empty()).then(|| states.values().cloned().collect())
+    }
+
+    /// Reads the state of every conversation and applies what a chat refresh would: hidden and
+    /// muted chats and channel read states. `false` when a read is already running or it failed.
+    pub async fn refresh_chat_states_now(&self) -> bool {
+        let Some(_reading) = ReadingGuard::take(&self.chat_states_reading) else {
+            return false;
+        };
+        match self.refresh_chat_states().await {
+            Some(states) => {
+                self.apply_read_chat_states(states).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn apply_read_chat_states(&self, states: Vec<ConversationState>) {
+        if let Err(error) = self.drop_chats_hidden_by_chatsvc(Some(&states)) {
+            self.report(format!("cannot remove hidden chats: {error}"));
+        }
+        match self.my_user_id().await {
+            Ok(my_user_id) => {
+                let app_horizon_ms = *self.app_channel_horizon_ms.lock().unwrap();
+                self.apply_channel_read_states(Some(&states), &my_user_id, app_horizon_ms);
+            }
+            Err(error) => self.report(format!("cannot refresh unread channels: {error}")),
+        }
+        self.apply_muted_chats(Some(states));
+        let _ = self.events.send(CoreEvent::SidebarChanged);
     }
 
     async fn refresh_chat_states(&self) -> Option<Vec<ConversationState>> {
@@ -522,4 +564,19 @@ fn store_chat_paging(store: &Store, paging: &ChatPaging) -> Result<()> {
     store.set_meta(META_CHATS_NEXT_LINK, paging.next_link().unwrap_or_default())?;
     store.set_meta(META_CHATS_EXHAUSTED, &paging.is_exhausted().to_string())?;
     Ok(())
+}
+
+/// Holds the "a read is running" flag until dropped, also when the read is cancelled.
+struct ReadingGuard<'a>(&'a AtomicBool);
+
+impl<'a> ReadingGuard<'a> {
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(ReadingGuard(flag))
+    }
+}
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
