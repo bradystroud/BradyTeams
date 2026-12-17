@@ -82,6 +82,13 @@ impl Orgs {
         }
     }
 
+    /// The app opens guest orgs and the home org, the first one that is not a guest. An account
+    /// can be a member of more orgs, but the app has no tokens or cache of its own for those, so
+    /// opening one shows the home org.
+    pub fn can_open(&self, org: &Org) -> bool {
+        org.guest || self.list.iter().find(|org| !org.guest) == Some(org)
+    }
+
     pub fn database_file(&self) -> String {
         match self.active_guest() {
             Some(org) => format!("cache-{}.sqlite3", org.id),
@@ -157,6 +164,21 @@ mod tests {
             name: id.into(),
             guest,
         }
+    }
+
+    #[test]
+    fn only_the_first_member_org_and_the_guest_orgs_can_be_opened() {
+        let orgs = Orgs {
+            list: vec![
+                org("home", false),
+                org("other-member", false),
+                org("guest", true),
+            ],
+            ..Orgs::default()
+        };
+        assert!(orgs.can_open(&org("home", false)));
+        assert!(!orgs.can_open(&org("other-member", false)));
+        assert!(orgs.can_open(&org("guest", true)));
     }
 
     #[test]

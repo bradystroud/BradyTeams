@@ -42,6 +42,13 @@ fn request_step(orgs: &Orgs, in_call: bool) -> RequestStep {
 }
 
 impl AppState {
+    /// What the title bar shows for this window's account, `None` for the default account.
+    pub fn window_label(&self) -> Option<String> {
+        self.account
+            .name()
+            .map(|name| window_label(name, &self.orgs.list))
+    }
+
     pub(crate) fn take_org_list(&mut self, list: Vec<Org>, cx: &mut Context<Self>) -> bool {
         self.orgs.loaded = true;
         let changed = self.orgs.list != list;
@@ -319,13 +326,7 @@ impl AppState {
 /// The account name of the window that shows `tenant_id` beside the account `current`.
 /// A window that was itself opened for an org keeps the name it came from as the base.
 pub(crate) fn org_window_account(current: Option<&str>, tenant_id: &str) -> String {
-    let short: String = tenant_id
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(ORG_WINDOW_ID_LENGTH)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let suffix = format!("{ORG_WINDOW_MARK}{short}");
+    let suffix = format!("{ORG_WINDOW_MARK}{}", short_tenant_id(tenant_id));
     let base = current.map(without_org_mark).unwrap_or_default();
     if base.is_empty() {
         return suffix;
@@ -333,6 +334,34 @@ pub(crate) fn org_window_account(current: Option<&str>, tenant_id: &str) -> Stri
     let room = ORG_WINDOW_NAME_MAX - suffix.len() - 1;
     let base: String = base.chars().take(room).collect();
     format!("{base}-{suffix}")
+}
+
+fn short_tenant_id(tenant_id: &str) -> String {
+    tenant_id
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(ORG_WINDOW_ID_LENGTH)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// The title bar label for the account `name`. An org window shows the org it was opened for,
+/// after the account it came from: `org-bbbb1111` is `Contoso`, `work-org-bbbb1111` is
+/// `work · Contoso`. The name stays when the org is not in `orgs`.
+pub(crate) fn window_label(name: &str, orgs: &[Org]) -> String {
+    let base = without_org_mark(name);
+    if base.len() == name.len() {
+        return name.to_owned();
+    }
+    let mark = &name[name.len() - ORG_WINDOW_ID_LENGTH..];
+    let Some(org) = orgs.iter().find(|org| short_tenant_id(&org.id) == mark) else {
+        return name.to_owned();
+    };
+    if base.is_empty() {
+        org.name.clone()
+    } else {
+        format!("{base} · {}", org.name)
+    }
 }
 
 /// `name` without a trailing org mark: `org-bbbb1111` is empty, `work-org-bbbb1111` is `work`.
@@ -378,6 +407,30 @@ mod tests {
     use crate::backend::ConnectionState;
 
     const GUEST: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[test]
+    fn an_org_window_is_labelled_with_its_org() {
+        let org = |id: &str, name: &str| app_base::orgs::Org {
+            id: id.into(),
+            name: name.into(),
+            guest: true,
+        };
+        let orgs = [
+            org("aaaa0000-0000-0000-0000-000000000000", "Home"),
+            org("BBBB1111-2222-3333-4444-555555555555", "Contoso"),
+        ];
+        assert_eq!(super::window_label("org-bbbb1111", &orgs), "Contoso");
+        assert_eq!(
+            super::window_label("work-org-bbbb1111", &orgs),
+            "work · Contoso"
+        );
+        assert_eq!(super::window_label("work", &orgs), "work");
+        assert_eq!(
+            super::window_label("org-cccc2222", &orgs),
+            "org-cccc2222",
+            "an org the list does not know keeps the name"
+        );
+    }
 
     #[gpui_kit::test]
     fn an_org_that_refuses_its_session_is_marked_until_it_works_again(cx: &mut TestAppContext) {

@@ -317,7 +317,7 @@ fn org_items(
         .collect();
     let others: Vec<_> = rows
         .iter()
-        .filter(|(_, _, active, _, _)| !active)
+        .filter(|(org, _, active, _, _)| !active && state.orgs.can_open(org))
         .map(|(org, label, ..)| (org.clone(), label.clone()))
         .collect();
     let popup = rows
