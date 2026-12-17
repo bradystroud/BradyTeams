@@ -10,6 +10,7 @@ Every push to `main` that changes the app becomes a macOS release.
 3. It creates the GitHub release `v<version>` with two copies of the zip:
    - `bradyteams-<version>-macos-arm64.zip`: the updater downloads this name.
    - `BradyTeams-macos.zip`: a stable name for `releases/latest/download/BradyTeams-macos.zip`.
+4. It writes `Casks/bradyteams.rb` in [bradystroud/homebrew-tap](https://github.com/bradystroud/homebrew-tap) for the new version. The first release creates the cask.
 
 Pushes that change only docs, Markdown, `site/` or agent config do not release.
 To release without a push, run the workflow from the Actions tab.
@@ -50,12 +51,19 @@ Set these once with `gh secret set <NAME> -R bradystroud/BradyTeams`. They are t
 | `NOTARY_API_KEY_BASE64` | The App Store Connect API key (`.p8`) for `notarytool`, base64 |
 | `NOTARY_API_KEY_ID` | That key's ID |
 | `NOTARY_API_ISSUER` | The issuer ID |
+| `HOMEBREW_TAP_TOKEN` | Optional. A fine-grained token with Contents: read and write on `bradystroud/homebrew-tap` only. Without it the cask is not updated |
 
 Delete the exported `.p12` and `.p8` files after you store them.
 
 ## The first install
 
-A local build is ad-hoc signed and has no team, so it does not update itself. Install the first signed release by hand: download `BradyTeams-macos.zip`, unzip it, and move `BradyTeams.app` into `/Applications`. The releases after it install themselves.
+A local build is ad-hoc signed and has no team, so it does not update itself. Install the first signed release by hand:
+
+```
+brew install --cask bradystroud/tap/bradyteams
+```
+
+Or download `BradyTeams-macos.zip`, unzip it, and move `BradyTeams.app` into `/Applications`. The releases after it install themselves. The cask has `auto_updates true`, so `brew upgrade` does not replace an app that updated itself.
 
 ## When a release fails
 
