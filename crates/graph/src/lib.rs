@@ -23,7 +23,7 @@ pub use files::{
     UploadDestination, UploadedFile, chunk_range_at, chunk_ranges, download_ranges, etag_guid,
     next_expected_start, percent_done, share_id,
 };
-pub use library::DriveEntry;
+pub use library::{ChannelLibrary, DriveEntry};
 pub use mailbox::{MailboxWorkingHours, parse_working_hours, working_hours_body};
 pub use models::{
     Attachment, Body, Channel, Chat, ChatViewpoint, Identity, Member, Mention, Message,

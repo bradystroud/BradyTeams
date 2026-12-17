@@ -36,6 +36,27 @@ pub struct Crumb {
     pub name: String,
     pub folder: DriveFolder,
     pub web_url: String,
+    /// The document library root above every channel folder. Teams shows it as a folder icon.
+    pub library: bool,
+}
+
+impl Crumb {
+    pub fn folder(entry: &DriveEntry) -> Self {
+        Crumb {
+            name: entry.name.clone(),
+            folder: entry.folder(),
+            web_url: entry.web_url.clone(),
+            library: false,
+        }
+    }
+
+    pub fn library(root: &DriveEntry) -> Self {
+        Crumb {
+            name: crate::ui_locale::tr("shared_tab.library_root"),
+            library: true,
+            ..Crumb::folder(root)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +67,13 @@ pub struct LibraryPath {
 impl LibraryPath {
     pub fn new(root: Crumb) -> Self {
         LibraryPath { crumbs: vec![root] }
+    }
+
+    /// Opens at the channel folder, with the library root one level up.
+    pub fn in_library(library: &DriveEntry, channel_folder: &DriveEntry) -> Self {
+        LibraryPath {
+            crumbs: vec![Crumb::library(library), Crumb::folder(channel_folder)],
+        }
     }
 
     pub fn crumbs(&self) -> &[Crumb] {
@@ -61,11 +89,7 @@ impl LibraryPath {
     }
 
     pub fn enter(&mut self, entry: &DriveEntry) {
-        self.crumbs.push(Crumb {
-            name: entry.name.clone(),
-            folder: entry.folder(),
-            web_url: entry.web_url.clone(),
-        });
+        self.crumbs.push(Crumb::folder(entry));
     }
 
     pub fn go_to(&mut self, index: usize) {
@@ -328,6 +352,7 @@ mod tests {
             name: "Channel".to_owned(),
             folder: folder("root"),
             web_url: "https://x/root".to_owned(),
+            library: false,
         });
         path.enter(&entry("Specs", Some(2), 0));
         path.enter(&entry("2026", Some(0), 0));
@@ -343,6 +368,22 @@ mod tests {
         path.go_to(0);
         assert_eq!(path.current(), &folder("root"));
         assert_eq!(path.current_web_url(), "https://x/root");
+    }
+
+    #[test]
+    fn the_path_opens_at_the_channel_folder_under_the_library_root() {
+        let mut library = entry("", Some(0), 0);
+        library.id = "root".to_owned();
+        let channel = entry("General", Some(3), 0);
+        let mut path = LibraryPath::in_library(&library, &channel);
+        assert_eq!(path.crumbs().len(), 2);
+        assert!(path.crumbs()[0].library);
+        assert!(!path.crumbs()[1].library);
+        assert_eq!(path.current().item_id, "id-General");
+        path.go_to(0);
+        assert_eq!(path.current().item_id, "root");
+        path.enter(&entry("Digesting the Fat", Some(1), 0));
+        assert_eq!(path.current().item_id, "id-Digesting the Fat");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use chrono::{Duration, Utc};
 use teams_core::DriveEntry;
 
 const DEMO_SITE: &str = "https://demo.sharepoint.example/sites/demo";
+const LIBRARY_ROOT_ID: &str = "demo-library";
 const AUTHORS: [&str; 4] = [
     "Mara Lindqvist",
     "Jonas Ortega",
@@ -35,8 +36,21 @@ impl DemoLibrary {
         let root_id = format!("{channel_id}-root");
         if !self.children.contains_key(&root_id) {
             self.fill(&root_id);
+            let folder = self.entry(&root_id, channel_name, Some(0), 0);
+            self.children
+                .entry(LIBRARY_ROOT_ID.to_owned())
+                .or_default()
+                .push(folder);
         }
         self.entry(&root_id, channel_name, Some(0), 0)
+    }
+
+    /// The document library that holds every channel folder opened so far.
+    pub fn library_root(&self) -> DriveEntry {
+        DriveEntry {
+            web_url: format!("{DEMO_SITE}/Shared Documents"),
+            ..self.entry(LIBRARY_ROOT_ID, "", Some(0), 0)
+        }
     }
 
     pub fn children(&self, folder_id: &str) -> Vec<DriveEntry> {
@@ -81,6 +95,50 @@ impl DemoLibrary {
             .push(entry.clone());
         self.children.insert(id, Vec::new());
         entry
+    }
+
+    /// Moves an entry into another folder. Like Graph, it refuses a name that is taken
+    /// and a folder moved into itself or one of its own folders.
+    pub fn move_entry(&mut self, item_id: &str, target_id: &str) -> Result<(), String> {
+        if item_id == target_id || self.contains(item_id, target_id) {
+            return Err("a folder cannot go inside itself".to_owned());
+        }
+        let Some((parent_id, at)) = self.children.iter().find_map(|(parent_id, entries)| {
+            let at = entries.iter().position(|entry| entry.id == item_id)?;
+            Some((parent_id.clone(), at))
+        }) else {
+            return Err("the file is gone".to_owned());
+        };
+        if parent_id == target_id {
+            return Ok(());
+        }
+        let name = &self.children[&parent_id][at].name;
+        let taken = self.children.get(target_id).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name))
+        });
+        if taken {
+            return Err("an item with that name is already there".to_owned());
+        }
+        let entry = self
+            .children
+            .get_mut(&parent_id)
+            .map(|entries| entries.remove(at))
+            .expect("found above");
+        self.children
+            .entry(target_id.to_owned())
+            .or_default()
+            .push(entry);
+        Ok(())
+    }
+
+    fn contains(&self, folder_id: &str, item_id: &str) -> bool {
+        self.children.get(folder_id).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.id == item_id || self.contains(&entry.id, item_id))
+        })
     }
 
     pub fn add_file(&mut self, parent_id: &str, name: &str, size: u64) -> DriveEntry {
@@ -156,6 +214,67 @@ mod tests {
             inner
                 .iter()
                 .any(|entry| entry.is_folder() && entry.child_count == Some(1))
+        );
+    }
+
+    #[test]
+    fn the_library_root_lists_each_channel_folder_once() {
+        let mut library = DemoLibrary::default();
+        library.root("demo-channel-1-1", "General");
+        library.root("demo-channel-1-2", "Design");
+        library.root("demo-channel-1-1", "General");
+        let names: Vec<String> = library
+            .children(&library.library_root().id)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["General", "Design"]);
+    }
+
+    #[test]
+    fn files_move_into_folders_but_not_onto_a_taken_name_or_into_themselves() {
+        let mut library = DemoLibrary::default();
+        let root = library.root("demo-channel-1-1", "General");
+        let entries = library.children(&root.id);
+        let id_of = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let (specs, notes, roadmap) = (
+            id_of("Specs"),
+            id_of("Meeting notes"),
+            id_of("Roadmap-Q4.pptx"),
+        );
+        library.move_entry(&roadmap, &specs).unwrap();
+        assert!(
+            library
+                .children(&specs)
+                .iter()
+                .any(|entry| entry.id == roadmap)
+        );
+        assert!(
+            !library
+                .children(&root.id)
+                .iter()
+                .any(|entry| entry.id == roadmap)
+        );
+        library.add_file(&notes, "Roadmap-Q4.pptx", 1);
+        assert!(library.move_entry(&roadmap, &notes).is_err());
+        let year = library.children(&specs)[0].id.clone();
+        assert!(library.move_entry(&specs, &year).is_err());
+        assert!(library.move_entry(&specs, &specs).is_err());
+        library
+            .move_entry(&specs, &library.library_root().id)
+            .unwrap();
+        assert!(
+            library
+                .children(&library.library_root().id)
+                .iter()
+                .any(|entry| entry.id == specs)
         );
     }
 
