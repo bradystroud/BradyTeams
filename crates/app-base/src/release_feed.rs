@@ -27,6 +27,7 @@ fn asset_suffix_for(os: &str, arch: &str) -> &'static str {
         ("windows", "aarch64") => "-windows-arm64.exe",
         ("windows", _) => "-windows-amd64.exe",
         ("linux", _) => "-linux-amd64",
+        ("macos", "aarch64") => "-macos-arm64.zip",
         _ => "-unsupported",
     }
 }
@@ -41,11 +42,23 @@ const EXECUTABLE_MAGIC: &[u8] = b"MZ";
 const ASSET_SUFFIX: &str = "-linux-amd64";
 #[cfg(target_os = "linux")]
 const EXECUTABLE_MAGIC: &[u8] = b"\x7fELF";
-/// macOS and any other target still compile. The suffix matches no release asset,
-/// so the feed stays idle. macOS updates by replacing the `.app`, not a Mach-O in place.
-#[cfg(not(any(windows, target_os = "linux")))]
+/// macOS replaces the whole `.app` from this zip (`mac_update`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ASSET_SUFFIX: &str = "-macos-arm64.zip";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const EXECUTABLE_MAGIC: &[u8] = b"PK\x03\x04";
+/// Any other target still compiles. The suffix matches no release asset, so the feed stays idle.
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 const ASSET_SUFFIX: &str = "-unsupported";
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 const EXECUTABLE_MAGIC: &[u8] = b"\0unsupported";
 const PARTIAL_SUFFIX: &str = ".partial";
 const DOWNLOAD_CHUNK: usize = 64 * 1024;
@@ -384,6 +397,26 @@ pub fn download_update(
     })
 }
 
+/// macOS: downloads the release zip, checks it against GitHub's digest, then unpacks it and
+/// checks the bundle's Developer ID signature (`mac_update::stage`).
+pub fn download_app_update(
+    update: AvailableUpdate,
+    install: &'static crate::mac_update::Install,
+    progress: std::sync::Arc<AtomicU64>,
+    cx: &App,
+) -> Task<Result<(), String>> {
+    let client = cx.http_client();
+    cx.background_executor().spawn(async move {
+        if crate::mac_update::is_staged(install, &update.tag) {
+            progress.store(update.asset.size, AtomicOrdering::Relaxed);
+            return Ok(());
+        }
+        let bytes = get(&client, &update.asset.browser_download_url, Some(&progress)).await?;
+        verify_download(&update.asset, &bytes)?;
+        crate::mac_update::stage(install, &update.tag, &bytes)
+    })
+}
+
 /// Downloads a newer GitHub release into the update folder; the regular update poll installs it.
 pub fn fetch_update(
     running_tag: &'static str,
@@ -449,6 +482,8 @@ mod tests {
             "windows"
         } else if cfg!(target_os = "linux") {
             "linux"
+        } else if cfg!(target_os = "macos") {
+            "macos"
         } else {
             "other"
         };

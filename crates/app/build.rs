@@ -22,6 +22,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_TYPE");
     println!("cargo:rerun-if-env-changed=TEAMS_RELEASE_PUBLIC_KEY");
+    // A release built from a branch (bradyteams-release.yml) sets TEAMS_RELEASE_TAG itself.
+    println!("cargo:rerun-if-env-changed=TEAMS_RELEASE_TAG");
     let release_tag = std::env::var("GITHUB_REF_NAME")
         .ok()
         .filter(|_| std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("tag"))

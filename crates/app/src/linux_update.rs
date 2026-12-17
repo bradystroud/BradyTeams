@@ -1,6 +1,6 @@
-//! Release check for every install kind. A Linux copy under `~/.local` asks, then
-//! downloads and swaps. Windows downloads quietly from the shell poll. Every other
-//! release build opens the release page and leaves the binary in place. Flatpak and
+//! Release check for every install kind. A Linux copy under `~/.local` and a Developer ID
+//! signed macOS `.app` ask, then download and swap. Windows downloads quietly from the
+//! shell poll. Every other release build opens the release page and leaves the binary in place. Flatpak and
 //! a build without a release tag stay quiet. Settings > General uses `updates.enabled`.
 
 use std::collections::HashMap;
@@ -96,14 +96,19 @@ pub fn checks_releases() -> bool {
     app_base::version::release_tag().is_some()
 }
 
-/// Linux under `~/.local` replaces itself after the user agrees. Windows does that
-/// quietly from the shell poll, so this module does not download there.
+/// Linux under `~/.local` and a Developer ID signed macOS `.app` replace themselves after
+/// the user agrees. Windows does that quietly from the shell poll, so this module does not
+/// download there.
 fn installed_release() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
         crate::linux_install::updatable_release()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        app_base::version::release_tag().filter(|_| app_base::mac_update::current().is_some())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -122,6 +127,9 @@ fn decline(tag: &str, cx: &mut App) {
 
 /// A newer release a previous run downloaded but did not install ("Later").
 fn staged_update(running_tag: &str) -> Option<String> {
+    if let Some(install) = app_base::mac_update::current() {
+        return app_base::mac_update::staged_update(install, running_tag);
+    }
     let paths = updater::current_paths()?;
     if !updater::check(&paths) {
         return None;
@@ -195,7 +203,8 @@ pub fn check(manual: bool, cx: &mut App) {
     if !checks_releases() {
         return;
     }
-    if !app_base::release_signature::required() {
+    // macOS checks the Developer ID signature instead of the release key.
+    if !app_base::release_signature::required() && installed_release().is_none() {
         check_notice(manual, cx);
         return;
     }
@@ -326,9 +335,11 @@ fn show_when_window_is_open(cx: &mut App) {
 }
 
 fn download(update: AvailableUpdate, cx: &mut App) {
-    let Some(paths) = updater::current_paths() else {
+    let mac_install = app_base::mac_update::current();
+    let paths = updater::current_paths();
+    if mac_install.is_none() && paths.is_none() {
         return;
-    };
+    }
     let progress = Arc::new(AtomicU64::new(0));
     set_stage(
         Stage::Downloading {
@@ -338,7 +349,11 @@ fn download(update: AvailableUpdate, cx: &mut App) {
         cx,
     );
     let tag = update.tag.clone();
-    let task = release_feed::download_update(update, paths, progress, cx);
+    let task = match (mac_install, paths) {
+        (Some(install), _) => release_feed::download_app_update(update, install, progress, cx),
+        (None, Some(paths)) => release_feed::download_update(update, paths, progress, cx),
+        (None, None) => return,
+    };
     cx.spawn(async move |cx| {
         let redraw = cx.spawn(async move |cx| {
             loop {
@@ -363,6 +378,16 @@ fn download(update: AvailableUpdate, cx: &mut App) {
 }
 
 fn restart(cx: &mut App) {
+    if let Some(install) = app_base::mac_update::current() {
+        let Stage::Ready(tag) = stage(cx) else {
+            return;
+        };
+        match app_base::mac_update::install_and_relaunch(install, &tag) {
+            Ok(()) => cx.quit(),
+            Err(error) => set_stage(Stage::Failed(error), cx),
+        }
+        return;
+    }
     let Some(paths) = updater::current_paths() else {
         return;
     };

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Build an Apple Silicon (arm64) macOS binary from a crate. Needs Xcode CLT only.
 # Wraps it in a .app bundle (icon, Info.plist) and zips that for distribution.
-# The published artifact is the `.app` zip. There is no in-app Mach-O swap.
+# The published artifact is the `.app` zip. A Developer ID signed app replaces its whole
+# bundle from that zip (crates/app-base/src/mac_update.rs), never a Mach-O inside it.
 #
 # Optional signing / notarization when Apple credentials are present:
 #   MACOS_CODESIGN_IDENTITY   e.g. "Developer ID Application: …"
 #   MACOS_NOTARY_PROFILE      notarytool keychain profile (from `xcrun notarytool store-credentials`)
+#   NOTARY_API_KEY_PATH, NOTARY_API_KEY_ID, NOTARY_API_ISSUER
+#                             an App Store Connect API key instead of the profile (CI uses this)
+#   BRADYTEAMS_VERSION        the version Info.plist carries, instead of Cargo.toml's
 # Without those env vars the .app is ad-hoc signed (fine for local / internal RC).
 #
 # Usage: scripts/build-macos.sh [crate-dir, default crates/app] [binary-or-example-name, default: the crate's only binary]
@@ -69,7 +73,7 @@ mkdir -p "$outputDirectory"
 # permission prompts (macOS keys those off the bundle, not a bare binary).
 app="$outputDirectory/BradyTeams.app"
 binary="$(basename "$output")"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repoRoot/Cargo.toml" | head -1)"
+version="${BRADYTEAMS_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$repoRoot/Cargo.toml" | head -1)}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$output" "$app/Contents/MacOS/$binary"
@@ -148,12 +152,28 @@ fi
 # ditto keeps the bundle intact (plain zip would not); the result is the .app release asset.
 ditto -c -k --keepParent "$app" "$outputDirectory/teams-macos.zip"
 
-if [ -n "${MACOS_CODESIGN_IDENTITY:-}" ] && [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
-  echo "notarize with profile $MACOS_NOTARY_PROFILE"
-  xcrun notarytool submit "$outputDirectory/teams-macos.zip" \
-    --keychain-profile "$MACOS_NOTARY_PROFILE" \
-    --wait
+notaryAuth=()
+if [ -n "${NOTARY_API_KEY_PATH:-}" ] && [ -n "${NOTARY_API_KEY_ID:-}" ] && [ -n "${NOTARY_API_ISSUER:-}" ]; then
+  notaryAuth=(--key "$NOTARY_API_KEY_PATH" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER")
+elif [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+  notaryAuth=(--keychain-profile "$MACOS_NOTARY_PROFILE")
+fi
+
+if [ -n "${MACOS_CODESIGN_IDENTITY:-}" ] && [ "${#notaryAuth[@]}" -gt 0 ]; then
+  echo "notarize"
+  # `notarytool submit --wait` can exit 0 when Apple rejects the submission, so the status is read.
+  notaryLog="$(mktemp)"
+  xcrun notarytool submit "$outputDirectory/teams-macos.zip" "${notaryAuth[@]}" --wait | tee "$notaryLog"
+  submission="$(awk '$1 == "id:" { print $2; exit }' "$notaryLog")"
+  status="$(awk '$1 == "status:" { value = $2 } END { print value }' "$notaryLog")"
+  rm -f "$notaryLog"
+  if [ "$status" != "Accepted" ]; then
+    echo "error: notarization status ${status:-unknown}" >&2
+    [ -n "$submission" ] && xcrun notarytool log "$submission" "${notaryAuth[@]}" >&2 || true
+    exit 1
+  fi
   xcrun stapler staple "$app"
+  spctl --assess --type execute -vv "$app"
   # Re-zip after staple so the published .app zip carries the ticket.
   ditto -c -k --keepParent "$app" "$outputDirectory/teams-macos.zip"
 fi
