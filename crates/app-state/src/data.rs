@@ -142,6 +142,7 @@ pub struct Directory {
     pub images_requested: HashSet<String>,
     pub(crate) image_prefetch: Option<String>,
     pub images_failed: HashMap<String, Instant>,
+    pub(crate) image_failures: HashMap<String, u32>,
     pub avatars_failed: HashMap<String, Instant>,
     /// People of other organizations, with their organization's name when known.
     pub external: HashMap<String, Option<String>>,
@@ -150,6 +151,13 @@ pub struct Directory {
 }
 
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// A picture just posted is often not on the server yet, so the first tries come soon after.
+const IMAGE_RETRY_STEPS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
 /// An address nobody had, or whose lookup failed, is asked for again after this long.
 const ADDRESS_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
@@ -160,6 +168,14 @@ pub enum AddressLookup {
     Found(String),
     /// Nobody has the address, or the lookup failed, at this time.
     Missing(Instant),
+}
+
+fn image_retry_delay(failures: u32) -> Duration {
+    let step = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX);
+    IMAGE_RETRY_STEPS
+        .get(step)
+        .copied()
+        .unwrap_or(IMAGE_RETRY_AFTER)
 }
 
 impl Directory {
@@ -182,9 +198,18 @@ impl Directory {
     pub fn mark_image_failed(&mut self, key: &str) {
         self.images_failed.insert(key.to_owned(), Instant::now());
         self.images_requested.remove(key);
+        *self.image_failures.entry(key.to_owned()).or_default() += 1;
+    }
+
+    /// How long until a failed image may be requested again. `None` when it has not failed.
+    pub fn image_retry_in(&self, key: &str) -> Option<Duration> {
+        let failed = self.images_failed.get(key)?;
+        let delay = image_retry_delay(self.image_failures.get(key).copied().unwrap_or(u32::MAX));
+        Some(delay.saturating_sub(failed.elapsed()))
     }
 
     pub fn set_image(&mut self, key: &str, path: &Path) {
+        self.image_failures.remove(key);
         let size = image::image_dimensions(path).ok();
         self.images.insert(
             key.to_owned(),
@@ -196,9 +221,8 @@ impl Directory {
     }
 
     fn image_in_cooldown(&self, key: &str) -> bool {
-        self.images_failed
-            .get(key)
-            .is_some_and(|failed| failed.elapsed() < IMAGE_RETRY_AFTER)
+        self.image_retry_in(key)
+            .is_some_and(|delay| !delay.is_zero())
     }
 
     pub fn next_image_prefetch(
@@ -1190,6 +1214,24 @@ mod tests {
             .images_failed
             .insert("a".to_owned(), Instant::now() - IMAGE_RETRY_AFTER);
         assert_eq!(directory.images_to_request(["a".to_owned()]), vec!["a"]);
+    }
+
+    #[test]
+    fn a_failed_image_waits_longer_after_each_failure() {
+        let mut directory = Directory::default();
+        let mut delays = Vec::new();
+        for _ in 0..6 {
+            directory.mark_image_failed("a");
+            delays.push(directory.image_retry_in("a").unwrap().as_secs_f32().round());
+        }
+        assert_eq!(delays, [2., 5., 15., 30., 60., 60.]);
+        directory.set_image("a", Path::new("missing.png"));
+        directory.mark_image_failed("a");
+        assert_eq!(
+            directory.image_retry_in("a").unwrap().as_secs_f32().round(),
+            2.
+        );
+        assert_eq!(directory.image_retry_in("b"), None);
     }
 
     #[test]
