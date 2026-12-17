@@ -972,10 +972,35 @@ impl AppState {
                     if succeeded {
                         state.request_images(vec![image], cx);
                     } else {
+                        state.retry_image_later(image.url.clone(), cx);
                         state.changed(cx);
                     }
                 }
                 state.prefetch_images(images, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn image_failed(&mut self, url: String, cx: &mut Context<Self>) {
+        self.directory.mark_image_failed(&url);
+        self.retry_image_later(url, cx);
+    }
+
+    /// A row asks for its pictures only when it is drawn, so a failed one stays on "Loading image"
+    /// until something draws the row again. Draw it again once the image may be requested again.
+    fn retry_image_later(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(delay) = self.directory.image_retry_in(&url) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |state, cx| {
+                if state.directory.image(&url).is_none() {
+                    cx.emit(AppEvent::Images(vec![url]));
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -1081,7 +1106,7 @@ impl AppState {
                                 .unwrap_or_default();
                             log::warn!("image from {host} not loaded: {failure}");
                             this.update(cx, |state, cx| {
-                                state.directory.mark_image_failed(&image.url);
+                                state.image_failed(image.url.clone(), cx);
                                 // A failed public picture now loads in the view in another box: measure again.
                                 cx.emit(AppEvent::Images(vec![image.url.clone()]));
                                 state.changed(cx);
@@ -1194,7 +1219,7 @@ impl AppState {
                 let _ = this.update(cx, |state, cx| {
                     match path {
                         Some(path) => state.directory.set_image(&url, &path),
-                        None => state.directory.mark_image_failed(&url),
+                        None => state.image_failed(url.clone(), cx),
                     }
                     cx.emit(AppEvent::Images(vec![url]));
                     state.changed(cx);
