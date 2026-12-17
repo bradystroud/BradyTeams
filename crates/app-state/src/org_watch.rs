@@ -82,6 +82,13 @@ pub(crate) async fn watch(
                     if !is_chat(&conversation_id) {
                         continue;
                     }
+                    // Another instance of this account shows the org, and toasts from there.
+                    if me
+                        .as_deref()
+                        .is_some_and(|me| app_base::open_org::shown_elsewhere(&org.id, me))
+                    {
+                        continue;
+                    }
                     if !muted.contains_key(&conversation_id)
                         && let Ok(states) = conversations.conversation_states().await
                     {
@@ -172,7 +179,7 @@ impl Failures {
     }
 }
 
-async fn own_object_id(session: &Session) -> Option<String> {
+pub(crate) async fn own_object_id(session: &Session) -> Option<String> {
     match graph::Graph::new(session.clone()).me().await {
         Ok(user) => Some(user.id.to_ascii_lowercase()),
         Err(error) => {
