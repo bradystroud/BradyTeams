@@ -273,7 +273,7 @@ fn status_menu(
             header(&header_context, cx)
         }))
         .separator();
-    org_items(popup, &context.app, cx)
+    org_items(popup, &context.app, window, cx)
         .submenu_with_icon(
             Some(status_icon(context.summary.presence)),
             row_label,
@@ -293,31 +293,35 @@ fn status_menu(
 }
 
 /// One row per organization of the account, the open one checked and the others with their
-/// count of chats with new messages; picking another org restarts on it.
-fn org_items(popup: PopupMenu, app: &Entity<AppState>, cx: &mut Context<PopupMenu>) -> PopupMenu {
+/// count of chats with new messages; picking another org restarts on it. Below them, any other
+/// org opens in a window of its own, and so does another account (ADR 0030).
+fn org_items(
+    popup: PopupMenu,
+    app: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
     let state = app.read(cx);
     let rows: Vec<_> = state
         .switchable_orgs()
         .iter()
         .map(|org| {
-            let label = if org.guest {
-                tr("status_menu.guest_org").replace("%{name}", &org.name)
-            } else {
-                org.name.clone()
-            };
             (
                 org.clone(),
-                label,
+                org_label(org),
                 state.orgs.is_active(org),
                 state.org_unread_count(org),
                 state.org_needs_sign_in(org),
             )
         })
         .collect();
-    if rows.is_empty() {
-        return popup;
-    }
-    rows.into_iter()
+    let others: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, active, _, _)| !active)
+        .map(|(org, label, ..)| (org.clone(), label.clone()))
+        .collect();
+    let popup = rows
+        .into_iter()
         .fold(popup, |popup, (org, label, active, unread, sign_in)| {
             let app = app.clone();
             popup.item(
@@ -339,8 +343,45 @@ fn org_items(popup: PopupMenu, app: &Entity<AppState>, cx: &mut Context<PopupMen
                     app.update(cx, |state, cx| state.switch_org(&org, None, cx));
                 }),
             )
-        })
+        });
+    let popup = if others.is_empty() {
+        popup
+    } else {
+        let submenu_app = app.clone();
+        popup.submenu_with_icon(
+            Some(menu_icon(IconName::AppWindow)),
+            tr("status_menu.open_in_new_window"),
+            window,
+            cx,
+            move |submenu, _, _| {
+                others.iter().fold(submenu, |submenu, (org, label)| {
+                    let app = submenu_app.clone();
+                    let org = org.clone();
+                    submenu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
+                        app.update(cx, |state, cx| state.open_org_in_new_window(&org, cx));
+                    }))
+                })
+            },
+        )
+    };
+    let dialog_app = app.clone();
+    popup
+        .item(
+            PopupMenuItem::new(tr("status_menu.add_account"))
+                .icon(menu_icon(IconName::UserPlus))
+                .on_click(move |_, window, cx| {
+                    super::add_account_dialog::open(dialog_app.clone(), window, cx);
+                }),
+        )
         .separator()
+}
+
+fn org_label(org: &app_base::orgs::Org) -> String {
+    if org.guest {
+        tr("status_menu.guest_org").replace("%{name}", &org.name)
+    } else {
+        org.name.clone()
+    }
 }
 
 fn pause_item(

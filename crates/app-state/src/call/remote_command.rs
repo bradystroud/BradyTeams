@@ -23,6 +23,7 @@ const INPUT_COMMAND: &str = "input ";
 const ECHO_COMMAND: &str = "echo";
 const HOLD_COMMAND: &str = "hold";
 const RESUME_COMMAND: &str = "resume";
+const ORG_COMMAND: &str = "org ";
 const DEFAULT_DEVICE: &str = "default";
 
 /// Start flag of the running instance that lets forwarded commands drive a call.
@@ -54,6 +55,8 @@ pub enum RemoteCommand {
     Input(String),
     EchoCall,
     Hold(bool),
+    /// `teams --org` while the account runs: open that org, as the account menu does.
+    Org(String),
 }
 
 impl RemoteCommand {
@@ -72,6 +75,7 @@ impl RemoteCommand {
             RemoteCommand::Stats(path) => format!("{STATS_COMMAND}{path}"),
             RemoteCommand::Input(name) => format!("{INPUT_COMMAND}{name}"),
             RemoteCommand::EchoCall => ECHO_COMMAND.to_owned(),
+            RemoteCommand::Org(org) => format!("{ORG_COMMAND}{org}"),
             RemoteCommand::Hold(true) => HOLD_COMMAND.to_owned(),
             RemoteCommand::Hold(false) => RESUME_COMMAND.to_owned(),
         }
@@ -96,6 +100,9 @@ impl RemoteCommand {
         if let Some(name) = text.strip_prefix(INPUT_COMMAND).map(str::trim) {
             return (!name.is_empty()).then(|| RemoteCommand::Input(name.to_owned()));
         }
+        if let Some(org) = text.strip_prefix(ORG_COMMAND).map(str::trim) {
+            return (!org.is_empty()).then(|| RemoteCommand::Org(org.to_owned()));
+        }
         if let Some(path) = text.strip_prefix(STATS_COMMAND).map(str::trim) {
             return (!path.is_empty()).then(|| RemoteCommand::Stats(path.to_owned()));
         }
@@ -103,13 +110,14 @@ impl RemoteCommand {
         (!link.is_empty()).then(|| RemoteCommand::Join(link.to_owned()))
     }
 
-    /// Whether the command only opens the pre-join screen or stops sending. The single-instance
+    /// Whether the command only opens the pre-join screen, opens an org or stops sending. The single-instance
     /// channel cannot tell who connected, so anything that sends the microphone, the camera or
     /// the screen, lets people in or writes a file needs `CALL_AUTOMATION_FLAG`.
     fn runs_without_automation(&self) -> bool {
         matches!(
             self,
             RemoteCommand::Join(_)
+                | RemoteCommand::Org(_)
                 | RemoteCommand::HangUp
                 | RemoteCommand::Mute
                 | RemoteCommand::Camera(false)
@@ -133,6 +141,7 @@ impl AppState {
                 };
                 self.join_link(&link, mode, cx);
             }
+            Some(RemoteCommand::Org(org)) => self.open_requested_org(&org, cx),
             Some(RemoteCommand::HangUp) => self.leave_call(cx),
             Some(RemoteCommand::AdmitAll) => self.admit_all_call_guests(cx),
             Some(RemoteCommand::Unmute) => {
@@ -247,10 +256,12 @@ mod tests {
             RemoteCommand::EchoCall,
             RemoteCommand::Hold(true),
             RemoteCommand::Hold(false),
+            RemoteCommand::Org("Contoso Ltd".to_owned()),
         ] {
             assert_eq!(RemoteCommand::decode(&command.encode()), Some(command));
         }
         assert_eq!(RemoteCommand::decode("join  "), None);
+        assert_eq!(RemoteCommand::decode("org  "), None);
         assert_eq!(RemoteCommand::decode("reboot"), None);
     }
 
@@ -262,6 +273,7 @@ mod tests {
             RemoteCommand::Mute,
             RemoteCommand::Camera(false),
             RemoteCommand::StopShare,
+            RemoteCommand::Org("Contoso".to_owned()),
         ] {
             assert!(command.runs_without_automation(), "{command:?}");
         }

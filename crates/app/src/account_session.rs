@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use app_base::account_context::{AccountContext, TeamsContext};
-use app_base::orgs::Orgs;
+use app_base::orgs::{OrgRequest, Orgs};
 use app_base::presence_link;
 use app_base::user_activity;
 use gpui_kit::*;
@@ -118,9 +118,23 @@ impl AccountSession {
         let orgs = if arguments.demo || context == TeamsContext::Personal {
             Orgs::default()
         } else {
-            Orgs::path(&account)
-                .map(|path| Orgs::load(&path))
-                .unwrap_or_default()
+            let path = Orgs::path(&account);
+            let mut orgs = path.as_deref().map(Orgs::load).unwrap_or_default();
+            // A request lives across the app's own restarts (sign-in, update), not into a later
+            // start by the user.
+            let restarted = std::env::var_os(app_base::updater::RELAUNCH_ENV).is_some();
+            if arguments.org.is_none() && !restarted && orgs.requested.take().is_some() {
+                save_orgs(path.as_deref(), &orgs);
+            }
+            if let Some(wanted) = &arguments.org {
+                // An org the list does not know stays asked for: the window settles it, and
+                // reports it, once the account's org list has loaded.
+                if let OrgRequest::Unknown(wanted) = orgs.request(wanted) {
+                    orgs.requested = Some(wanted);
+                }
+                save_orgs(path.as_deref(), &orgs);
+            }
+            orgs
         };
         let store = if arguments.demo {
             let store = Store::open_in_memory().expect("in-memory store");
@@ -340,6 +354,15 @@ fn open_store(path: &Path) -> Store {
         }
     }
     Store::open(path).expect("cache database")
+}
+
+fn save_orgs(path: Option<&Path>, orgs: &Orgs) {
+    if let Some(Err(error)) = path.map(|path| orgs.save(path)) {
+        app_base::diagnostics::record(format!(
+            "orgs: {} not saved: {error}",
+            app_base::orgs::ORGS_FILE
+        ));
+    }
 }
 
 /// Drops the work WebView2 profile once, so Microsoft's account picker shows after a refused

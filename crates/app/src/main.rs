@@ -87,6 +87,8 @@ struct Arguments {
     remote_command: Option<RemoteCommand>,
     call_automation: bool,
     refused_org: Option<String>,
+    /// Tenant id or name of the org to open, saved as this account's open org.
+    org: Option<String>,
 }
 
 fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments, String> {
@@ -147,6 +149,9 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
                 arguments.open_target = input.next().map(OpenTarget::Conversation)
             }
             app_base::orgs::REFUSED_ORG_FLAG => arguments.refused_org = input.next(),
+            app_base::orgs::ORG_FLAG => {
+                arguments.org = input.next().filter(|org| !org.trim().is_empty())
+            }
             "--open-channel" => {
                 arguments.open_target = input
                     .next()
@@ -256,8 +261,11 @@ fn main() {
             updater::wait_for_previous_exit(value);
         }
         let relaunched = relaunch_value.is_some();
+        // A running instance of the account switches to the org instead.
         let command = arguments
             .remote_command
+            .clone()
+            .or_else(|| arguments.org.clone().map(RemoteCommand::Org))
             .as_ref()
             .map(RemoteCommand::encode)
             .unwrap_or_default();
@@ -562,9 +570,12 @@ mod tests {
             "19:x@thread.v2",
             "--open-channel",
             "1",
+            app_base::orgs::ORG_FLAG,
+            "Contoso",
         ];
         let arguments = parse(&input).expect("parsed");
         assert!(arguments.demo && arguments.read_only && arguments.autostart);
+        assert_eq!(arguments.org.as_deref(), Some("Contoso"));
         assert_eq!(arguments.remote_command, Some(RemoteCommand::EchoCall));
         assert!(parse(&[]).is_ok());
     }
