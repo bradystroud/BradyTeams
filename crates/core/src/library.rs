@@ -1,11 +1,11 @@
-use graph::{DriveEntry, DriveFolder, UploadDestination, UploadedFile};
+use graph::{ChannelLibrary, DriveEntry, DriveFolder, UploadDestination, UploadedFile};
 
 use crate::engine::{Conversation, SyncEngine};
 use crate::error::{Error, Result};
 use crate::remote::Remote;
 
 impl<R: Remote> SyncEngine<R> {
-    pub async fn channel_library_root(&self, channel_id: &str) -> Result<DriveEntry> {
+    pub async fn channel_library_root(&self, channel_id: &str) -> Result<ChannelLibrary> {
         let Conversation::Channel { team_id } = self.resolve(channel_id).await? else {
             return Err(Error::Unsupported("a library for a chat"));
         };
@@ -52,6 +52,10 @@ impl<R: Remote> SyncEngine<R> {
         name: &str,
     ) -> Result<DriveEntry> {
         self.remote.create_folder(parent, name).await
+    }
+
+    pub async fn move_library_item(&self, item: &DriveFolder, target: &DriveFolder) -> Result<()> {
+        self.remote.move_item(item, target).await
     }
 
     pub async fn upload_to_library(

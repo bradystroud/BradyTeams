@@ -5,13 +5,13 @@ use std::time::Instant;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use store::ChannelTabRecord;
-use teams_core::{DriveEntry, DriveFolder};
+use teams_core::{ChannelLibrary, DriveEntry, DriveFolder};
 
 use super::ConversationView;
 use crate::app_state::Selection;
 use crate::channel_files::{
-    Crumb, DownloadSource, LibraryPath, MessageFilter, SharedContent, SharedItem, file_card,
-    library_file, shared_items, sorted_entries,
+    DownloadSource, LibraryPath, MessageFilter, SharedContent, SharedItem, file_card, library_file,
+    shared_items, sorted_entries,
 };
 use crate::downloads::DownloadKey;
 use crate::i18n::tr;
@@ -23,8 +23,8 @@ use crate::views::channel_tabs::{
     tab_action,
 };
 use crate::views::shared_tab::{
-    LibraryView, Listing, MessagesView, SharedCommand, SharedRun, SharedScope, render_library,
-    render_messages,
+    LibraryView, Listing, MessagesView, MoveTarget, SharedCommand, SharedRun, SharedScope,
+    render_library, render_messages,
 };
 
 const LIBRARY_KEY: &str = "library";
@@ -41,6 +41,8 @@ pub(super) struct SharedState {
     uploads_running: usize,
     pub(super) items: Vec<SharedItem>,
     listed_at: Option<Instant>,
+    /// The folder row that files dragged in from outside the app are over.
+    drop_folder: Option<usize>,
 }
 
 impl Default for SharedState {
@@ -55,6 +57,7 @@ impl Default for SharedState {
             uploads_running: 0,
             items: Vec::new(),
             listed_at: None,
+            drop_folder: None,
         }
     }
 }
@@ -281,6 +284,8 @@ impl ConversationView {
                 render_library(
                     LibraryView {
                         path: self.shared.path.as_ref(),
+                        stamp: self.shared.generation,
+                        drop_folder: self.shared.drop_folder,
                         listing: &self.shared.listing,
                         new_folder: self
                             .new_folder_input
@@ -407,6 +412,17 @@ impl ConversationView {
                     SharedContent::Link(url) => app_base::open_link::open_url(cx, &url),
                 }
             }
+            SharedCommand::MoveInto {
+                item,
+                stamp,
+                target,
+            } => self.move_library_entry(item, stamp, target, cx),
+            SharedCommand::DropFolder(folder) => {
+                if self.shared.drop_folder != folder {
+                    self.shared.drop_folder = folder;
+                    cx.notify();
+                }
+            }
             SharedCommand::JumpToPost(index) => {
                 let Some(message_id) = self
                     .shared
@@ -426,6 +442,7 @@ impl ConversationView {
             return;
         };
         self.shared.generation += 1;
+        self.shared.drop_folder = None;
         let generation = self.shared.generation;
         self.shared.listing = Listing::Loading;
         cx.notify();
@@ -446,7 +463,7 @@ impl ConversationView {
                 Some(folder) => (None, folder),
                 None => {
                     let root = engine.channel_library_root(&channel_id).await?;
-                    let target = root.folder();
+                    let target = root.folder.folder();
                     (Some(root), target)
                 }
             };
@@ -470,7 +487,7 @@ impl ConversationView {
     fn finish_library_load(
         &mut self,
         generation: u64,
-        outcome: Result<(Option<DriveEntry>, Vec<DriveEntry>), String>,
+        outcome: Result<(Option<ChannelLibrary>, Vec<DriveEntry>), String>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.shared.generation {
@@ -479,11 +496,7 @@ impl ConversationView {
         match outcome {
             Ok((root, entries)) => {
                 if let Some(root) = root {
-                    self.shared.path = Some(LibraryPath::new(Crumb {
-                        name: root.name.clone(),
-                        folder: root.folder(),
-                        web_url: root.web_url,
-                    }));
+                    self.shared.path = Some(LibraryPath::in_library(&root.library, &root.folder));
                 }
                 self.shared.listing = Listing::Ready(sorted_entries(entries));
                 self.shared.listed_at = Some(Instant::now());
@@ -501,11 +514,10 @@ impl ConversationView {
                 .map(|current| current.title.clone())
                 .unwrap_or_default();
             let root = self.demo_library.root(channel_id, &name);
-            self.shared.path = Some(LibraryPath::new(Crumb {
-                name: root.name.clone(),
-                folder: root.folder(),
-                web_url: root.web_url,
-            }));
+            self.shared.path = Some(LibraryPath::in_library(
+                &self.demo_library.library_root(),
+                &root,
+            ));
         }
         let Some(path) = &self.shared.path else {
             return;
@@ -614,11 +626,14 @@ impl ConversationView {
         if let Err(reason) = outcome {
             self.notice = Some(format!("{failure}: {reason}"));
         }
-        let still_open = self
+        let open = self
             .shared
             .path
             .as_ref()
             .is_some_and(|path| path.current() == folder);
+        let listed = matches!(&self.shared.listing, Listing::Ready(entries)
+            if entries.iter().any(|entry| entry.is_folder() && &entry.folder() == folder));
+        let still_open = open || listed;
         if still_open {
             self.load_library(cx);
         } else {
@@ -642,10 +657,95 @@ impl ConversationView {
         .detach();
     }
 
+    /// The folder name that files dropped now would go into, when it is not the open one.
+    pub(super) fn drop_folder_name(&self) -> Option<String> {
+        let entry = self.library_entry(self.shared.drop_folder?)?;
+        entry.is_folder().then_some(entry.name)
+    }
+
+    pub(super) fn upload_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let target = self
+            .shared
+            .drop_folder
+            .take()
+            .and_then(|index| self.library_entry(index))
+            .filter(DriveEntry::is_folder);
+        match target {
+            Some(entry) => self.upload_into(entry.folder(), paths, cx),
+            None => self.upload_paths(paths, cx),
+        }
+    }
+
+    fn move_library_entry(
+        &mut self,
+        item: usize,
+        stamp: u64,
+        target: MoveTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if stamp != self.shared.generation {
+            return;
+        }
+        let (Some(entry), Some(path)) = (self.library_entry(item), self.shared.path.as_ref())
+        else {
+            return;
+        };
+        let current = path.current().clone();
+        let destination = match target {
+            MoveTarget::Row(index) if index != item => self
+                .library_entry(index)
+                .filter(DriveEntry::is_folder)
+                .map(|folder| folder.folder()),
+            MoveTarget::Row(_) => None,
+            MoveTarget::Crumb(index) => path.crumbs().get(index).map(|crumb| crumb.folder.clone()),
+        };
+        let Some(destination) = destination.filter(|folder| *folder != current) else {
+            return;
+        };
+        let failure =
+            crate::i18n::tr_with("conversation.notice.not_moved", &[("name", &entry.name)]);
+        let state = self.app.read(cx);
+        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        if demo {
+            let outcome = self
+                .demo_library
+                .move_entry(&entry.id, &destination.item_id);
+            self.finish_change(&current, outcome, &failure, cx);
+            return;
+        }
+        let Some(engine) = engine else {
+            self.notice = Some(format!(
+                "{failure}: {}",
+                crate::i18n::tr("conversation.notice.not_connected")
+            ));
+            cx.notify();
+            return;
+        };
+        let item = entry.folder();
+        let receiver =
+            runtime::spawn(async move { engine.move_library_item(&item, &destination).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = match receiver.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(short_error(&error)),
+                Err(error) => Err(short_error(&error)),
+            };
+            this.update(cx, |this, cx| {
+                this.finish_change(&current, outcome, &failure, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn upload_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(folder) = self.shared.path.as_ref().map(|path| path.current().clone()) else {
             return;
         };
+        self.upload_into(folder, paths, cx);
+    }
+
+    fn upload_into(&mut self, folder: DriveFolder, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
         let (demo, engine) = (state.mode.demo, state.engine.clone());
         for path in paths {

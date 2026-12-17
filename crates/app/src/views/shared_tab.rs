@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +55,54 @@ pub enum SharedCommand {
     OpenSharePoint,
     OpenItem(usize),
     JumpToPost(usize),
+    MoveInto {
+        item: usize,
+        stamp: u64,
+        target: MoveTarget,
+    },
+    DropFolder(Option<usize>),
+}
+
+/// Where a dragged library entry goes: a folder row in the listing, or a crumb above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveTarget {
+    Row(usize),
+    Crumb(usize),
+}
+
+/// A library entry being dragged. `stamp` names the listing the index belongs to, so a
+/// drop after the listing reloads does nothing.
+pub struct DraggedEntry {
+    pub index: usize,
+    pub stamp: u64,
+    name: String,
+}
+
+struct DragGhost {
+    name: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(theme::surface_raised())
+            .border_1()
+            .border_color(theme::accent())
+            .text_size(px(13.))
+            .text_color(theme::text())
+            .child(self.name.clone())
+    }
+}
+
+fn move_command(dragged: &DraggedEntry, target: MoveTarget) -> SharedCommand {
+    SharedCommand::MoveInto {
+        item: dragged.index,
+        stamp: dragged.stamp,
+        target,
+    }
 }
 
 pub type SharedRun = Rc<dyn Fn(SharedCommand, &mut Window, &mut App)>;
@@ -66,6 +115,8 @@ pub enum Listing {
 
 pub struct LibraryView<'a> {
     pub path: Option<&'a LibraryPath>,
+    pub stamp: u64,
+    pub drop_folder: Option<usize>,
     pub listing: &'a Listing,
     pub new_folder: Option<&'a Entity<InputState>>,
     pub status: Option<&'a str>,
@@ -181,6 +232,23 @@ fn crumb_trail(path: &LibraryPath, run: &SharedRun) -> Div {
         }
         let run = run.clone();
         let current = index == last;
+        if crumb.library {
+            let label = crumb.name.clone();
+            trail = trail.child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "library-crumb".into(),
+                        index as u64,
+                    ))
+                    .flex_none()
+                    .p(px(3.))
+                    .rounded(px(4.))
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .child(icon(IconName::Folder, 16., theme::text_muted()))
+                    .when(!current, |crumb| crumb_target(crumb, index, run)),
+            );
+            continue;
+        }
         trail = trail.child(
             div()
                 .id(ElementId::NamedInteger(
@@ -202,16 +270,23 @@ fn crumb_trail(path: &LibraryPath, run: &SharedRun) -> Div {
                 } else {
                     theme::text_muted()
                 })
-                .when(!current, |crumb| {
-                    crumb
-                        .cursor_pointer()
-                        .hover(|crumb| crumb.bg(theme::row_hover()))
-                        .on_click(move |_, window, cx| run(SharedCommand::Crumb(index), window, cx))
-                })
+                .when(!current, |crumb| crumb_target(crumb, index, run))
                 .child(crumb.name.clone()),
         );
     }
     trail
+}
+
+fn crumb_target(crumb: Stateful<Div>, index: usize, run: SharedRun) -> Stateful<Div> {
+    let drop_run = run.clone();
+    crumb
+        .cursor_pointer()
+        .hover(|crumb| crumb.bg(theme::row_hover()))
+        .drag_over::<DraggedEntry>(|style, _, _, _| style.bg(theme::drop_background()))
+        .on_drop(move |dragged: &DraggedEntry, window, cx| {
+            drop_run(move_command(dragged, MoveTarget::Crumb(index)), window, cx)
+        })
+        .on_click(move |_, window, cx| run(SharedCommand::Crumb(index), window, cx))
 }
 
 fn column(width: Option<f32>) -> Div {
@@ -266,9 +341,12 @@ fn entry_row(
     index: usize,
     entry: &DriveEntry,
     download: Option<String>,
+    drag: RowDrag,
     run: &SharedRun,
 ) -> impl IntoElement {
     let folder = entry.is_folder();
+    let (drop_run, hover_run) = (run.clone(), run.clone());
+    let dragged_name = entry.name.clone();
     let (open_run, menu_run) = (run.clone(), run.clone());
     let name = h_flex()
         .flex_1()
@@ -302,6 +380,40 @@ fn entry_row(
         .text_size(px(12.5))
         .text_color(theme::text_muted())
         .hover(|row| row.bg(theme::row_hover()))
+        .on_drag(
+            DraggedEntry {
+                index,
+                stamp: drag.stamp,
+                name: dragged_name,
+            },
+            |dragged, _, _, cx| {
+                let name = dragged.name.clone();
+                cx.new(|_| DragGhost { name })
+            },
+        )
+        .when(folder, |row| {
+            row.when(drag.file_over, |row| row.bg(theme::drop_background()))
+                .drag_over::<DraggedEntry>(move |style, dragged, _, _| {
+                    if dragged.index == index {
+                        style
+                    } else {
+                        style.bg(theme::drop_background())
+                    }
+                })
+                .on_drop(move |dragged: &DraggedEntry, window, cx| {
+                    drop_run(move_command(dragged, MoveTarget::Row(index)), window, cx)
+                })
+                .on_drag_move(move |event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    let inside = event.bounds.contains(&event.event.position);
+                    if inside != drag.file_over {
+                        hover_run(
+                            SharedCommand::DropFolder(inside.then_some(index)),
+                            window,
+                            cx,
+                        );
+                    }
+                })
+        })
         .on_click(move |_, window, cx| open_run(SharedCommand::Open(index), window, cx))
         .child(name)
         .child(column(Some(MODIFIED_WIDTH)).child(modified_text(entry)))
@@ -334,6 +446,13 @@ fn entry_row(
                 SharedCommand::CopyLink(index),
             ))
         })
+}
+
+#[derive(Clone, Copy)]
+struct RowDrag {
+    stamp: u64,
+    /// Files from outside the app are over this folder row now.
+    file_over: bool,
 }
 
 fn skeleton_rows() -> impl IntoElement {
@@ -486,7 +605,11 @@ pub fn render_library(view: LibraryView, run: &SharedRun) -> AnyElement {
                     .download_states
                     .get(index)
                     .and_then(|state| download_label(state.as_ref()));
-                entry_row(index, entry, download, run)
+                let drag = RowDrag {
+                    stamp: view.stamp,
+                    file_over: view.drop_folder == Some(index),
+                };
+                entry_row(index, entry, download, drag, run)
             }))
             .into_any_element(),
     };

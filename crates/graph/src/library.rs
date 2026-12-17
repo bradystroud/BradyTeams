@@ -52,6 +52,45 @@ struct RawEntry {
     parent_reference: Option<RawParent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelLibrary {
+    pub library: DriveEntry,
+    pub folder: DriveEntry,
+}
+
+// Graph names the root of every drive "root", so the library root needs no extra request.
+const DRIVE_ROOT_ID: &str = "root";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderParent {
+    parent_reference: Option<ParentPath>,
+}
+
+#[derive(Deserialize)]
+struct ParentPath {
+    id: Option<String>,
+    path: Option<String>,
+}
+
+/// The web URL of the drive root, from a folder's URL and its parent path such as
+/// `/drives/b!x/root:` or `/drives/b!x/root:/Team/Sub`.
+fn library_web_url(folder_url: &str, parent_path: Option<&str>) -> String {
+    let depth = parent_path
+        .and_then(|path| path.split_once("root:"))
+        .map_or(0, |(_, rest)| {
+            rest.split('/').filter(|part| !part.is_empty()).count()
+        });
+    let mut url = folder_url.trim_end_matches('/');
+    for _ in 0..=depth {
+        match url.rfind('/') {
+            Some(at) if !url[..at].ends_with('/') => url = &url[..at],
+            _ => break,
+        }
+    }
+    url.to_owned()
+}
+
 #[derive(Deserialize)]
 struct RawActor {
     user: Option<RawIdentity>,
@@ -103,18 +142,18 @@ impl From<RawEntry> for DriveEntry {
 }
 
 impl Graph {
-    pub async fn channel_files_root(&self, team_id: &str, channel_id: &str) -> Result<DriveEntry> {
+    pub async fn channel_files_root(
+        &self,
+        team_id: &str,
+        channel_id: &str,
+    ) -> Result<ChannelLibrary> {
         let body = self
             .get(
                 &urls::channel_files_folder(team_id, channel_id),
                 &Scope::graph(FILES_SCOPE),
             )
             .await?;
-        let entry: DriveEntry = serde_json::from_value(body)?;
-        if entry.drive_id.is_empty() {
-            return Err(Error::Upload("the channel folder has no drive".into()));
-        }
-        Ok(entry)
+        channel_library(body)
     }
 
     pub async fn list_children(&self, folder: &DriveFolder) -> Result<Vec<DriveEntry>> {
@@ -123,6 +162,20 @@ impl Graph {
             Scope::graph(FILES_SCOPE),
         )
         .await
+    }
+
+    /// Moves a file or folder within its drive. Graph refuses with 409 when the target
+    /// folder already holds an item of that name, so nothing is renamed or replaced.
+    pub async fn move_item(&self, item: &DriveFolder, target: &DriveFolder) -> Result<()> {
+        self.session()
+            .request(
+                Method::Patch,
+                &urls::drive_item(&item.drive_id, &item.item_id),
+                &Scope::graph(FILES_SCOPE),
+                Some(json!({"parentReference": {"id": target.item_id}})),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn create_folder(&self, parent: &DriveFolder, name: &str) -> Result<DriveEntry> {
@@ -145,6 +198,36 @@ impl Graph {
         }
         Ok(entry)
     }
+}
+
+fn channel_library(body: serde_json::Value) -> Result<ChannelLibrary> {
+    let parent: FolderParent = serde_json::from_value(body.clone())?;
+    let folder: DriveEntry = serde_json::from_value(body)?;
+    if folder.drive_id.is_empty() {
+        return Err(Error::Upload("the channel folder has no drive".into()));
+    }
+    let (parent_id, parent_path) = parent
+        .parent_reference
+        .map_or((None, None), |parent| (parent.id, parent.path));
+    // A move needs the real item id of the target, so use it when the parent is the root.
+    let at_root = parent_path
+        .as_deref()
+        .is_some_and(|path| path.ends_with("root:"));
+    let library_id = parent_id
+        .filter(|_| at_root)
+        .unwrap_or_else(|| DRIVE_ROOT_ID.to_owned());
+    let library = DriveEntry {
+        drive_id: folder.drive_id.clone(),
+        id: library_id,
+        name: String::new(),
+        web_url: library_web_url(&folder.web_url, parent_path.as_deref()),
+        size: 0,
+        modified_at: None,
+        modified_by: None,
+        child_count: Some(0),
+        download_url: None,
+    };
+    Ok(ChannelLibrary { library, folder })
 }
 
 #[cfg(test)]
@@ -192,6 +275,52 @@ mod tests {
             Some("https://dl.example/plan")
         );
         assert_eq!(file.modified_at, None);
+    }
+
+    #[test]
+    fn the_channel_folder_brings_its_library_root() {
+        let library = channel_library(json!({
+            "id": "01CH", "name": "General",
+            "webUrl": "https://t.sharepoint.com/sites/Lunch/Shared%20Documents/General",
+            "folder": {"childCount": 40},
+            "parentReference": {"driveId": "b!d", "id": "01ROOT", "path": "/drives/b!d/root:"}
+        }))
+        .unwrap();
+        assert_eq!(library.folder.name, "General");
+        assert_eq!(library.library.folder().drive_id, "b!d");
+        assert_eq!(library.library.folder().item_id, "01ROOT");
+        assert_eq!(
+            library.library.web_url,
+            "https://t.sharepoint.com/sites/Lunch/Shared%20Documents"
+        );
+    }
+
+    #[test]
+    fn a_nested_channel_folder_uses_the_root_alias() {
+        let library = channel_library(json!({
+            "id": "01CH", "name": "General", "webUrl": "https://t/x/Docs/Teams/General",
+            "folder": {"childCount": 0},
+            "parentReference": {"driveId": "b!d", "id": "01TEAMS", "path": "/drives/b!d/root:/Teams"}
+        }))
+        .unwrap();
+        assert_eq!(library.library.id, "root");
+        assert_eq!(library.library.web_url, "https://t/x/Docs");
+    }
+
+    #[test]
+    fn a_nested_channel_folder_still_finds_the_library_url() {
+        assert_eq!(
+            library_web_url(
+                "https://t.sharepoint.com/sites/x/Docs/Teams/General",
+                Some("/drives/b!d/root:/Teams")
+            ),
+            "https://t.sharepoint.com/sites/x/Docs"
+        );
+        assert_eq!(
+            library_web_url("https://t.sharepoint.com/sites/x/Docs/General", None),
+            "https://t.sharepoint.com/sites/x/Docs"
+        );
+        assert_eq!(library_web_url("https://host", None), "https://host");
     }
 
     #[test]

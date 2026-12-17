@@ -214,7 +214,11 @@ pub trait Remote {
         Err(Error::Unsupported("a channel files folder"))
     }
 
-    async fn channel_files_root(&self, _team_id: &str, _channel_id: &str) -> Result<DriveEntry> {
+    async fn channel_files_root(
+        &self,
+        _team_id: &str,
+        _channel_id: &str,
+    ) -> Result<graph::ChannelLibrary> {
         Err(Error::Unsupported("a channel library"))
     }
 
@@ -245,6 +249,10 @@ pub trait Remote {
 
     async fn create_folder(&self, _parent: &DriveFolder, _name: &str) -> Result<DriveEntry> {
         Err(Error::Unsupported("creating a folder"))
+    }
+
+    async fn move_item(&self, _item: &DriveFolder, _target: &DriveFolder) -> Result<()> {
+        Err(Error::Unsupported("moving a file"))
     }
 
     async fn upload_file(
@@ -1165,7 +1173,11 @@ impl Remote for Graph {
         Ok(Graph::channel_files_folder(self, team_id, channel_id).await?)
     }
 
-    async fn channel_files_root(&self, team_id: &str, channel_id: &str) -> Result<DriveEntry> {
+    async fn channel_files_root(
+        &self,
+        team_id: &str,
+        channel_id: &str,
+    ) -> Result<graph::ChannelLibrary> {
         Ok(Graph::channel_files_root(self, team_id, channel_id).await?)
     }
 
@@ -1192,6 +1204,10 @@ impl Remote for Graph {
 
     async fn create_folder(&self, parent: &DriveFolder, name: &str) -> Result<DriveEntry> {
         Ok(Graph::create_folder(self, parent, name).await?)
+    }
+
+    async fn move_item(&self, item: &DriveFolder, target: &DriveFolder) -> Result<()> {
+        Ok(Graph::move_item(self, item, target).await?)
     }
 
     async fn upload_file(

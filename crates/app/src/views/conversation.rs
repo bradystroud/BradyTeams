@@ -456,6 +456,7 @@ enum DropTarget {
     Chat,
     Channel,
     Library,
+    LibraryFolder,
     NewChat,
 }
 
@@ -477,6 +478,10 @@ fn drop_overlay_text(title: &str, target: DropTarget, count: usize) -> (String, 
         DropTarget::Library => (
             format!("Drop to upload to {title}"),
             format!("{files}. Files go into the folder you have open."),
+        ),
+        DropTarget::LibraryFolder => (
+            format!("Drop to upload to {title}"),
+            format!("{files}. Files go into this folder."),
         ),
         DropTarget::NewChat => (
             "Drop to attach to the new chat".to_owned(),
@@ -1659,11 +1664,20 @@ impl ConversationView {
             Some(Selection::Channel(_)) => DropTarget::Channel,
             None => DropTarget::NewChat,
         };
-        let title = self
-            .current
-            .as_ref()
-            .map(|current| current.title.as_str())
-            .unwrap_or_default();
+        let folder = (target == DropTarget::Library)
+            .then(|| self.drop_folder_name())
+            .flatten();
+        let target = if folder.is_some() {
+            DropTarget::LibraryFolder
+        } else {
+            target
+        };
+        let title = folder.as_deref().unwrap_or_else(|| {
+            self.current
+                .as_ref()
+                .map(|current| current.title.as_str())
+                .unwrap_or_default()
+        });
         let (heading, detail) = drop_overlay_text(title, target, self.drag_file_count.max(1));
         let composer = self.composer.clone();
         div()
@@ -1693,7 +1707,7 @@ impl ConversationView {
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
                 let paths = dropped.paths().to_vec();
                 if this.shared_active() {
-                    this.upload_paths(paths, cx);
+                    this.upload_dropped(paths, cx);
                     return;
                 }
                 this.composer
