@@ -21,6 +21,7 @@ use super::dialog_overlay::render_task_dialog;
 use super::forward_dialog::{ForwardDialog, ForwardDialogEvent};
 use super::lightbox::Lightbox;
 use super::manage_team_page::ManageTeamPage;
+use super::native_chrome::{self, WindowChrome};
 use super::notice_toast::NoticeToasts;
 use super::profile_card::{ProfileCard, ProfileCardEvent};
 use super::quick_view_pane::{QuickViewEvent, QuickViewPane};
@@ -59,7 +60,7 @@ use crate::theme;
 use crate::updater::{self, IdleInputs, UpdateStatus};
 use crate::user_activity::{self, UserInput};
 use crate::window_corners::WindowCorners as _;
-use app_ui_kit::layout::ISLAND_GAP;
+use app_ui_kit::layout::{ISLAND_GAP, RAIL_WIDTH};
 use app_ui_kit::render::hooks::RenderHooks;
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -282,6 +283,7 @@ pub struct AppShell {
     _escape_observation: Subscription,
     _activation_observation: Subscription,
     _appearance_observation: Subscription,
+    window_chrome: WindowChrome,
 }
 
 fn covers_conversation(tab: SidebarTab) -> bool {
@@ -544,6 +546,7 @@ impl AppShell {
         });
         let activation_observation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                crate::active_appearance::refresh_system_accent(cx);
                 this.state
                     .update(cx, |state, cx| state.refresh_calendar(cx));
                 this.restore_waiting_view(window, cx);
@@ -610,6 +613,7 @@ impl AppShell {
             _escape_observation: escape_observation,
             _activation_observation: activation_observation,
             _appearance_observation: appearance_observation,
+            window_chrome: WindowChrome::default(),
         };
         shell.starting_hidden = !reopened
             && shell
@@ -1387,29 +1391,13 @@ impl AppShell {
                     )
                 },
             ))
-            .child(match () {
-                _ if calls_open => self
-                    .calls_page
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
-                    .into_any_element(),
-                _ if manage_team_open => self
-                    .manage_team_page
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
-                    .into_any_element(),
-                _ if quick_view_open => self
-                    .quick_pane
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
-                    .into_any_element(),
-                _ if calendar_open => self
-                    .calendar
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
-                    .into_any_element(),
-                _ => hosted_conversation(self.conversation.clone(), cx).into_any_element(),
-            });
+            .child(self.main_pane(
+                calendar_open,
+                quick_view_open,
+                calls_open,
+                manage_team_open,
+                cx,
+            ));
         if show_sidebar {
             self.resizable_list(islands, list_width, cx)
         } else {
@@ -1418,6 +1406,134 @@ impl AppShell {
                 cx.defer_in(window, |this, _, cx| this.end_list_drag(cx));
             }
             islands
+        }
+    }
+}
+
+impl AppShell {
+    fn main_pane(
+        &self,
+        calendar_open: bool,
+        quick_view_open: bool,
+        calls_open: bool,
+        manage_team_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match () {
+            _ if calls_open => self
+                .calls_page
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
+                .into_any_element(),
+            _ if manage_team_open => self
+                .manage_team_page
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
+                .into_any_element(),
+            _ if quick_view_open => self
+                .quick_pane
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
+                .into_any_element(),
+            _ if calendar_open => self
+                .calendar
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
+                .into_any_element(),
+            _ => hosted_conversation(self.conversation.clone(), cx).into_any_element(),
+        }
+    }
+
+    /// The macOS look (Native scheme): a translucent sidebar (rail and list) that runs from
+    /// the top edge under the traffic lights, and an opaque content column whose top strip
+    /// is the toolbar. Both strips move the window like a title bar.
+    #[allow(clippy::too_many_arguments)]
+    fn native_frame(
+        &self,
+        show_sidebar: bool,
+        calendar_open: bool,
+        quick_view_open: bool,
+        calls_open: bool,
+        manage_team_open: bool,
+        toolbar: Div,
+        banner: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let window_width = f32::from(window.viewport_size().width);
+        let list_width = self
+            .list_drag
+            .map_or(self.state.read(cx).chat_list_width, |drag| drag.width)
+            .shown(window_width);
+        let sidebar_width = RAIL_WIDTH + if show_sidebar { list_width } else { 0. };
+        let sidebar = v_flex()
+            .debug_selector(|| "shell/islands/native-sidebar".into())
+            .h_full()
+            .flex_none()
+            .w(px(sidebar_width))
+            .child(
+                self.window_chrome.caption(
+                    "native-sidebar-strip",
+                    div()
+                        .w_full()
+                        .h(px(native_chrome::TOOLBAR_HEIGHT))
+                        .flex_none(),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.rail.clone())
+                    .when(show_sidebar, |row| {
+                        row.child(
+                            self.sidebar.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(list_width))
+                                    .h_full()
+                                    .flex_none(),
+                            ),
+                        )
+                    }),
+            );
+        let content = v_flex()
+            .debug_selector(|| "shell/islands/native-content".into())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(theme::surface())
+            .border_l_1()
+            .border_color(theme::separator())
+            .child(
+                self.window_chrome.caption(
+                    "native-toolbar",
+                    toolbar
+                        .pl(px(12. + native_chrome::toolbar_inset(sidebar_width)))
+                        .border_b_1()
+                        .border_color(theme::separator()),
+                ),
+            )
+            .children(banner)
+            .child(h_flex().flex_1().min_h_0().w_full().child(self.main_pane(
+                calendar_open,
+                quick_view_open,
+                calls_open,
+                manage_team_open,
+                cx,
+            )));
+        let frame = h_flex()
+            .debug_selector(|| "shell/islands".into())
+            .size_full()
+            .child(sidebar)
+            .child(content);
+        if show_sidebar {
+            self.resizable_list(frame, list_width, cx)
+        } else {
+            if self.list_drag.is_some() {
+                cx.defer_in(window, |this, _, cx| this.end_list_drag(cx));
+            }
+            frame
         }
     }
 }
@@ -1511,27 +1627,55 @@ impl Render for AppShell {
                     }),
                 )
             });
-        let title_bar = render_title_bar(
-            crate::active_appearance::current(cx).app_icon,
-            state.window_label().map(SharedString::from),
-            mode_label(state.mode),
-            [
-                update_button(
-                    &self.update,
-                    cx.listener(|this, _, _, cx| this.restart_into_update(cx)),
-                ),
-                Some(settings_more_button(&self.state)),
-                own_status_button(&self.state, state),
-            ]
-            .into_iter()
-            .flatten(),
-            cx.listener(|this, _, window, cx| this.toggle_switcher("", window, cx)),
-            cx.listener(|this, _, window, cx| {
-                if this.may_close(window, cx) {
-                    window.remove_window();
-                }
-            }),
-        );
+        let native = native_chrome::active();
+        let account = state.window_label().map(SharedString::from);
+        let controls = [
+            update_button(
+                &self.update,
+                cx.listener(|this, _, _, cx| this.restart_into_update(cx)),
+            ),
+            Some(settings_more_button(&self.state)),
+            own_status_button(&self.state, state),
+        ]
+        .into_iter()
+        .flatten();
+        let on_search = cx.listener(|this, _, window, cx| this.toggle_switcher("", window, cx));
+        let (title_bar, native_toolbar) = if native {
+            let toolbar = h_flex()
+                .debug_selector(|| "shell/title-bar".into())
+                .flex_none()
+                .w_full()
+                .h(px(native_chrome::TOOLBAR_HEIGHT))
+                .pr(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .children(
+                    mode_label(state.mode)
+                        .map(|label| native_chrome::toolbar_tag(label, theme::amber())),
+                )
+                .children(
+                    account.map(|name| native_chrome::toolbar_tag(name, theme::accent_text())),
+                )
+                .child(div().flex_1())
+                .child(native_chrome::search_field(on_search))
+                .children(controls.map(|control| div().flex_none().child(control)));
+            (None, Some(toolbar))
+        } else {
+            let title_bar = render_title_bar(
+                crate::active_appearance::current(cx).app_icon,
+                account,
+                mode_label(state.mode),
+                controls,
+                on_search,
+                cx.listener(|this, _, window, cx| {
+                    if this.may_close(window, cx) {
+                        window.remove_window();
+                    }
+                }),
+            );
+            (Some(title_bar), None)
+        };
+        self.window_chrome.sync(window);
         let shell = div()
             .id("app-shell")
             .key_context("AppShell")
@@ -1736,18 +1880,36 @@ impl Render for AppShell {
             }))
             .relative()
             .size_full()
-            .bg(theme::background())
+            .when(!native, |shell| shell.bg(theme::background()))
             .window_corners(window, cx)
             .text_color(theme::text())
-            .text_size(px(14.))
+            .text_size(px(theme::base_font_size()))
             .child(crate::frame_log::probe("first"))
             .child(user_activity::input_probe(self.user_input.clone()))
             .child(app_ui_kit::long_press::long_press_right_click())
-            .child(
-                v_flex()
+            .child(match native_toolbar {
+                Some(toolbar) => v_flex()
                     .debug_selector(|| "shell".into())
                     .size_full()
-                    .child(title_bar)
+                    .child(rising_in(
+                        self.native_frame(
+                            show_sidebar,
+                            calendar_open,
+                            quick_view_open,
+                            calls_open,
+                            manage_team_open,
+                            toolbar,
+                            banner.map(IntoElement::into_any_element),
+                            window,
+                            cx,
+                        ),
+                        &self.splash,
+                        cx,
+                    )),
+                None => v_flex()
+                    .debug_selector(|| "shell".into())
+                    .size_full()
+                    .children(title_bar)
                     .children(banner)
                     .child(rising_in(
                         self.islands(
@@ -1762,7 +1924,7 @@ impl Render for AppShell {
                         &self.splash,
                         cx,
                     )),
-            )
+            })
             .children(splash)
             .children(self.email_prompt.clone())
             .children(self.lightbox.clone())

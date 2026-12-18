@@ -206,7 +206,7 @@ pub fn page_header(title: &str) -> Div {
         .child(
             div()
                 .flex_1()
-                .text_size(px(16.))
+                .text_size(px(if theme::is_native() { 15. } else { 16. }))
                 .font_weight(FontWeight::BOLD)
                 .child(title.to_owned()),
         )

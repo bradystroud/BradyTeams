@@ -131,7 +131,7 @@ pub struct RailView {
 fn item_element(item: &RailItem, active: bool) -> Stateful<Div> {
     let tooltip = tooltip_text(item);
     let color = if active {
-        theme::accent_text()
+        theme::native_or(theme::accent(), theme::accent_text())
     } else {
         theme::text_muted()
     };
@@ -149,9 +149,14 @@ fn item_element(item: &RailItem, active: bool) -> Stateful<Div> {
         .gap(px(4.))
         .rounded(px(10.))
         .cursor_pointer()
-        .when(active, |button| button.bg(theme::surface_raised()))
+        .when(active, |button| {
+            button.bg(theme::native_or(
+                theme::quiet_fill(),
+                theme::surface_raised(),
+            ))
+        })
         .when(!active, |button| {
-            button.hover(|button| button.bg(theme::row_hover()))
+            button.hover(|button| button.bg(theme::sidebar_hover()))
         })
         .child(if active {
             filled_icon(item.icon, ICON_SIZE, color)

@@ -77,6 +77,7 @@ pub mod message_actions;
 pub mod message_appear;
 pub mod message_context_menu;
 pub mod message_row;
+pub mod native_chrome;
 pub mod new_chat;
 pub mod new_meeting_dialog;
 pub mod notice_toast;

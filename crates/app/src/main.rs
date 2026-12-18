@@ -25,6 +25,8 @@ mod linux_park;
 mod linux_update;
 #[cfg(any(target_os = "macos", test))]
 mod mac_terminate;
+#[cfg(target_os = "macos")]
+mod mac_vibrancy;
 mod main_window;
 mod mermaid;
 mod message_layout;
@@ -91,6 +93,10 @@ struct Arguments {
     refused_org: Option<String>,
     /// Tenant id or name of the org to open, saved as this account's open org.
     org: Option<String>,
+    /// `--scheme <id>`: a color scheme for this run only, e.g. `native`.
+    scheme: Option<&'static theme::ColorScheme>,
+    /// `--theme <light|dark|system|contrast>`: a theme for this run only.
+    theme: Option<appearance::ThemeChoice>,
 }
 
 fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments, String> {
@@ -154,6 +160,19 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
             app_base::orgs::ORG_FLAG => {
                 arguments.org = input.next().filter(|org| !org.trim().is_empty())
             }
+            "--scheme" => {
+                let id = input.next().unwrap_or_default();
+                arguments.scheme =
+                    Some(theme::scheme_by_id(&id).ok_or_else(|| format!("unknown scheme {id:?}"))?);
+            }
+            "--theme" => {
+                let key = input.next().unwrap_or_default();
+                let choice = match key.as_str() {
+                    "system" => Some(appearance::ThemeChoice::FollowOperatingSystem),
+                    key => appearance::ThemeChoice::from_key(key),
+                };
+                arguments.theme = Some(choice.ok_or_else(|| format!("unknown theme {key:?}"))?);
+            }
             "--open-channel" => {
                 arguments.open_target = input
                     .next()
@@ -177,7 +196,7 @@ fn data_path(name: &str) -> PathBuf {
 
 fn main_window_options(store: &Store, cx: &App) -> WindowOptions {
     let min_size = size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT));
-    let mut options = views::title_bar::window_options();
+    let mut options = views::title_bar::main_window_options();
     window_placement::apply_main_window_placement(
         &mut options,
         store,
@@ -370,6 +389,7 @@ fn main() {
             .detach();
             theme::load_fonts(cx);
             active_appearance::install(&store, cx);
+            active_appearance::override_for_session(arguments.scheme, arguments.theme, cx);
             message_layout::install(&store, cx);
             fork_features::install(&store, cx);
             #[cfg(target_os = "linux")]

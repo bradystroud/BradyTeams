@@ -295,7 +295,7 @@ fn content(
     let body = v_flex()
         .w_full()
         .gap(px(6.))
-        .text_size(px(BODY_SIZE))
+        .text_size(px(theme::native_or(13., BODY_SIZE)))
         .line_height(relative(1.45))
         .text_color(theme::text());
     if row.deleted {

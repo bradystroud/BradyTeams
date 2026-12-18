@@ -335,6 +335,9 @@ pub struct ConversationView {
     right_press: RightPress,
     receipt_fade: receipt_fade::ReceiptFade,
     appear_tracker: appear_tracker::AppearTracker,
+    /// The message layout and colour scheme the rows were last measured in. Both change row
+    /// heights (the scheme through its font), and the list keeps measured heights.
+    measured_look: Option<(crate::message_layout::MessageLayout, &'static str)>,
     find_panel: Option<Entity<FindPanel>>,
     find_subscription: Option<Subscription>,
     group_name: GroupNameSlot,
@@ -972,6 +975,7 @@ impl ConversationView {
             right_press: RightPress::default(),
             receipt_fade: receipt_fade::ReceiptFade::default(),
             appear_tracker: appear_tracker::AppearTracker::default(),
+            measured_look: None,
             find_panel: None,
             find_subscription: None,
             group_name: GroupNameSlot::default(),
@@ -1786,6 +1790,15 @@ const HEADER_DIVIDER_HEIGHT: f32 = 20.;
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = theme::surface();
+        let look = (crate::message_layout::current(cx), theme::scheme().id);
+        if self
+            .measured_look
+            .replace(look)
+            .is_some_and(|measured| measured != look)
+        {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure(cx));
+        }
         let mut root = v_flex()
             .when(!self.pinned, |root| {
                 root.debug_selector(|| "shell/islands/main".into())
@@ -1794,7 +1807,9 @@ impl Render for ConversationView {
             .w_full()
             .min_w_0()
             .h_full()
-            .rounded(px(10.))
+            .when(!crate::views::native_chrome::active(), |root| {
+                root.rounded(px(10.))
+            })
             .bg(background)
             .overflow_hidden()
             .track_focus(&self.focus_handle)

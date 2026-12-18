@@ -49,6 +49,19 @@ pub fn window_options() -> WindowOptions {
     options
 }
 
+/// [`window_options`] for the main window, which wears the macOS look in the Native scheme
+/// (see `native_chrome`): its traffic lights sit in a taller toolbar over a clear window.
+pub fn main_window_options() -> WindowOptions {
+    let mut options = window_options();
+    if super::native_chrome::active() {
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.traffic_light_position = Some(super::native_chrome::traffic_light_position());
+        }
+        options.window_background = WindowBackgroundAppearance::Transparent;
+    }
+    options
+}
+
 pub fn app_icon_image(app_icon: AppIcon) -> Arc<Image> {
     static IMAGES: [OnceLock<Arc<Image>>; AppIcon::ALL.len()] =
         [const { OnceLock::new() }; AppIcon::ALL.len()];

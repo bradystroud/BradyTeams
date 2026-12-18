@@ -26,10 +26,43 @@ pub fn system_theme(appearance: WindowAppearance) -> SystemTheme {
 pub fn install(store: &Store, cx: &mut App) {
     let settings = appearance::load(store);
     let system = system_theme(cx.window_appearance());
+    // Tests keep the fixed fallback accent, so they do not depend on the machine's setting.
+    #[cfg(not(test))]
+    theme::refresh_system_accent();
     theme::set_active_scheme(settings.color_scheme.id);
     theme::set_active_shade(settings.theme.shade(system));
     zoom::set_factor(settings.zoom);
     cx.set_global(ActiveAppearance { settings, system });
+}
+
+/// Applies a scheme and theme given on the command line (`--scheme`, `--theme`) for this
+/// run only: nothing is saved, so the next start shows the stored choice again.
+pub fn override_for_session(
+    scheme: Option<&'static ColorScheme>,
+    choice: Option<ThemeChoice>,
+    cx: &mut App,
+) {
+    if scheme.is_none() && choice.is_none() {
+        return;
+    }
+    let current = current(cx);
+    let settings = AppearanceSettings {
+        color_scheme: scheme.unwrap_or(current.color_scheme),
+        theme: choice.unwrap_or(current.theme),
+        ..current
+    };
+    let system = system(cx);
+    cx.set_global(ActiveAppearance { settings, system });
+    restyle(cx);
+}
+
+/// Re-reads the system accent; the Native scheme repaints when it changed. AppKit sends no
+/// GPUI event for an accent change, so this runs when the window gains focus.
+pub fn refresh_system_accent(cx: &mut App) {
+    if theme::refresh_system_accent() && theme::is_native() {
+        theme::apply(cx);
+        cx.refresh_windows();
+    }
 }
 
 pub fn current(cx: &App) -> AppearanceSettings {
@@ -63,9 +96,21 @@ fn restyle(cx: &mut App) {
 }
 
 pub fn set_color_scheme(scheme: &'static ColorScheme, store: &Store, cx: &mut App) {
+    let current = current(cx);
+    // The Native look follows the system's light or dark appearance like every Mac app.
+    // Picking it switches a fixed Light or Dark theme to Follow; High contrast stays.
+    let theme = if scheme.id == theme::NATIVE_ID
+        && scheme.id != current.color_scheme.id
+        && matches!(current.theme, ThemeChoice::Light | ThemeChoice::Dark)
+    {
+        ThemeChoice::FollowOperatingSystem
+    } else {
+        current.theme
+    };
     let settings = AppearanceSettings {
         color_scheme: scheme,
-        ..current(cx)
+        theme,
+        ..current
     };
     store_settings(settings, store, cx);
     restyle(cx);
@@ -175,6 +220,26 @@ mod tests {
             set_theme(ThemeChoice::Dark, &store, cx);
             system_appearance_changed(WindowAppearance::Light, cx);
             assert_eq!(theme::shade(), Shade::Dark);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn picking_native_follows_the_system(cx: &mut TestAppContext) {
+        let _theme_state = theme_state();
+        let store = Store::open_in_memory().expect("in-memory store");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(&store, cx);
+            theme::set_thread_scheme(None);
+            theme::set_thread_shade(None);
+            let native = theme::scheme_by_id(theme::NATIVE_ID).expect("native scheme");
+            set_color_scheme(native, &store, cx);
+            assert!(theme::is_native());
+            assert_eq!(current(cx).theme, ThemeChoice::FollowOperatingSystem);
+            set_color_scheme(theme::default_scheme(), &store, cx);
+            set_theme(ThemeChoice::Dark, &store, cx);
+            assert!(!theme::is_native());
         });
     }
 

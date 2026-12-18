@@ -5,16 +5,24 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 mod schemes;
+#[cfg(target_os = "macos")]
+mod system_accent;
 
 pub use schemes::{
-    ColorScheme, HIGH_CONTRAST, Palette, SCHEMES, SchemeLogo, Shade, active_palette as palette,
-    active_scheme as scheme, active_shade as shade, default_scheme, palettes, scheme_by_id,
-    set_active_scheme, set_active_shade, set_thread_scheme, set_thread_shade,
+    ColorScheme, HIGH_CONTRAST, NATIVE, NATIVE_ID, Palette, SCHEMES, SchemeLogo, Shade,
+    SystemAccent, active_palette as palette, active_scheme as scheme, active_shade as shade,
+    default_scheme, is_native, palettes, scheme_by_id, set_active_scheme, set_active_shade,
+    set_system_accent, set_thread_scheme, set_thread_shade,
 };
 
 const FONT_FAMILY: &str = "Google Sans Flex";
+/// GPUI's name for the macOS system UI font (SF Pro, with its optical sizes).
+#[cfg(target_os = "macos")]
+const SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
 const MONO_FAMILIES: [&str; 2] = ["Cascadia Code", "Consolas"];
 const BASE_FONT_SIZE: f32 = 14.;
+/// macOS body text: 13 pt (NSFont.systemFontSize).
+const NATIVE_FONT_SIZE: f32 = 13.;
 const FONT_FILES: [&[u8]; 4] = [
     include_bytes!("../../app/assets/fonts/GoogleSansFlex-Regular.ttf"),
     include_bytes!("../../app/assets/fonts/GoogleSansFlex-SemiBold.ttf"),
@@ -71,8 +79,8 @@ pub fn apply(cx: &mut App) {
     };
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
-        theme.font_family = FONT_FAMILY.into();
-        theme.font_size = px(BASE_FONT_SIZE);
+        theme.font_family = font_family();
+        theme.font_size = px(base_font_size());
         if let Some(mono) = mono {
             theme.mono_font_family = mono;
         }
@@ -189,7 +197,98 @@ pub trait ElevatedSurface: Styled + Sized {
 impl<T: Styled + Sized> ElevatedSurface for T {}
 
 pub fn font_family() -> SharedString {
+    #[cfg(target_os = "macos")]
+    if is_native() {
+        return SYSTEM_FONT_FAMILY.into();
+    }
     FONT_FAMILY.into()
+}
+
+/// Body text size: 13 pt like AppKit in the Native scheme, 14 px otherwise.
+pub fn base_font_size() -> f32 {
+    if is_native() {
+        NATIVE_FONT_SIZE
+    } else {
+        BASE_FONT_SIZE
+    }
+}
+
+/// Picks the Native value or the one every other scheme uses.
+pub fn native_or<T>(native: T, other: T) -> T {
+    if is_native() { native } else { other }
+}
+
+/// Reads the accent from System Settings and rebuilds the Native palettes around it.
+/// Returns true when the accent changed. Elsewhere than macOS there is nothing to read.
+pub fn refresh_system_accent() -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some((light, dark)) = system_accent::read() {
+        return set_system_accent(light, dark);
+    }
+    false
+}
+
+/// A row hovered in a translucent sidebar: the label color at low alpha, so the vibrancy
+/// still shows through, like an AppKit source list.
+pub fn sidebar_hover() -> Hsla {
+    if is_native() {
+        text().opacity(if shade().is_dark() { 0.07 } else { 0.05 })
+    } else {
+        row_hover()
+    }
+}
+
+/// The selected row of a list: an accent pill in the Native scheme (AppKit's
+/// `selectedContentBackgroundColor`), the raised surface otherwise.
+pub fn list_selection() -> Hsla {
+    if is_native() {
+        color(palette().accent_strong)
+    } else {
+        surface_raised()
+    }
+}
+
+/// Text on [`list_selection`].
+pub fn on_list_selection() -> Hsla {
+    if is_native() { on_accent() } else { text() }
+}
+
+/// A quiet fill for a pressed or selected control that is not a list row (the rail item,
+/// a toolbar toggle): AppKit's `quaternaryLabelColor`-style gray.
+pub fn quiet_fill() -> Hsla {
+    if is_native() {
+        text().opacity(if shade().is_dark() { 0.12 } else { 0.08 })
+    } else {
+        surface_raised()
+    }
+}
+
+/// A hairline between areas (AppKit `separatorColor`).
+pub fn separator() -> Hsla {
+    if is_native() {
+        text().opacity(if shade().is_dark() { 0.14 } else { 0.1 })
+    } else {
+        border()
+    }
+}
+
+/// A text field's fill in the Native scheme: white in light, a raised gray in dark.
+pub fn field_background() -> Hsla {
+    if shade().is_dark() {
+        surface_raised()
+    } else {
+        surface()
+    }
+}
+
+/// A text field's hairline in the Native scheme.
+pub fn field_border() -> Hsla {
+    text().opacity(if shade().is_dark() { 0.16 } else { 0.18 })
+}
+
+/// The focus ring around a focused field (AppKit `keyboardFocusIndicatorColor`).
+pub fn focus_ring() -> Hsla {
+    accent().opacity(if is_native() { 0.5 } else { 1. })
 }
 
 pub fn background() -> Hsla {

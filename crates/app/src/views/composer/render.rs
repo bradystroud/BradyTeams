@@ -51,8 +51,29 @@ use gpui_kit::component::{
 use std::rc::Rc;
 use teams_core::{LineKind, LinkPreview, MarkKind, TableEdit};
 
+/// The filled circle of the send arrow in the Native scheme, as in Messages.
+const NATIVE_SEND_SIZE: f32 = 26.;
+
+/// The Native field's edge, drawn as a shadow so the surface stays soft: a hairline at
+/// rest, and AppKit's wide translucent accent ring while focused.
+fn native_field_ring(focused: bool) -> Vec<BoxShadow> {
+    let (color, spread) = if focused {
+        (theme::focus_ring(), 3.)
+    } else {
+        (theme::field_border(), 1.)
+    };
+    vec![BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(spread),
+        inset: false,
+    }]
+}
+
 fn send_divider() -> Div {
     div()
+        .when(theme::is_native(), |divider| divider.invisible())
         .flex_none()
         .w(px(1.))
         .h(px(SEND_DIVIDER_HEIGHT))
@@ -296,6 +317,7 @@ impl Render for Composer {
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
         let can_send = self.can_send(cx);
         let can_attach = self.editing.is_none();
+        let native = theme::is_native();
         let send = div()
             .id("composer-send")
             .debug_selector(|| COMPOSER_SEND_TAG.into())
@@ -306,16 +328,35 @@ impl Render for Composer {
             .items_center()
             .justify_center()
             .rounded(px(8.))
-            .child(symbol("send", COMPOSER_ICON_SIZE, theme::text()))
+            .map(|button| {
+                if native && can_send {
+                    button.child(
+                        div()
+                            .size(px(NATIVE_SEND_SIZE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(theme::accent())
+                            .child(symbol("arrow_upward", 16., theme::on_accent())),
+                    )
+                } else if native {
+                    button.child(symbol("arrow_upward", 16., theme::text_faint()))
+                } else {
+                    button.child(symbol("send", COMPOSER_ICON_SIZE, theme::text()))
+                }
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| this.open_schedule_menu(cx)),
             )
-            .when(!can_send, |button| button.opacity(0.4))
+            .when(!can_send && !native, |button| button.opacity(0.4))
             .when(can_send, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|button| button.bg(theme::popup_hover()))
+                    .when(!native, |button| {
+                        button.hover(|button| button.bg(theme::popup_hover()))
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.submit_current(window, cx)))
             });
         let fun = can_attach.then(|| {
@@ -329,8 +370,11 @@ impl Render for Composer {
                     Button::new("composer-fun")
                         .custom(
                             ButtonCustomVariant::new(cx)
-                                .hover(theme::popup_hover())
-                                .active(theme::popup_hover()),
+                                .hover(theme::native_or(theme::quiet_fill(), theme::popup_hover()))
+                                .active(theme::native_or(
+                                    theme::quiet_fill(),
+                                    theme::popup_hover(),
+                                )),
                         )
                         .rounded(px(8.))
                         .with_size(px(COMPOSER_ICON_SIZE / BUTTON_ICON_SCALE))
@@ -364,8 +408,12 @@ impl Render for Composer {
                 .justify_center()
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(format_open, |button| button.bg(theme::popup_hover()))
-                .hover(|button| button.bg(theme::popup_hover()))
+                .when(format_open, |button| {
+                    button.bg(theme::native_or(theme::quiet_fill(), theme::popup_hover()))
+                })
+                .hover(|button| {
+                    button.bg(theme::native_or(theme::quiet_fill(), theme::popup_hover()))
+                })
                 .tooltip(move |window, cx| {
                     Tooltip::new(format_toolbar::toggle_tooltip(format_open)).build(window, cx)
                 })
@@ -910,14 +958,18 @@ impl Render for Composer {
                             .debug_selector(|| COMPOSER_BOX_TAG.into())
                             .relative()
                             .w_full()
-                            .rounded(px(12.))
-                            .bg(theme::surface_raised())
+                            .rounded(px(theme::native_or(16., 12.)))
+                            .bg(theme::native_or(
+                                theme::field_background(),
+                                theme::surface_raised(),
+                            ))
                             .border_1()
                             .border_color(if focused {
                                 theme::accent()
                             } else {
                                 transparent_black()
                             })
+                            .when(native, |field| field.shadow(native_field_ring(focused)))
                             .child(
                                 canvas(
                                     move |bounds, window, _| {

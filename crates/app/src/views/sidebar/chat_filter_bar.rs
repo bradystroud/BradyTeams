@@ -235,15 +235,20 @@ impl SidebarView {
             .when(selected, |chip| {
                 chip.bg(theme::accent()).text_color(theme::on_accent())
             })
+            .when(theme::is_native(), |chip| chip.h(px(22.)).px(px(10.)))
             .when(!selected && disabled, |chip| {
-                chip.bg(theme::surface_raised())
-                    .text_color(theme::text_faint())
+                chip.bg(theme::quiet_fill()).text_color(theme::text_faint())
             })
             .when(!selected && !disabled, |chip| {
-                chip.bg(theme::surface_raised())
+                chip.bg(theme::quiet_fill())
                     .text_color(theme::text_soft())
                     .cursor_pointer()
-                    .hover(|chip| chip.bg(theme::border_strong()))
+                    .hover(|chip| {
+                        chip.bg(theme::native_or(
+                            theme::text().opacity(0.14),
+                            theme::border_strong(),
+                        ))
+                    })
             })
             .child(pill.label())
             .when(!disabled, |chip| {
