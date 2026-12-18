@@ -320,6 +320,7 @@ mod tests {
             conversation_id: Some(conversation_id.to_owned()),
             message_id: Some("1700000000000".to_owned()),
             received_at: Utc::now(),
+            message: None,
         }
     }
 

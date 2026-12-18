@@ -69,6 +69,25 @@ impl<R: Remote> SyncEngine<R> {
         self.attach_links(conversation_id, &mut records).await
     }
 
+    /// For one stored message whose links were never read, such as one stored from its push.
+    pub async fn attach_message_links(&self, conversation_id: &str, message_id: &str) -> bool {
+        let Ok(mut found) = self
+            .store
+            .messages_by_id(conversation_id, &[message_id.to_owned()])
+        else {
+            return false;
+        };
+        let Some(record) = found.get_mut(message_id) else {
+            return false;
+        };
+        if !has_links_markup(record) || has_stored_links(&record.links_json) {
+            return false;
+        }
+        let changed = self.attach_links(conversation_id, &mut [record]).await;
+        self.announce(conversation_id, changed);
+        changed
+    }
+
     pub(crate) async fn attach_links(
         &self,
         conversation_id: &str,

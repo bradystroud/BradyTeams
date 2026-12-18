@@ -43,6 +43,7 @@ const MAX_PRESENCE_ENTRIES: usize = 1000;
 const MAX_PRESENCE_FIELD: usize = 128;
 const MAX_SENDER_NAME: usize = 256;
 const MAX_RESOURCE_TYPE: usize = 64;
+const MAX_PUSHED_MESSAGE: usize = 256 * 1024;
 const MAX_LOSS_DETAIL: usize = 200;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -272,6 +273,13 @@ pub(super) fn notification_payload(
             other => other.to_string(),
         }),
     });
+    // Teams shows a new message from the push itself, without reading the chat first.
+    if event_kind == "new_message"
+        && let Some(resource) = resource
+        && resource.to_string().len() <= MAX_PUSHED_MESSAGE
+    {
+        payload["message"] = resource.clone();
+    }
     if event_kind == "typing"
         && let Some(resource) = resource
     {
@@ -734,15 +742,6 @@ impl NativeTrouter {
                     return true;
                 }
                 if let Some(payload) = notification_payload(&path, body.as_ref(), now_ms()) {
-                    if payload.get("eventKind").and_then(Value::as_str) == Some("new_message") {
-                        let resource = body.as_ref().and_then(|body| body.get("resource"));
-                        let field = |name: &str| resource.and_then(|r| r.get(name)).and_then(Value::as_str).map(str::to_owned);
-                        crate::tmp_arrival::record(
-                            "push",
-                            payload.get("messageId").and_then(Value::as_str).unwrap_or(""),
-                            json!({"originalarrivaltime": field("originalarrivaltime"), "composetime": field("composetime"), "has_content": resource.and_then(|r| r.get("content")).is_some()}),
-                        );
-                    }
                     self.forward(&payload.to_string());
                 }
             }
@@ -1154,10 +1153,10 @@ mod tests {
         assert_eq!(payload["eventKind"], "new_message");
         assert_eq!(payload["conversationId"], "19:abc@thread.v2");
         assert_eq!(payload["messageId"], "177");
-        assert!(matches!(
-            decode_payload(&payload.to_string()),
-            Ok(RealtimeEvent::Message(_))
-        ));
+        let Ok(RealtimeEvent::Message(event)) = decode_payload(&payload.to_string()) else {
+            panic!("not a message event");
+        };
+        assert_eq!(event.message, Some(body["resource"].clone()));
     }
 
     #[test]
