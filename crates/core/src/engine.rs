@@ -280,6 +280,36 @@ impl<R: Remote> SyncEngine<R> {
         Ok(delta)
     }
 
+    /// Stores a new chat message from the push that announced it, as Teams shows it before any
+    /// read. A channel post, my own message, or a message already stored is left to the read
+    /// that follows. The read finds the stored copy unchanged and so skips its links: see
+    /// [`Self::attach_message_links`].
+    /// Returns whether the message was stored.
+    pub fn store_pushed_message(
+        &self,
+        conversation_id: &str,
+        native: &serde_json::Value,
+    ) -> Result<bool> {
+        if !matches!(self.resolve_stored(conversation_id), Ok(Conversation::Chat)) {
+            return Ok(false);
+        }
+        let Some(record) = crate::native::graph_message(conversation_id, native)
+            .and_then(|message| message_record(conversation_id, &message))
+        else {
+            return Ok(false);
+        };
+        // My own message already shows as the composer's pending row until its send answers.
+        let mine = self
+            .me()
+            .is_some_and(|me| record.sender_id.as_deref() == Some(me.user_id.as_str()));
+        if mine || self.is_cached(conversation_id, &record.message_id)? {
+            return Ok(false);
+        }
+        let delta = self.ingest_with(conversation_id, vec![record], false, true)?;
+        self.announce(conversation_id, !delta.is_empty());
+        Ok(!delta.is_empty())
+    }
+
     fn is_cached(&self, conversation_id: &str, message_id: &str) -> Result<bool> {
         Ok(self
             .store

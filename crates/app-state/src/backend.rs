@@ -850,11 +850,15 @@ async fn realtime_loop(
                             tokio::spawn(async move {
                                 receipt_engine.handle_receipt_event(&receipt_event).await
                             });
+                            // Stored here, not in the task, so messages are stored in the
+                            // order their pushes came: the notification watermark needs that.
+                            let pushed = store_pushed(&engine, &message);
                             tokio::spawn(handle_message_event(
                                 engine.clone(),
                                 nudge.clone(),
                                 events.clone(),
                                 message,
+                                pushed,
                             ));
                         }
                         RealtimeEvent::Typing(typing) => {
@@ -1048,6 +1052,7 @@ async fn handle_message_event(
     nudge: mpsc::UnboundedSender<Resync>,
     events: EventSender,
     event: MessageEvent,
+    pushed: bool,
 ) {
     let Some(plan) = refresh_plan(&event) else {
         if let Some(resync) = event_resync(&event.kind, false) {
@@ -1055,13 +1060,15 @@ async fn handle_message_event(
         }
         return;
     };
-    let tmp_id = match &plan {
-        RefreshPlan::Arrival { message_id, .. } => message_id.clone(),
-        _ => String::new(),
-    };
-    let tmp_start = std::time::Instant::now();
-    if !tmp_id.is_empty() {
-        chatsvc::tmp_arrival::record("handler_start", &tmp_id, serde_json::json!({"push_received_ms": event.received_at.timestamp_millis()}));
+    let mut previews_sent = false;
+    if pushed
+        && let RefreshPlan::Arrival {
+            conversation_id,
+            message_id,
+        } = &plan
+    {
+        previews_sent =
+            send_arrival_previews(&engine, &events, &event, conversation_id, message_id);
     }
     let outcome = match &plan {
         RefreshPlan::Newer { conversation_id }
@@ -1088,40 +1095,66 @@ async fn handle_message_event(
         },
     ) = (outcome, &plan)
     {
-        let cached_first = engine
-            .store()
-            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
-            .map(|records| records.contains_key(message_id))
-            .unwrap_or(false);
-        chatsvc::tmp_arrival::record("first_fetch_done", message_id, serde_json::json!({"fetch_ms": tmp_start.elapsed().as_millis() as u64, "cached": cached_first}));
         let _ = engine
             .fetch_until_cached(conversation_id, message_id, &ARRIVAL_RETRY_DELAYS)
             .await;
-        let cached_last = engine
-            .store()
-            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
-            .map(|records| records.contains_key(message_id))
-            .unwrap_or(false);
-        chatsvc::tmp_arrival::record("cached", message_id, serde_json::json!({"total_ms": tmp_start.elapsed().as_millis() as u64, "cached": cached_last}));
-        if let Ok(records) = engine
-            .store()
-            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
-            && let Some(record) = records.get(message_id)
-        {
-            let previews = arrival_previews(record);
-            if !previews.is_empty() {
-                let ready_at = Utc::now();
-                if (ready_at - record.created_at).num_seconds() >= 5 {
-                    crate::diagnostics::record(format!(
-                        "images: slow arrival, sent to notification {} ms, notification to preview request {} ms",
-                        (event.received_at - record.created_at).num_milliseconds(),
-                        (ready_at - event.received_at).num_milliseconds(),
-                    ));
-                }
-                let _ = events.send(BackendEvent::IncomingImages(previews));
-            }
+        if !previews_sent {
+            send_arrival_previews(&engine, &events, &event, conversation_id, message_id);
+        }
+        if pushed {
+            engine
+                .attach_message_links(conversation_id, message_id)
+                .await;
         }
     }
+}
+
+/// Stores a new chat message from its push; returns whether it was stored.
+fn store_pushed(engine: &Engine, event: &MessageEvent) -> bool {
+    match (refresh_plan(event), &event.message) {
+        (
+            Some(RefreshPlan::Arrival {
+                conversation_id, ..
+            }),
+            Some(message),
+        ) => engine
+            .store_pushed_message(&conversation_id, message)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Asks for the inline image previews of a message that just arrived; returns whether it asked.
+fn send_arrival_previews(
+    engine: &Engine,
+    events: &EventSender,
+    event: &MessageEvent,
+    conversation_id: &str,
+    message_id: &str,
+) -> bool {
+    let Ok(records) = engine
+        .store()
+        .messages_by_id(conversation_id, &[message_id.to_owned()])
+    else {
+        return false;
+    };
+    let Some(record) = records.get(message_id) else {
+        return false;
+    };
+    let previews = arrival_previews(record);
+    if previews.is_empty() {
+        return false;
+    }
+    let ready_at = Utc::now();
+    if (ready_at - record.created_at).num_seconds() >= 5 {
+        crate::diagnostics::record(format!(
+            "images: slow arrival, sent to notification {} ms, notification to preview request {} ms",
+            (event.received_at - record.created_at).num_milliseconds(),
+            (ready_at - event.received_at).num_milliseconds(),
+        ));
+    }
+    let _ = events.send(BackendEvent::IncomingImages(previews));
+    true
 }
 
 fn arrival_previews(record: &store::MessageRecord) -> Vec<teams_core::ImageRef> {
@@ -1478,6 +1511,7 @@ mod tests {
             conversation_id: conversation.map(str::to_owned),
             message_id: message.map(str::to_owned),
             received_at: Utc::now(),
+            message: None,
         }
     }
 

@@ -1626,3 +1626,115 @@ async fn a_sent_message_is_cached_with_its_link_preview_at_once() {
     assert_eq!(cached.links_json, links_json);
     assert!(teams_core::link_preview(&cached).is_some());
 }
+fn pushed(id: &str, minute: i64, content: &str) -> serde_json::Value {
+    let at = (base() + Duration::minutes(minute)).to_rfc3339();
+    json!({
+        "id": id, "messagetype": "RichText/Html", "content": content,
+        "originalarrivaltime": at, "composetime": at, "imdisplayname": "Ada",
+        "from": "https://x/v1/users/ME/contacts/8:orgid:0a1b2c3d-0000-0000-0000-000000000000",
+    })
+}
+#[tokio::test]
+async fn a_pushed_chat_message_shows_before_any_read() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(3));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    let calls_before = *fake.chat_calls.lock().unwrap();
+    let mut events = engine.subscribe();
+
+    let stored = engine
+        .store_pushed_message(CHAT, &pushed("1700", 40, "<p>neu</p>"))
+        .unwrap();
+
+    assert!(stored);
+    let records = engine
+        .store()
+        .messages_by_id(CHAT, &["1700".to_owned()])
+        .unwrap();
+    assert!(records["1700"].body_html.contains("neu"));
+    assert_eq!(*fake.chat_calls.lock().unwrap(), calls_before);
+    let mut announced = false;
+    while let Ok(event) = events.try_recv() {
+        announced |= matches!(event, CoreEvent::MessagesChanged { ref conversation_id } if conversation_id == CHAT);
+    }
+    assert!(announced);
+}
+#[tokio::test]
+async fn a_pushed_message_does_not_replace_the_stored_one() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    assert!(
+        engine
+            .store_pushed_message(CHAT, &pushed("1700", 40, "<p>first</p>"))
+            .unwrap()
+    );
+
+    assert!(
+        !engine
+            .store_pushed_message(CHAT, &pushed("1700", 40, "<p>second</p>"))
+            .unwrap()
+    );
+    let records = engine
+        .store()
+        .messages_by_id(CHAT, &["1700".to_owned()])
+        .unwrap();
+    assert!(records["1700"].body_html.contains("first"));
+}
+#[tokio::test]
+async fn a_pushed_channel_post_waits_for_the_read() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+
+    assert!(
+        !engine
+            .store_pushed_message(CHANNEL, &pushed("1700", 40, "<p>post</p>"))
+            .unwrap()
+    );
+    assert!(
+        engine
+            .store()
+            .messages_by_id(CHANNEL, &["1700".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+}
+#[tokio::test]
+async fn my_own_pushed_message_waits_for_the_read() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let mut mine = pushed("1700", 40, "<p>sent here</p>");
+    mine["from"] = json!(format!("https://x/v1/users/ME/contacts/8:orgid:{ME}"));
+
+    assert!(!engine.store_pushed_message(CHAT, &mine).unwrap());
+    assert!(
+        engine
+            .store()
+            .messages_by_id(CHAT, &["1700".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+}
+#[tokio::test]
+async fn a_pushed_message_gets_its_links_after_the_read() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let link = r#"<p>see <a href="https://example.com">example</a></p>"#;
+    assert!(
+        engine
+            .store_pushed_message(CHAT, &pushed("1700", 40, link))
+            .unwrap()
+    );
+    *fake.link_pages.lock().unwrap() = vec![chatsvc::MessageLinks {
+        message_id: "1700".into(),
+        links_json: super::cards::PREVIEW_LINKS.into(),
+    }];
+
+    assert!(engine.attach_message_links(CHAT, "1700").await);
+    let records = engine
+        .store()
+        .messages_by_id(CHAT, &["1700".to_owned()])
+        .unwrap();
+    assert_eq!(records["1700"].links_json, super::cards::PREVIEW_LINKS);
+    assert!(!engine.attach_message_links(CHAT, "1700").await);
+}
