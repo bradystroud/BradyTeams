@@ -188,18 +188,20 @@ impl Client {
     }
 
     pub async fn connect(endpoint: McpEndpoint) -> Result<Client, String> {
-        let session = ToolSession::connect(&endpoint).await.map_err(|error| {
-            let reason = if error.contains("error sending request") {
-                "nothing answers there".to_owned()
-            } else {
-                error
-            };
-            format!(
-                "cannot reach BradyTeams at {}: {reason}. Is the app running, with the MCP \
+        let session = ToolSession::connect_as(&endpoint, AGENT_NAME)
+            .await
+            .map_err(|error| {
+                let reason = if error.contains("error sending request") {
+                    "nothing answers there".to_owned()
+                } else {
+                    error
+                };
+                format!(
+                    "cannot reach BradyTeams at {}: {reason}. Is the app running, with the MCP \
                  server on in Settings > MCP?",
-                endpoint.url
-            )
-        })?;
+                    endpoint.url
+                )
+            })?;
         Ok(Client { session, endpoint })
     }
 
@@ -351,7 +353,6 @@ pub async fn run(cli: &Cli, client: &Client, out: &mut dyn FnMut(&str)) -> Resul
             let mut arguments = json!({
                 "conversation_id": id,
                 "text": message_text(text)?,
-                "agent": AGENT_NAME,
             });
             if let Some(reply_to) = reply_to {
                 arguments["reply_to_message_id"] = json!(reply_to);
@@ -379,7 +380,6 @@ pub async fn run(cli: &Cli, client: &Client, out: &mut dyn FnMut(&str)) -> Resul
                         "conversation_id": id,
                         "message_id": message_id,
                         "emoji": emoji::resolve(emoji),
-                        "agent": AGENT_NAME,
                     }),
                 )
                 .await

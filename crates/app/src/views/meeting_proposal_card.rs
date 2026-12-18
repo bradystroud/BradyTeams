@@ -19,14 +19,17 @@ const DESCRIPTION_MAX_HEIGHT: f32 = 180.;
 
 pub fn when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     let (start, end) = (start.with_timezone(&Local), end.with_timezone(&Local));
-    let clock = crate::format::clock_format();
     let day = |time: DateTime<Local>| crate::format::weekday_date_label(time.date_naive());
     let end_text = if end.date_naive() == start.date_naive() {
-        end.format(clock).to_string()
+        crate::format::clock_label(&end)
     } else {
-        format!("{} {}", day(end), end.format(clock))
+        format!("{} {}", day(end), crate::format::clock_label(&end))
     };
-    format!("{} {} - {end_text}", day(start), start.format(clock))
+    format!(
+        "{} {} - {end_text}",
+        day(start),
+        crate::format::clock_label(&start)
+    )
 }
 
 /// The whole text, never an excerpt: Create sends all of it to the invitees.

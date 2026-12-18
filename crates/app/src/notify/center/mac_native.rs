@@ -434,7 +434,10 @@ impl NotificationCenter {
         let session = self.native_session(cx);
         match native_act(action, text, target, thread_id, &session) {
             NativeAct::Open(target) => self.open_native_target(target, cx),
-            NativeAct::MarkRead(target) => self.mark_conversation_read(&target.conversation_id, cx),
+            NativeAct::MarkRead(target) => {
+                let source = self.native_target_state(&target, cx);
+                self.mark_conversation_read(&target.conversation_id, &source, cx)
+            }
             NativeAct::Reply(target, text) => self.reply_to_native_target(target, text, cx),
             NativeAct::Raise => {
                 log::info!("macOS notifications: from another session, only raising the window");
@@ -557,6 +560,25 @@ impl NotificationCenter {
         self.open_conversation(&target.conversation_id, target.message_id, cx);
     }
 
+    /// The loaded org a native notification came from; the window's own state when it names
+    /// no org or an org that is not loaded.
+    fn native_target_state(&self, target: &NativeTarget, cx: &App) -> Entity<AppState> {
+        target
+            .org
+            .as_ref()
+            .and_then(|org| {
+                self.sources.iter().find(|source| {
+                    source
+                        .state
+                        .read(cx)
+                        .orgs
+                        .current()
+                        .is_some_and(|current| current.id == org.id)
+                })
+            })
+            .map_or_else(|| self.app.clone(), |source| source.state.clone())
+    }
+
     fn reply_to_native_target(
         &mut self,
         target: NativeTarget,
@@ -570,7 +592,8 @@ impl NotificationCenter {
             self.app.update(cx, |state: &mut AppState, cx| {
                 state.demo_reply(&conversation_id, &text, cx)
             });
-            self.mark_conversation_read(&conversation_id, cx);
+            let app = self.app.clone();
+            self.mark_conversation_read(&conversation_id, &app, cx);
             return;
         }
         let Some(engine) = engine.filter(|_| !mode.read_only && target.org.is_none()) else {
@@ -596,7 +619,8 @@ impl NotificationCenter {
             let sent = matches!(receiver.await, Ok(Ok(())));
             this.update(cx, |center, cx| {
                 if sent {
-                    center.mark_conversation_read(&target.conversation_id, cx);
+                    let app = center.app.clone();
+                    center.mark_conversation_read(&target.conversation_id, &app, cx);
                     return;
                 }
                 let kept = !target.is_channel

@@ -50,7 +50,9 @@ Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>
 - Scheduled send (`Ctrl+Shift+Enter`), drafts survive a restart
 - Teams keyboard shortcuts, `Ctrl+.` lists them all
 
-**Calls and meetings**
+**Calls and meetings** *(still unstable)*
+
+Expect dropped audio or video, failed joins and crashes. For an important call, keep Teams web or the official app at hand.
 
 - 1:1 and group calls, incoming call toast, missed calls in Activity
 - Join meetings from their chat: lobby, roster, speaking indicator
@@ -102,6 +104,8 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 - Settings > General > Teams session browser picks another one. On macOS 26 and later, Built-in window is the default.
 - A browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
 - `--endpoint` connects to a Chrome you started yourself.
+- On macOS, if clicking Chrome in the Dock opens no window after Rusty Teams starts, quit both apps and run `open --env TEAMS_CHROME_FIRST=1 -a "Rusty Teams"`. For that run, Rusty Teams starts Google Chrome hidden before its own headless Chrome if Chrome is closed. This can restore personal tabs. The two profiles stay separate.
+- On macOS, the Firefox Dock icon can activate the headless Teams session without opening a window. Run `open -n -a Firefox` to open your regular Firefox window, or pick a different Teams session browser under Settings > General.
 
 </details>
 
@@ -226,13 +230,17 @@ sudo apt install clang mold sccache pkg-config libclang-dev libglib2.0-dev libfo
   libwayland-dev libpipewire-0.3-dev
 ```
 
+Building a macOS `.app` requires the Xcode Command Line Tools and [rustup](https://rustup.rs/). The build script uses `rustup` to add the Rust target for the selected Mac architecture.
+
 | Task | Command |
 |---|---|
 | Tests | `cargo test` |
 | Windows `.exe` from WSL or Linux | `scripts/build-windows.sh crates/app teams` |
-| macOS `.app` (Xcode CLT only) | `scripts/build-macos.sh crates/app teams` |
+| macOS `.app` for Apple Silicon | `scripts/build-macos.sh crates/app teams` |
+| macOS `.app` for Intel Macs | `MACOS_TARGET=x86_64-apple-darwin scripts/build-macos.sh crates/app teams` |
 | Linux packages in `dist/release` (deb and rpm need [nfpm](https://nfpm.goreleaser.com)) | `packaging/linux/package.sh` |
 | Against Chrome on a debug port | `cargo run -p app -- --endpoint http://127.0.0.1:9222` |
+| Sign-in Chrome with its debug port, for `scripts/*.mjs` (any program on the computer can then drive the session) | `TEAMS_DEBUG_PORT=1 cargo run -p app` |
 
 </details>
 

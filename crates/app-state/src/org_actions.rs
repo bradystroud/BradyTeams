@@ -1,8 +1,23 @@
-use app_base::orgs::{OPEN_CONVERSATION_FLAG, ORG_FLAG, Org, OrgRequest, Orgs, REFUSED_ORG_FLAG};
+use app_base::orgs::{ORG_FLAG, Org, OrgRequest as FlagRequest, Orgs};
 use gpui_kit::Context;
 use store::account::Account;
 
-use crate::app_state::AppState;
+use crate::app_state::{AppEvent, AppState};
+
+/// What the window does for an org: show it, or leave it after Microsoft refused its sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrgRequest {
+    /// Show `org`, then open `open_conversation` once that org knows it.
+    Show {
+        org: Org,
+        open_conversation: Option<String>,
+    },
+    /// Go back to the home org, stop the refused guest org and say so.
+    Refused(String),
+    /// An org answers a ring: the call another org holds ends first, as an answer ends the
+    /// running call within one org.
+    HangUpElsewhere,
+}
 
 /// Marks the account name of a window opened for one org: `org-<first 8 of the tenant id>`.
 const ORG_WINDOW_MARK: &str = "org-";
@@ -18,12 +33,11 @@ enum RequestStep {
     /// This run has no org list yet; the saved one may not know a new org.
     Wait,
     Unknown(String),
-    InCall(Org),
-    AlreadyShown,
-    Switch(Orgs),
+    /// Switching happens in place, so it neither restarts the app nor ends a call.
+    Show(Org),
 }
 
-fn request_step(orgs: &Orgs, in_call: bool) -> RequestStep {
+fn request_step(orgs: &Orgs) -> RequestStep {
     if orgs.requested.is_none() {
         return RequestStep::Nothing;
     }
@@ -32,12 +46,9 @@ fn request_step(orgs: &Orgs, in_call: bool) -> RequestStep {
     }
     let mut next = orgs.clone();
     match next.take_request() {
-        OrgRequest::None => RequestStep::Nothing,
-        OrgRequest::Unknown(wanted) => RequestStep::Unknown(wanted),
-        OrgRequest::Opened(org) if orgs.is_active(&org) => RequestStep::AlreadyShown,
-        // A switch restarts the app, which would end the call.
-        OrgRequest::Opened(org) if in_call => RequestStep::InCall(org),
-        OrgRequest::Opened(_) => RequestStep::Switch(next),
+        FlagRequest::None => RequestStep::Nothing,
+        FlagRequest::Unknown(wanted) => RequestStep::Unknown(wanted),
+        FlagRequest::Opened(org) => RequestStep::Show(org),
     }
 }
 
@@ -49,13 +60,22 @@ impl AppState {
             .map(|name| window_label(name, &self.orgs.list))
     }
 
-    pub(crate) fn take_org_list(&mut self, list: Vec<Org>, cx: &mut Context<Self>) -> bool {
-        self.orgs.loaded = true;
-        let changed = self.orgs.list != list;
-        if changed {
-            self.orgs.replace_list(list);
+    /// The account's org list, from this state's own sync or shared by the home org.
+    pub fn take_org_list(&mut self, list: Vec<Org>) -> bool {
+        if self.orgs.list == list {
+            return false;
+        }
+        self.orgs.replace_list(list);
+        if self.shown {
             self.save_orgs(&self.orgs);
         }
+        true
+    }
+
+    /// The org list this run's sync fetched: an org that `--org` asked for can open now.
+    pub(crate) fn take_fetched_org_list(&mut self, list: Vec<Org>, cx: &mut Context<Self>) -> bool {
+        self.orgs.loaded = true;
+        let changed = self.take_org_list(list);
         self.settle_org_request(cx);
         changed
     }
@@ -68,29 +88,32 @@ impl AppState {
             return;
         }
         self.orgs.requested = Some(wanted.to_owned());
-        self.save_orgs(&self.orgs);
         self.settle_org_request(cx);
     }
 
     /// Opens the org that `--org` asked for once the list knows it, or says why it does not.
     fn settle_org_request(&mut self, cx: &mut Context<Self>) {
-        let notice = match request_step(&self.orgs, self.call.is_some()) {
+        let notice = match request_step(&self.orgs) {
             RequestStep::Nothing | RequestStep::Wait => return,
-            RequestStep::Switch(next) => {
-                self.org_restart_failure_shown = false;
-                self.restart_on(next, None, cx);
+            RequestStep::Show(org) => {
+                self.orgs.requested = None;
+                if self.shown {
+                    self.save_orgs(&self.orgs);
+                }
+                cx.emit(AppEvent::Org(OrgRequest::Show {
+                    org,
+                    open_conversation: None,
+                }));
                 return;
             }
-            RequestStep::AlreadyShown => None,
-            RequestStep::Unknown(wanted) => Some(("notice.org_unknown", wanted)),
-            RequestStep::InCall(org) => Some(("notice.org_in_call", org.name)),
+            RequestStep::Unknown(wanted) => wanted,
         };
         self.orgs.requested = None;
-        self.save_orgs(&self.orgs);
-        if let Some((key, name)) = notice {
-            let text = app_base::ui_locale::tr(key).replace("%{name}", &name);
-            self.raise_notice(text, None, cx);
+        if self.shown {
+            self.save_orgs(&self.orgs);
         }
+        let text = app_base::ui_locale::tr("notice.org_unknown").replace("%{name}", &notice);
+        self.raise_notice(text, None, cx);
     }
 
     /// Opens `org` in a window of its own: a second instance of this account (ADR 0030) that
@@ -169,6 +192,11 @@ impl AppState {
         }
     }
 
+    /// The org this state holds: its guest org, else the home org.
+    pub fn org(&self) -> Option<&Org> {
+        self.orgs.current()
+    }
+
     /// A guest org has no calendar for the account, like in Teams.
     pub fn calendar_available(&self) -> bool {
         self.orgs.active_guest().is_none() && self.mode.capabilities().calendar()
@@ -183,15 +211,17 @@ impl AppState {
         }
     }
 
-    /// Chats with new messages in `org` since this window opened; zero for the open org.
+    /// Chats with new messages in `org`, for the account menu; zero for this state's own org.
     pub fn org_unread_count(&self, org: &Org) -> usize {
+        if self.orgs.is_active(org) {
+            return 0;
+        }
         self.org_unread.get(&org.id).map_or(0, |chats| chats.len())
     }
 
     /// Teams marks an org that needs the user to sign in again with a warning sign.
     pub fn org_needs_sign_in(&self, org: &Org) -> bool {
-        !self.orgs.is_active(org)
-            && (self.org_sign_in.contains(&org.id) || self.refused_org.as_deref() == Some(&org.id))
+        !self.orgs.is_active(org) && self.org_sign_in.contains(&org.id)
     }
 
     /// Whether any org in the switcher needs the user to sign in again.
@@ -201,26 +231,22 @@ impl AppState {
             .any(|org| self.org_needs_sign_in(org))
     }
 
-    /// Restarts the app on `org`: its own cache opens at once and the backend signs in to its tenant.
-    /// `open_conversation` opens that chat once the org has loaded.
+    /// Switches the window to `org` in place. `open_conversation` opens that chat once the org has loaded.
     pub fn switch_org(
         &mut self,
         org: &Org,
         open_conversation: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if self.orgs.is_active(org) {
+        if self.orgs.is_active(org) && open_conversation.is_none() {
             return;
         }
-        // A switch the user asks for reports its own failure.
-        self.org_restart_failure_shown = false;
-        let mut next = self.orgs.clone();
         // The user's pick wins over an org that `--org` asked for earlier.
-        next.requested = None;
-        next.activate(org);
-        let added =
-            open_conversation.map(|conversation_id| (OPEN_CONVERSATION_FLAG, conversation_id));
-        self.restart_on(next, added, cx);
+        self.orgs.requested = None;
+        cx.emit(AppEvent::Org(OrgRequest::Show {
+            org: org.clone(),
+            open_conversation: open_conversation.map(str::to_owned),
+        }));
     }
 
     /// The banner's way out of a guest org that cannot connect, e.g. a sign-in the user cannot finish.
@@ -228,32 +254,27 @@ impl AppState {
         if self.orgs.active_guest().is_none() {
             return;
         }
-        self.org_restart_failure_shown = false;
-        let mut next = self.orgs.clone();
-        next.requested = None;
-        next.active = None;
-        self.restart_on(next, None, cx);
+        if let Some(home) = self.orgs.list.iter().find(|org| !org.guest).cloned() {
+            self.switch_org(&home, None, cx);
+        }
     }
 
     /// Microsoft refused the open guest org's tokens (e.g. MFA there) and its sign-in did not bring new ones,
     /// or cannot be shown, so the window goes back to the home org and says so.
-    /// A running call is not cut: the backend repeats the event, and the restart waits for the call to end.
+    /// A running call is not cut: the backend repeats the event, and the window leaves once the call ended.
     pub(crate) fn leave_refused_guest_org(&mut self, tenant_id: &str, cx: &mut Context<Self>) {
         if self.call.is_some() {
             return;
         }
-        let mut next = self.orgs.clone();
-        // A request for this org would open it again after the restart.
-        next.requested = None;
-        next.active = None;
-        self.restart_on(next, Some((REFUSED_ORG_FLAG, tenant_id)), cx);
+        cx.emit(AppEvent::Org(OrgRequest::Refused(tenant_id.to_owned())));
     }
 
-    /// Shown after the restart from [`AppState::leave_refused_guest_org`].
-    /// `false` while the org list does not know the org yet.
-    pub(crate) fn announce_refused_org(&mut self, tenant_id: &str, cx: &mut Context<Self>) -> bool {
+    /// Told by the home org once it shows again after [`AppState::leave_refused_guest_org`]; the
+    /// org stays marked until it works again.
+    pub fn announce_refused_org(&mut self, tenant_id: &str, cx: &mut Context<Self>) {
+        self.org_sign_in.insert(tenant_id.to_owned());
         let Some(org) = self.orgs.list.iter().find(|org| org.id == tenant_id) else {
-            return false;
+            return;
         };
         // Only Linux and macOS open the guest org's own sign-in before leaving it.
         let key = if cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -263,52 +284,18 @@ impl AppState {
         };
         let text = app_base::ui_locale::tr(key).replace("%{name}", &org.name);
         self.raise_notice(text, None, cx);
-        true
+        cx.emit(AppEvent::Status);
     }
 
-    fn restart_on(&mut self, next: Orgs, added: Option<(&str, &str)>, cx: &mut Context<Self>) {
-        // Their replies and marks would act in the org this window leaves.
-        #[cfg(target_os = "macos")]
-        app_base::notify::platform::remove_all_delivered("org switch");
-        if !self.save_orgs(&next) {
-            if !self.mode.demo {
-                self.raise_restart_failure(
-                    &app_base::ui_locale::tr_with(
-                        "state.org.not_saved",
-                        &[("file", app_base::orgs::ORGS_FILE)],
-                    ),
-                    cx,
-                );
-            }
-            return;
+    /// Marks this state as the one the window shows, and remembers its org for the next start.
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+        if shown {
+            // Another org may have changed the shared pauses while this one was hidden.
+            self.weekly_pause = crate::notify::pause::WeeklyPause::load(&self.store);
+            self.notifications_paused_until = crate::notify::pause::load(&self.store);
+            self.save_orgs(&self.orgs);
         }
-        match std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args(app_base::start_flags::current_restart_arguments(added))
-                .env(
-                    app_base::updater::RELAUNCH_ENV,
-                    std::process::id().to_string(),
-                )
-                .spawn()
-        }) {
-            Ok(_) => {
-                self.orgs = next;
-                cx.quit()
-            }
-            // The window still shows the old org, so the in-memory state keeps it too.
-            Err(error) => {
-                crate::diagnostics::record(format!("orgs: restart for the switch failed: {error}"));
-                self.raise_restart_failure(&crate::notice::short_error(&error), cx);
-            }
-        }
-    }
-
-    fn raise_restart_failure(&mut self, detail: &str, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.org_restart_failure_shown, true) {
-            return;
-        }
-        let text = app_base::ui_locale::tr("notice.generic_detail").replace("%{detail}", detail);
-        self.raise_notice(text, None, cx);
     }
 
     fn save_orgs(&self, orgs: &Orgs) -> bool {
@@ -407,7 +394,6 @@ mod tests {
 
     use crate::app_state::{AppState, Mode};
     use crate::backend::BackendEvent;
-    use crate::backend::ConnectionState;
 
     const GUEST: &str = "11111111-2222-3333-4444-555555555555";
 
@@ -467,12 +453,8 @@ mod tests {
                     cx,
                 );
                 assert!(!state.any_org_needs_sign_in());
-                // The guest org this start left because its sign-in was refused counts too,
-                // and still does once the notice about it has been shown.
-                state.refused_org = Some(GUEST.into());
-                assert!(state.org_needs_sign_in(&guest));
-                state.apply(BackendEvent::Connection(ConnectionState::Online), cx);
-                assert!(state.refused_org.is_none());
+                // A guest org left because its sign-in was refused counts too.
+                state.announce_refused_org(GUEST, cx);
                 assert!(state.org_needs_sign_in(&guest));
                 // The open org is never marked.
                 state.orgs.active = Some(GUEST.into());
@@ -509,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn an_org_request_waits_for_this_runs_list_and_never_ends_a_call() {
+    fn an_org_request_waits_for_this_runs_list() {
         use super::{RequestStep, request_step};
         use app_base::orgs::{Org, Orgs};
         let org = |id: &str, name: &str, guest| Org {
@@ -526,25 +508,20 @@ mod tests {
             requested: Some("Contoso".into()),
             loaded: false,
         };
-        assert_eq!(request_step(&orgs, false), RequestStep::Wait);
+        assert_eq!(request_step(&orgs), RequestStep::Wait);
         orgs.loaded = true;
-        let RequestStep::Switch(next) = request_step(&orgs, false) else {
-            panic!("expected a switch");
-        };
-        assert_eq!(next.active.as_deref(), Some("bbbb-02"));
-        assert_eq!(next.requested, None);
         assert_eq!(
-            request_step(&orgs, true),
-            RequestStep::InCall(org("bbbb-02", "Contoso", true))
+            request_step(&orgs),
+            RequestStep::Show(org("bbbb-02", "Contoso", true))
         );
         orgs.requested = Some("home".into());
-        assert_eq!(request_step(&orgs, true), RequestStep::AlreadyShown);
-        orgs.requested = Some("Fabrikam".into());
         assert_eq!(
-            request_step(&orgs, false),
-            RequestStep::Unknown("Fabrikam".into())
+            request_step(&orgs),
+            RequestStep::Show(org("aaaa-01", "Home", false))
         );
+        orgs.requested = Some("Fabrikam".into());
+        assert_eq!(request_step(&orgs), RequestStep::Unknown("Fabrikam".into()));
         orgs.requested = None;
-        assert_eq!(request_step(&orgs, false), RequestStep::Nothing);
+        assert_eq!(request_step(&orgs), RequestStep::Nothing);
     }
 }

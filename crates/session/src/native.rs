@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -12,26 +13,14 @@ use crate::request::{ApiResponse, Method, Request};
 use crate::scope::Scope;
 use crate::session::Session;
 use crate::trace::{Phase, TimedConnectLayer, TimedResolver, current};
+use crate::trusted_url;
 
-const TOKEN_BODY: &str = "return token;";
+pub(crate) const TOKEN_BODY: &str = "return token;";
 const CONCURRENCY: usize = 6;
-const MAX_REDIRECTS: usize = 10;
 
 /// The first URL of an anonymous fetch can come from a message, and its answer chooses where
 /// a redirect goes. A redirect is only followed to public HTTPS, never to plain http, this
 /// machine or the local network.
-fn redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if is_public_https(attempt.url()) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    })
-}
-
 fn is_public_https(url: &url::Url) -> bool {
     if url.scheme() != "https" {
         return false;
@@ -82,13 +71,25 @@ struct HeldToken {
     app: App,
     token: String,
     usable_until: Instant,
+    fetched_at: Instant,
+    /// Came from a refresh-token grant, not from the app's own token cache.
+    forced: bool,
 }
 
 /// Sends requests from Rust; the app tab is asked only for an access token, which stays in memory until shortly before it expires.
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
     tokens: Mutex<HashMap<TokenKey, HeldToken>>,
+    /// One lookup per scope at a time: callers that miss together share its answer.
+    lookups: Mutex<HashMap<TokenKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// When a scope's last lookup failed, and whether it was forced: callers that queued behind
+    /// it share the failure instead of each running a full lookup in turn.
+    failed: Mutex<HashMap<TokenKey, (Instant, bool)>>,
     max_bytes: u64,
+    timeout: Duration,
+    /// Whether a redirect may go to this URL: [`is_public_https`], except in tests that redirect
+    /// between servers on this machine.
+    redirect_allowed: fn(&url::Url) -> bool,
 }
 
 impl NativeHttp {
@@ -96,15 +97,21 @@ impl NativeHttp {
         ensure_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(redirects())
             .dns_resolver(std::sync::Arc::new(TimedResolver))
             .connector_layer(TimedConnectLayer)
+            // Redirects are followed in `exchange`, which keeps the method and body of a
+            // redirected POST. Reqwest's default turns a redirected POST into a GET.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
         Some(NativeHttp {
             client,
             tokens: Mutex::new(HashMap::new()),
+            lookups: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
             max_bytes,
+            timeout,
+            redirect_allowed: is_public_https,
         })
     }
 
@@ -115,10 +122,118 @@ impl NativeHttp {
             .remove(&TokenKey::of(scope));
     }
 
-    fn held(&self, scope: &Scope) -> Option<(App, String)> {
+    /// The held token, if still usable. With `fresh_since`, only one a forced lookup got after
+    /// that moment: a 401 asks for a new token, and the app cache may still hold the old one.
+    fn held(&self, scope: &Scope, fresh_since: Option<Instant>) -> Option<(App, String)> {
         let tokens = self.tokens.lock().expect("token lock");
         let held = tokens.get(&TokenKey::of(scope))?;
-        (Instant::now() < held.usable_until).then(|| (held.app, held.token.clone()))
+        let fresh = fresh_since.is_none_or(|since| held.forced && held.fetched_at >= since);
+        (fresh && Instant::now() < held.usable_until).then(|| (held.app, held.token.clone()))
+    }
+
+    fn keep(&self, scope: &Scope, app: App, token: &str, margin: Duration, forced: bool) {
+        let Some(usable_until) = usable_until(token, margin) else {
+            return;
+        };
+        self.tokens.lock().expect("token lock").insert(
+            TokenKey::of(scope),
+            HeldToken {
+                app,
+                token: token.to_owned(),
+                usable_until,
+                fetched_at: Instant::now(),
+                forced,
+            },
+        );
+    }
+
+    /// The held token, or one `lookup` for all callers of the same scope that miss together.
+    /// Callers that queued behind a failed lookup get `shared_failure` instead of running another.
+    async fn single_flight<E, F, Fut>(
+        &self,
+        scope: &Scope,
+        force_refresh: bool,
+        margin: Duration,
+        lookup: F,
+        shared_failure: impl FnOnce() -> E,
+    ) -> Result<(App, String), E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(App, String), E>>,
+    {
+        let asked = Instant::now();
+        if !force_refresh && let Some(held) = self.held(scope, None) {
+            trace_token("token cached");
+            return Ok(held);
+        }
+        let gate = self
+            .lookups
+            .lock()
+            .expect("lookup lock")
+            .entry(TokenKey::of(scope))
+            .or_default()
+            .clone();
+        let _turn = gate.lock().await;
+        // The caller ahead of us may have fetched it while we waited.
+        if let Some(held) = self.held(scope, force_refresh.then_some(asked)) {
+            trace_token("token cached");
+            return Ok(held);
+        }
+        let failed_while_queued = self
+            .failed
+            .lock()
+            .expect("failure lock")
+            .get(&TokenKey::of(scope))
+            .is_some_and(|&(at, forced)| at >= asked && (forced || !force_refresh));
+        if failed_while_queued {
+            trace_token("token lookup ahead failed");
+            return Err(shared_failure());
+        }
+        match lookup().await {
+            Ok((app, token)) => {
+                self.failed
+                    .lock()
+                    .expect("failure lock")
+                    .remove(&TokenKey::of(scope));
+                self.keep(scope, app, &token, margin, force_refresh);
+                Ok((app, token))
+            }
+            Err(error) => {
+                self.failed
+                    .lock()
+                    .expect("failure lock")
+                    .insert(TokenKey::of(scope), (Instant::now(), force_refresh));
+                Err(error)
+            }
+        }
+    }
+
+    /// An access token for `scope` from `app`'s tab, held like the ones for native requests.
+    pub(crate) async fn token_in(
+        &self,
+        session: &Session,
+        app: App,
+        scope: &Scope,
+        force_refresh: bool,
+    ) -> crate::error::Result<String> {
+        let margin = session.config.refresh_margin;
+        let lookup = move || async move {
+            let value = session
+                .run_with_token(app, scope, TOKEN_BODY, &json!({}), force_refresh)
+                .await?;
+            match value {
+                Value::String(token) => Ok((app, token)),
+                _ => Err(crate::error::Error::Cdp("token lookup gave no text".into())),
+            }
+        };
+        let shared_failure = || crate::error::Error::NoFreshToken {
+            scope: scope.to_string(),
+            detail: " (the lookup just before failed)".into(),
+        };
+        let (_, token) = self
+            .single_flight(scope, force_refresh, margin, lookup, shared_failure)
+            .await?;
+        Ok(token)
     }
 
     /// `None` hands the batch to the page path, which waits for sign-in, reloads and explains failures.
@@ -160,57 +275,49 @@ impl NativeHttp {
         scope: &Scope,
         force_refresh: bool,
     ) -> Option<(App, String)> {
-        let trace = current();
-        if !force_refresh && let Some(held) = self.held(scope) {
-            if let Some(trace) = &trace {
-                trace.token("token cached".into());
-            }
-            return Some(held);
-        }
-        let started = tokio::time::Instant::now();
-        for app in App::ALL {
-            let Ok(Value::String(token)) = session
-                .run_with_token(app, scope, TOKEN_BODY, &json!({}), force_refresh)
-                .await
-            else {
-                continue;
-            };
-            let Some(usable_until) = usable_until(&token, session.config.refresh_margin) else {
-                break;
-            };
-            self.tokens.lock().expect("token lock").insert(
-                TokenKey::of(scope),
-                HeldToken {
-                    app,
-                    token: token.clone(),
-                    usable_until,
-                },
-            );
-            if let Some(trace) = &trace {
+        let margin = session.config.refresh_margin;
+        let lookup = move || async move {
+            let started = tokio::time::Instant::now();
+            for app in App::ALL {
+                let Ok(Value::String(token)) = session
+                    .run_with_token(app, scope, TOKEN_BODY, &json!({}), force_refresh)
+                    .await
+                else {
+                    continue;
+                };
                 let how = if force_refresh {
                     "token refreshed (forced) in"
                 } else {
                     "token from page in"
                 };
-                trace.token(format!("{how} {} ms", started.elapsed().as_millis()));
+                trace_token(&format!("{how} {} ms", started.elapsed().as_millis()));
+                return Ok((app, token));
             }
-            return Some((app, token));
-        }
-        if let Some(trace) = &trace {
-            trace.token(format!(
+            trace_token(&format!(
                 "no native token after {} ms",
                 started.elapsed().as_millis()
             ));
-        }
-        None
+            Err(())
+        };
+        // A token without a readable expiry is a lookup that worked, so it is not shared as a
+        // failure, but it is not held either, and the page path sends the requests instead.
+        self.single_flight(scope, force_refresh, margin, lookup, || ())
+            .await
+            .ok()
+            .filter(|(_, token)| usable_until(token, margin).is_some())
     }
 
     async fn execute(&self, request: &Request, credential: Option<&(App, String)>) -> ApiResponse {
-        match self.exchange(request, credential).await {
-            Ok(response) => response,
-            Err(error) => ApiResponse {
+        match tokio::time::timeout(self.timeout, self.exchange(request, credential)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => ApiResponse {
                 status: 0,
                 body: Value::String(error.without_url().to_string()),
+                retry_after: None,
+            },
+            Err(_) => ApiResponse {
+                status: 0,
+                body: Value::String("operation timed out".to_owned()),
                 retry_after: None,
             },
         }
@@ -221,29 +328,58 @@ impl NativeHttp {
         request: &Request,
         credential: Option<&(App, String)>,
     ) -> reqwest::Result<ApiResponse> {
-        let mut builder = self.client.request(method(request.method), &request.url);
-        let mut has_content_type = false;
-        for (name, value) in &request.headers {
-            has_content_type |= name.eq_ignore_ascii_case("content-type");
-            builder = builder.header(name, value);
-        }
-        if let Some((app, token)) = credential.filter(|_| !request.anonymous) {
-            builder = builder
-                .bearer_auth(token)
-                .header("Origin", app.origins()[0]);
-        }
-        if let Some(encoded) = &request.body_base64 {
-            builder = builder.body(STANDARD.decode(encoded).unwrap_or_default());
-        } else if let Some(body) = &request.body {
-            if !has_content_type {
-                builder = builder.header("Content-Type", "application/json");
+        let mut url = request.url.clone();
+        let mut verb = request.method;
+        let mut body = request.body.clone();
+        let mut body_base64 = request.body_base64.clone();
+        let mut credential = credential;
+        let mut redirects = 0;
+        let mut strip_credentials = false;
+        let mut strip_body_headers = false;
+        let mut response = loop {
+            let response = self
+                .send_once(
+                    request,
+                    SendOnce {
+                        url: &url,
+                        verb,
+                        body: body.as_ref(),
+                        body_base64: body_base64.as_deref(),
+                        credential,
+                        strip_credentials,
+                        strip_body_headers,
+                    },
+                )
+                .await?;
+            let status = response.status().as_u16();
+            if is_redirect(status)
+                && redirects < MAX_REDIRECTS
+                && let Some(next) = redirect_url(&url, &response, self.redirect_allowed)
+            {
+                let trusted = redirect_carries_credentials(&url, &next);
+                // Keep payload-bearing methods on the same origin or in the chatsvc host family.
+                let safe = verb == Method::Get || status == 303;
+                if !trusted && !safe {
+                    break response;
+                }
+                redirects += 1;
+                if status == 303 {
+                    verb = Method::Get;
+                    body = None;
+                    body_base64 = None;
+                    strip_body_headers = true;
+                }
+                // The bearer credential and request credential headers follow one rule:
+                // keep both on the same origin or in the chatsvc host family, drop both elsewhere.
+                if !redirect_carries_credentials(&url, &next) {
+                    strip_credentials = true;
+                    credential = None;
+                }
+                url = next;
+                continue;
             }
-            builder = builder.body(body.to_string());
-        } else if request.method != Method::Get {
-            // Some Teams fronts answer a bodyless DELETE or POST with 411 Length Required.
-            builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
-        }
-        let mut response = builder.send().await?;
+            break response;
+        };
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -286,7 +422,7 @@ impl NativeHttp {
         } else {
             serde_json::from_str(&text).unwrap_or(Value::String(text))
         };
-        if let Some(location) = location {
+        if let Some(location) = location.filter(|_| !is_redirect(status)) {
             match &mut body {
                 Value::Null => body = json!({ "location": location }),
                 Value::Object(map) if !map.contains_key("location") => {
@@ -300,6 +436,124 @@ impl NativeHttp {
             body,
             retry_after,
         })
+    }
+
+    async fn send_once(
+        &self,
+        request: &Request,
+        send: SendOnce<'_>,
+    ) -> reqwest::Result<reqwest::Response> {
+        let mut builder = self.client.request(reqwest_method(send.verb), send.url);
+        let mut has_content_type = false;
+        for (name, value) in &request.headers {
+            let lower = name.to_ascii_lowercase();
+            if send.strip_credentials
+                && matches!(
+                    lower.as_str(),
+                    "authorization" | "cookie" | "proxy-authorization"
+                )
+            {
+                continue;
+            }
+            if send.strip_body_headers
+                && (lower.starts_with("content-") || lower == "transfer-encoding")
+            {
+                continue;
+            }
+            has_content_type |= lower == "content-type";
+            builder = builder.header(name, value);
+        }
+        if let Some((app, token)) = send.credential.filter(|_| !request.anonymous) {
+            builder = builder
+                .bearer_auth(token)
+                .header("Origin", app.origins()[0]);
+        }
+        if let Some(encoded) = send.body_base64 {
+            builder = builder.body(STANDARD.decode(encoded).unwrap_or_default());
+        } else if let Some(body) = send.body {
+            if !has_content_type {
+                builder = builder.header("Content-Type", "application/json");
+            }
+            builder = builder.body(body.to_string());
+        } else if send.verb != Method::Get {
+            // Some Teams fronts answer a bodyless DELETE or POST with 411 Length Required.
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
+        }
+        builder.send().await
+    }
+}
+
+struct SendOnce<'a> {
+    url: &'a str,
+    verb: Method,
+    body: Option<&'a Value>,
+    body_base64: Option<&'a str>,
+    credential: Option<&'a (App, String)>,
+    strip_credentials: bool,
+    strip_body_headers: bool,
+}
+
+const MAX_REDIRECTS: usize = 10;
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The next URL for a redirect, refusing schemes other than HTTP(S), HTTPS downgrades, user info
+/// and any target `allowed` refuses.
+fn redirect_url(
+    current: &str,
+    response: &reqwest::Response,
+    allowed: fn(&url::Url) -> bool,
+) -> Option<String> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    if location.trim().is_empty() {
+        return None;
+    }
+    let base = url::Url::parse(current).ok()?;
+    let next = base.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return None;
+    }
+    if base.scheme() == "https" && next.scheme() != "https" {
+        return None;
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return None;
+    }
+    if !allowed(&next) {
+        return None;
+    }
+    Some(next.to_string())
+}
+
+fn redirect_carries_credentials(current: &str, next: &str) -> bool {
+    same_origin(current, next) || trusted_url::redirect_may_carry_credentials(next)
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let origin = |raw: &str| {
+        url::Url::parse(raw).ok().map(|url| {
+            (
+                url.scheme().to_owned(),
+                url.host_str().map(str::to_ascii_lowercase),
+                url.port_or_known_default(),
+            )
+        })
+    };
+    match (origin(left), origin(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn trace_token(line: &str) {
+    if let Some(trace) = current() {
+        trace.token(line.to_owned());
     }
 }
 
@@ -333,7 +587,7 @@ fn needs_page_cookies(url: &str) -> bool {
     })
 }
 
-fn method(method: Method) -> reqwest::Method {
+fn reqwest_method(method: Method) -> reqwest::Method {
     match method {
         Method::Get => reqwest::Method::GET,
         Method::Post => reqwest::Method::POST,
@@ -362,6 +616,32 @@ fn usable_until(token: &str, margin: Duration) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_token_without_a_readable_expiry_is_not_held_or_shared_as_a_failure() {
+        use crate::session::SessionConfig;
+        use crate::test_tab::ScriptedTab;
+        let tab = ScriptedTab::answering(vec![json!("not-a-jwt"), json!("not-a-jwt")]);
+        let config = SessionConfig {
+            native_http: true,
+            ..SessionConfig::default()
+        };
+        let session = Session::with_transport(tab.clone(), config).await.unwrap();
+        let native = NativeHttp::new(Duration::from_secs(5), 1).unwrap();
+        let scope = Scope::graph("User.Read");
+        assert_eq!(
+            native.token(&session, &scope, false).await,
+            None,
+            "the page path sends it"
+        );
+        assert!(native.held(&scope, None).is_none());
+        assert!(
+            native.failed.lock().unwrap().is_empty(),
+            "not a failure to share"
+        );
+        assert_eq!(native.token(&session, &scope, false).await, None);
+        assert_eq!(tab.expressions().len(), 2, "each caller looks it up");
+    }
 
     fn token_expiring_at(exp: u64) -> String {
         format!(
@@ -436,6 +716,20 @@ mod tests {
         assert_eq!(answer.status, 302);
     }
 
+    #[tokio::test]
+    async fn a_redirect_to_a_private_https_address_is_not_followed() {
+        for target in ["https://127.0.0.1/", "https://192.168.1.1/"] {
+            let (url, _server) = answer_once(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+            let request = Request::anonymous_binary_get(&url, Vec::new());
+            let answer = http.exchange(&request, None).await.unwrap();
+            assert_eq!(answer.status, 302, "{target}");
+        }
+    }
+
     #[test]
     fn redirects_only_go_to_public_https() {
         let public = |url: &str| is_public_https(&url::Url::parse(url).unwrap());
@@ -469,6 +763,228 @@ mod tests {
         let request = Request::anonymous_binary_get(&url, Vec::new());
         let answer = http.exchange(&request, None).await.unwrap();
         assert_eq!(answer.status, 413);
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            let Some(head_end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= head_end + 4 + length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_redirected_post_keeps_its_method_body_and_token() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/api/chatsvc/emea/v1/users/ME/conversations/19%3Aa/messages");
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let first_request = read_request(&mut first).await;
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {base}/api/chatsvc/amer/v1/users/ME/conversations/19%3Aa/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            first.write_all(redirect.as_bytes()).await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let second_request = read_request(&mut second).await;
+            let body = r#"{"OriginalArrivalTime":1727203440000}"#;
+            let reply = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            second.write_all(reply.as_bytes()).await.unwrap();
+            (first_request, second_request)
+        });
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        // Both servers run on this machine.
+        http.redirect_allowed = |_| true;
+        let request = Request::with_body(Method::Post, &url, json!({"content": "<p>hi</p>"}));
+        let credential = (App::Teams, "secret-token".to_owned());
+        let answer = http.exchange(&request, Some(&credential)).await.unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.body["OriginalArrivalTime"], json!(1727203440000u64));
+        let (first_request, second_request) = server.await.unwrap();
+        assert!(
+            first_request
+                .to_ascii_lowercase()
+                .starts_with("post /api/chatsvc/emea/")
+        );
+        let second_lower = second_request.to_ascii_lowercase();
+        assert!(
+            second_lower.starts_with("post /api/chatsvc/amer/"),
+            "{second_request}"
+        );
+        assert!(
+            second_lower.contains("authorization: bearer secret-token"),
+            "{second_request}"
+        );
+        assert!(second_request.contains(r#"{"content":"<p>hi</p>"}"#));
+    }
+
+    #[tokio::test]
+    async fn a_see_other_redirect_turns_into_a_get_without_a_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/chatsvc/emea/v1/messages",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut first).await;
+            first
+                .write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let second_request = read_request(&mut second).await;
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            second_request
+        });
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        // Both servers run on this machine.
+        http.redirect_allowed = |_| true;
+        let mut request = Request::with_body(Method::Post, &url, json!({"content": "secret"}));
+        request
+            .headers
+            .push(("Content-Range".into(), "bytes 0-1/2".into()));
+        let answer = http
+            .exchange(&request, Some(&(App::Teams, "token".to_owned())))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        let second_request = server.await.unwrap();
+        let second_lower = second_request.to_ascii_lowercase();
+        assert!(second_lower.starts_with("get /result "), "{second_request}");
+        assert!(!second_request.contains("secret"));
+        assert!(!second_lower.contains("content-type"), "{second_request}");
+        assert!(!second_lower.contains("content-range"), "{second_request}");
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_origin_redirect_continues_without_credentials() {
+        use tokio::io::AsyncWriteExt;
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_base = format!("http://{}", first.local_addr().unwrap());
+        let second_base = format!("http://{}", second.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut first_socket, _) = first.accept().await.unwrap();
+            let first_request = read_request(&mut first_socket).await;
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {second_base}/cdn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            first_socket.write_all(redirect.as_bytes()).await.unwrap();
+            let (mut second_socket, _) = second.accept().await.unwrap();
+            let second_request = read_request(&mut second_socket).await;
+            second_socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            (first_request, second_request)
+        });
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        // Both servers run on this machine.
+        http.redirect_allowed = |_| true;
+        let mut request = Request::get(format!("{first_base}/api/file"));
+        request
+            .headers
+            .push(("Cookie".into(), "session=secret".into()));
+        request
+            .headers
+            .push(("Authorization".into(), "Bearer header-token".into()));
+        let answer = http
+            .exchange(&request, Some(&(App::Teams, "secret-token".to_owned())))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        let (first_request, second_request) = server.await.unwrap();
+        let first_lower = first_request.to_ascii_lowercase();
+        assert!(first_lower.contains("authorization: bearer secret-token"));
+        assert!(first_lower.contains("cookie: session=secret"));
+        let second_lower = second_request.to_ascii_lowercase();
+        assert!(second_lower.starts_with("get /cdn "));
+        assert!(!second_lower.contains("authorization"), "{second_request}");
+        assert!(!second_lower.contains("cookie"), "{second_request}");
+    }
+
+    #[tokio::test]
+    async fn a_payload_redirect_to_an_untrusted_origin_is_not_followed() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        // Both servers run on this machine.
+        http.redirect_allowed = |_| true;
+        let request = Request::with_body(Method::Post, &url, json!({"content": "secret"}));
+        let answer = http
+            .exchange(&request, Some(&(App::Teams, "token".to_owned())))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 307);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn only_the_same_origin_or_a_trusted_redirect_keeps_credentials() {
+        assert!(same_origin(
+            "https://teams.cloud.microsoft/api/chatsvc/emea/v1/x",
+            "https://teams.cloud.microsoft/api/chatsvc/amer/v1/x"
+        ));
+        assert!(!same_origin(
+            "https://teams.cloud.microsoft/api/x",
+            "http://teams.cloud.microsoft/api/x"
+        ));
+        assert!(!same_origin(
+            "https://teams.cloud.microsoft/api/x",
+            "https://evil.example/api/x"
+        ));
+        assert!(redirect_carries_credentials(
+            "https://teams.cloud.microsoft/api/chatsvc/emea/v1/x",
+            "https://emea.ng.msg.teams.microsoft.com/v1/x"
+        ));
+        assert!(!redirect_carries_credentials(
+            "https://teams.cloud.microsoft/api/chatsvc/emea/v1/x",
+            "https://contoso.sharepoint.com/api/x"
+        ));
+        assert!(!redirect_carries_credentials(
+            "https://teams.cloud.microsoft/api/x",
+            "https://evil.example/api/x"
+        ));
     }
 
     #[test]

@@ -27,6 +27,12 @@ impl DriveEntry {
         self.child_count.is_some()
     }
 
+    fn fill_missing_drive_id(&mut self, drive_id: &str) {
+        if self.drive_id.is_empty() {
+            self.drive_id.push_str(drive_id);
+        }
+    }
+
     pub fn folder(&self) -> DriveFolder {
         DriveFolder {
             drive_id: self.drive_id.clone(),
@@ -157,11 +163,16 @@ impl Graph {
     }
 
     pub async fn list_children(&self, folder: &DriveFolder) -> Result<Vec<DriveEntry>> {
-        self.get_all(
-            &urls::folder_children(&folder.drive_id, &folder.item_id),
-            Scope::graph(FILES_SCOPE),
-        )
-        .await
+        let mut entries: Vec<DriveEntry> = self
+            .get_all(
+                &urls::folder_children(&folder.drive_id, &folder.item_id),
+                Scope::graph(FILES_SCOPE),
+            )
+            .await?;
+        for entry in &mut entries {
+            entry.fill_missing_drive_id(&folder.drive_id);
+        }
+        Ok(entries)
     }
 
     /// Moves a file or folder within its drive. Graph refuses with 409 when the target
@@ -193,9 +204,7 @@ impl Graph {
             )
             .await?;
         let mut entry: DriveEntry = serde_json::from_value(answer.body)?;
-        if entry.drive_id.is_empty() {
-            entry.drive_id.clone_from(&parent.drive_id);
-        }
+        entry.fill_missing_drive_id(&parent.drive_id);
         Ok(entry)
     }
 }
@@ -321,6 +330,19 @@ mod tests {
             "https://t.sharepoint.com/sites/x/Docs"
         );
         assert_eq!(library_web_url("https://host", None), "https://host");
+    }
+
+    #[test]
+    fn listing_fills_missing_drive_ids_and_keeps_explicit_ones() {
+        let mut entries = page(json!({"value": [
+            {"id": "subfolder", "name": "Subfolder", "folder": {}},
+            {"id": "other", "name": "Other", "folder": {}, "parentReference": {"driveId": "other-drive"}}
+        ]})).items;
+        for entry in &mut entries {
+            entry.fill_missing_drive_id("parent-drive");
+        }
+        assert_eq!(entries[0].folder().drive_id, "parent-drive");
+        assert_eq!(entries[1].folder().drive_id, "other-drive");
     }
 
     #[test]

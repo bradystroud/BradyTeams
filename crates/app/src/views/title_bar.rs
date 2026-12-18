@@ -13,11 +13,11 @@ use crate::i18n::tr;
 use crate::theme;
 use crate::updater::UpdateStatus;
 
-pub const TITLE_BAR_HEIGHT: f32 = 40.;
-const SEARCH_WIDTH: f32 = 380.;
+pub const TITLE_BAR_HEIGHT: f32 = 48.;
+const SEARCH_WIDTH: f32 = 470.;
 const SEARCH_MIN_WIDTH: f32 = 240.;
 const SEARCH_MIN_VISIBLE_WIDTH: f32 = 36.;
-const SEARCH_HEIGHT: f32 = 28.;
+const SEARCH_HEIGHT: f32 = 32.;
 const SEARCH_GAP: f32 = 8.;
 const SHORTCUT_MIN_WIDTH: f32 = 200.;
 const SHORTCUT_HINT: &str = "Ctrl K";
@@ -187,6 +187,7 @@ struct Reserved {
 
 #[derive(IntoElement)]
 struct TitleBarRow {
+    menu: Option<AnyElement>,
     app_icon: AppIcon,
     account: Option<SharedString>,
     mode_label: Option<String>,
@@ -198,7 +199,9 @@ struct TitleBarRow {
 /// `on_close` runs for the close button the app draws itself on Linux with client-side
 /// decorations. Every other close (the window manager's button, and on Windows the drawn button,
 /// which is a native caption control) goes through `on_window_should_close`.
+/// `menu` leads the row, left of the app icon: the button that opens the folded rail.
 pub fn render_title_bar(
+    menu: Option<AnyElement>,
     app_icon: AppIcon,
     account: Option<SharedString>,
     mode_label: Option<String>,
@@ -207,6 +210,7 @@ pub fn render_title_bar(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     TitleBarRow {
+        menu,
         app_icon,
         account,
         mode_label,
@@ -281,25 +285,31 @@ impl RenderOnce for TitleBarRow {
                 window_width - reserved.trailing_from_right,
             )
         });
+        // The menu button only shows in a narrow window, where the search needs the name's room.
+        let show_name = self.menu.is_none();
         let leading = h_flex()
             .debug_selector(|| "shell/title-bar/leading".into())
             .flex_none()
             .h_full()
             .gap(px(12.))
             .items_center()
+            .children(self.menu.map(outside_caption))
             .child(
                 img(app_icon_image(self.app_icon))
                     .size(px(APP_ICON_SIZE))
                     .flex_none(),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(app_base::APP_NAME),
-            )
-            .children(scheme_logo())
+            .when(show_name, |leading| {
+                leading
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(app_base::APP_NAME),
+                    )
+                    .children(scheme_logo())
+            })
             .children(self.account.map(account_pill))
             .children(self.mode_label.map(mode_pill));
         let trailing = h_flex()
@@ -398,6 +408,7 @@ mod tests {
                     .size_full(),
                 )
                 .child(render_title_bar(
+                    None,
                     AppIcon::ALL[0],
                     Some("work".into()),
                     Some(tr("title_bar.demo")),

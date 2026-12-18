@@ -71,6 +71,8 @@ pub(crate) fn callback_base(trouter_uri: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub ringable: bool,
+    /// The app sends an explicit background choice, even when effects are off.
+    pub wait_for_background: bool,
     pub routing: TenantRouting,
     pub relay_host: String,
     pub trace: bool,
@@ -106,6 +108,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             ringable: true,
+            wait_for_background: false,
             routing: TenantRouting::default(),
             relay_host: DEFAULT_RELAY_HOST.to_owned(),
             trace: std::env::var_os(TRACE_ENV).is_some(),
@@ -200,6 +203,16 @@ impl Inner {
             }
         };
         format!("{label} in {} ms", started.elapsed().as_millis())
+    }
+
+    /// Asks the callback socket for proof without waiting for it. A socket that died with the
+    /// route of a running call then reconnects in seconds, in time for the ICE restart answer,
+    /// instead of at its next silence check.
+    pub(crate) fn probe_callback_socket(&self) {
+        let liveness = self.liveness.clone();
+        tokio::spawn(async move {
+            liveness.confirm(CALLBACK_SOCKET_WAIT).await;
+        });
     }
 
     pub(crate) fn register_route(

@@ -9,11 +9,12 @@ use crate::events::{TabChannel, TabCommand};
 use crate::transport::{BoxFuture, Diagnosis, OpenedTab, Transport};
 
 /// A Teams tab that answers each `Runtime.evaluate` with the next scripted answer.
-/// Without an answer left the evaluation stays pending, like a stuck page.
+/// Without an answer left the evaluation stays pending, like a stuck page, until one is pushed.
 #[derive(Default)]
 pub(crate) struct ScriptedTab {
     answers: Arc<Mutex<VecDeque<Answer>>>,
     expressions: Arc<Mutex<Vec<String>>>,
+    pushed: Arc<tokio::sync::Notify>,
 }
 
 enum Answer {
@@ -22,11 +23,21 @@ enum Answer {
     NoAppTab,
 }
 
+impl Answer {
+    fn respond(self, command: TabCommand) {
+        match self {
+            Answer::Value(value) => command.respond(Ok(json!({"result": {"value": value}}))),
+            Answer::NoAppTab => command.respond(Err(Error::NoAppTab)),
+        }
+    }
+}
+
 impl ScriptedTab {
     pub(crate) fn answering(answers: Vec<Value>) -> Arc<Self> {
         Arc::new(ScriptedTab {
             answers: Arc::new(Mutex::new(answers.into_iter().map(Answer::Value).collect())),
             expressions: Arc::default(),
+            pushed: Arc::default(),
         })
     }
 
@@ -35,10 +46,12 @@ impl ScriptedTab {
             .lock()
             .unwrap()
             .push_back(Answer::Value(answer));
+        self.pushed.notify_one();
     }
 
     pub(crate) fn push_no_app_tab(&self) {
         self.answers.lock().unwrap().push_back(Answer::NoAppTab);
+        self.pushed.notify_one();
     }
 
     pub(crate) fn expressions(&self) -> Vec<String> {
@@ -68,9 +81,24 @@ impl Transport for ScriptedTab {
             } = TabChannel::new(false);
             let answers = self.answers.clone();
             let expressions = self.expressions.clone();
+            let pushed = self.pushed.clone();
             tokio::spawn(async move {
-                let mut stuck: Vec<TabCommand> = Vec::new();
-                while let Some(command) = commands.recv().await {
+                let mut stuck: VecDeque<TabCommand> = VecDeque::new();
+                loop {
+                    let command = tokio::select! {
+                        command = commands.recv() => command,
+                        _ = pushed.notified() => {
+                            // A pushed answer goes to the oldest evaluation still waiting.
+                            while !stuck.is_empty() {
+                                let Some(answer) = answers.lock().unwrap().pop_front() else {
+                                    break;
+                                };
+                                answer.respond(stuck.pop_front().expect("checked above"));
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(command) = command else { break };
                     if command.method != "Runtime.evaluate" {
                         command.respond(Ok(json!({})));
                         continue;
@@ -83,11 +111,8 @@ impl Transport for ScriptedTab {
                     );
                     let next = answers.lock().unwrap().pop_front();
                     match next {
-                        Some(Answer::Value(value)) => {
-                            command.respond(Ok(json!({"result": {"value": value}})))
-                        }
-                        Some(Answer::NoAppTab) => command.respond(Err(Error::NoAppTab)),
-                        None => stuck.push(command),
+                        Some(answer) => answer.respond(command),
+                        None => stuck.push_back(command),
                     }
                 }
             });

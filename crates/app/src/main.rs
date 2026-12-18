@@ -12,6 +12,7 @@ pub mod agents;
 mod app_menu;
 pub mod call;
 mod fork_features;
+mod http_identity;
 mod i18n;
 mod inline_video;
 #[cfg(test)]
@@ -23,6 +24,7 @@ mod linux_install;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux_park;
 mod linux_update;
+mod loaded_orgs;
 #[cfg(any(target_os = "macos", test))]
 mod mac_terminate;
 #[cfg(target_os = "macos")]
@@ -58,11 +60,10 @@ use crate::call::remote_command::{
 };
 use account_session::AccountSession;
 pub use app_base::updater;
-use views::shell::{AppShell, OpenTarget, Startup, bind_keys};
+use views::shell::{OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
 const VERSION_MARKER: &str = concat!("teams-build:", env!("TEAMS_BUILD_VERSION"));
-const HTTP_USER_AGENT: &str = "teams-linux";
 const WINDOW_WIDTH: f32 = 1240.;
 const WINDOW_HEIGHT: f32 = 820.;
 const WINDOW_MIN_WIDTH: f32 = 640.;
@@ -90,7 +91,6 @@ struct Arguments {
     demo_sync: Option<Duration>,
     remote_command: Option<RemoteCommand>,
     call_automation: bool,
-    refused_org: Option<String>,
     /// Tenant id or name of the org to open, saved as this account's open org.
     org: Option<String>,
     /// `--scheme <id>`: a color scheme for this run only, e.g. `native`.
@@ -156,7 +156,9 @@ fn parse_arguments(input: impl IntoIterator<Item = String>) -> Result<Arguments,
             app_base::orgs::OPEN_CONVERSATION_FLAG => {
                 arguments.open_target = input.next().map(OpenTarget::Conversation)
             }
-            app_base::orgs::REFUSED_ORG_FLAG => arguments.refused_org = input.next(),
+            app_base::orgs::REFUSED_ORG_FLAG => {
+                input.next();
+            }
             app_base::orgs::ORG_FLAG => {
                 arguments.org = input.next().filter(|org| !org.trim().is_empty())
             }
@@ -218,10 +220,17 @@ fn main_window_options(store: &Store, cx: &App) -> WindowOptions {
 
 fn main() {
     video_player::prepare_locale();
-    // Hidden mode of the Markdown preview: render one diagram and exit, before any app setup.
+    // Hidden helper modes that run and exit before any app setup or threads start.
     let mut raw = std::env::args().skip(1);
-    if raw.next().as_deref() == Some(mermaid::RENDER_FLAG) {
-        mermaid::run_child(raw.next().as_deref() == Some(mermaid::DARK_ARGUMENT));
+    match raw.next().as_deref() {
+        Some(mermaid::RENDER_FLAG) => {
+            mermaid::run_child(raw.next().as_deref() == Some(mermaid::DARK_ARGUMENT));
+        }
+        #[cfg(target_os = "linux")]
+        Some(calling::vaapi_probe::PROBE_FLAG) => {
+            calling::vaapi_probe::run_child(raw.next().as_deref());
+        }
+        _ => {}
     }
     let arguments = match parse_arguments(std::env::args().skip(1)) {
         Ok(arguments) => arguments,
@@ -245,6 +254,8 @@ fn main() {
         call::remote_command::allow_call_automation();
     }
     session::ensure_crypto_provider();
+    #[cfg(target_os = "linux")]
+    calling::vaapi_probe::install_subprocess_probe();
     app_base::version::set_build_version(VERSION_MARKER.trim_start_matches("teams-build:"));
     if let Some(key) = option_env!("TEAMS_RELEASE_PUBLIC_KEY").filter(|key| !key.is_empty()) {
         if let Err(error) = app_base::release_signature::set_public_keys(key) {
@@ -274,6 +285,8 @@ fn main() {
     store::report_slow_locks_to(|message| diagnostics::record(message));
     #[cfg(target_os = "linux")]
     app_base::linux_fonts::hide_system_color_emoji();
+    #[cfg(target_os = "linux")]
+    app_base::linux_gpu::leave_sleeping_chips_alone();
     let account = store::account::process().clone();
     let mut sign_out_notice = None;
     if !arguments.demo && arguments.database.is_none() {
@@ -301,6 +314,9 @@ fn main() {
         sign_out_notice = sign_out::finish_pending(&account);
         #[cfg(target_os = "macos")]
         webkit_store::remove_earlier_stores();
+    }
+    if !arguments.demo {
+        views::image_viewer::remove_opened_pictures(&account, arguments.database.as_deref());
     }
     #[cfg(any(windows, target_os = "linux"))]
     updater::clean_up_old_binary();
@@ -349,7 +365,8 @@ fn main() {
             .into_owned(),
     );
     let mut application = Application::with_platform(platform);
-    if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
+    let user_agent = http_identity::user_agent(std::env::consts::OS);
+    if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(&user_agent) {
         application = application.with_http_client(Arc::new(http_client));
     }
     // A Dock click with no window open reopens the main window closed into the tray.
@@ -373,8 +390,10 @@ fn main() {
             cx.on_app_quit(move |cx| {
                 // The process ends after this: a call report still waiting for its
                 // diagnostics or for the writer task is written now, or it is lost.
-                if let Some(state) = cx.try_global::<crate::app_state::AppHandle>() {
-                    let state = state.0.clone();
+                let states = loaded_orgs::handle(cx)
+                    .map(|orgs| orgs.read(cx).states())
+                    .unwrap_or_default();
+                for state in states {
                     state.update(cx, |state, _| state.write_call_reports_on_quit());
                 }
                 // On macOS `run` never returns (NSApp terminates the process), so the
@@ -410,10 +429,10 @@ fn main() {
             app_menu::bind_keys(cx);
             bind_keys(cx);
             let mut events = None;
+            let guests = session.guests();
             let state = cx.new(|_| {
                 let mut state = AppState::new(store, mode);
                 state.start_on_channels = arguments.channels_tab;
-                state.refused_org = arguments.refused_org.clone();
                 events = session.connect(&mut state);
                 state
             });
@@ -438,6 +457,7 @@ fn main() {
             if let Some(events) = events {
                 events.forward(state.clone(), cx);
             }
+            loaded_orgs::install(state.clone(), guests, cx);
 
             // The main window decides when to quit (see `main_window`): closing it into
             // the tray leaves the app running without windows.
@@ -461,7 +481,7 @@ fn main() {
                     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                         cx.new(|cx| {
                             window_placement::track_main_window(store, window, cx);
-                            AppShell::new(state, open_target, startup, window, cx)
+                            loaded_orgs::MainRoot::new(open_target, startup, window, cx)
                         })
                     });
                     match opened {

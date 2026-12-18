@@ -5,7 +5,7 @@ use store::{CalendarProvider, CalendarRef};
 
 use std::collections::HashMap;
 
-use app_base::format::{WeekdayWidth, clock_format, weekday_name};
+use app_base::format::{WeekdayWidth, clock_label, weekday_name};
 use chrono::{NaiveTime, Weekday};
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -622,14 +622,10 @@ fn work_time_select(
             } else {
                 wanted.end = time;
             }
-            Choice::new(
-                time.format(clock_format()).to_string(),
-                time == current,
-                move |cx| {
-                    let wanted = wanted.clone();
-                    app.update(cx, |state, cx| state.set_work_hours(wanted, cx));
-                },
-            )
+            Choice::new(clock_label(&time), time == current, move |cx| {
+                let wanted = wanted.clone();
+                app.update(cx, |state, cx| state.set_work_hours(wanted, cx));
+            })
         })
         .collect();
     select_with_width(
@@ -638,7 +634,7 @@ fn work_time_select(
         } else {
             "settings-calendar-work-end"
         },
-        current.format(clock_format()).to_string(),
+        clock_label(&current),
         TIME_SELECT_WIDTH,
         false,
         choices,

@@ -43,6 +43,8 @@ pub struct Store {
     pub(crate) secrets: crate::secrets::Backend,
     /// The secrets already read or saved in this run, by name.
     pub(crate) secret_cache: Mutex<HashMap<String, String>>,
+    /// A guest org's cache keeps the app's settings in the home org's cache.
+    pub(crate) app_settings: std::sync::OnceLock<std::sync::Arc<Store>>,
 }
 
 impl Store {
@@ -130,6 +132,7 @@ impl Store {
             google_token_read_failures: Mutex::new(HashMap::new()),
             secrets: crate::secrets::Backend::Keyring,
             secret_cache: Mutex::new(HashMap::new()),
+            app_settings: std::sync::OnceLock::new(),
         })
     }
 
@@ -156,6 +159,7 @@ impl Store {
             google_token_read_failures: Mutex::new(HashMap::new()),
             secrets: crate::secrets::Backend::memory(),
             secret_cache: Mutex::new(HashMap::new()),
+            app_settings: std::sync::OnceLock::new(),
         })
     }
 

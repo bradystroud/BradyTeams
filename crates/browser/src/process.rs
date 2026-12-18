@@ -133,6 +133,53 @@ fn profile_lock_pid(profile: &str) -> Option<u32> {
     target.to_str()?.rsplit('-').next()?.parse().ok()
 }
 
+/// The PID of a running Chromium that holds `profile`: its profile lock names it, it runs as
+/// this user, and its command line runs that profile, so a PID reused by another program never
+/// counts. `None` when no browser holds the profile. Inside a Flatpak the lock names a host
+/// PID, which is checked on the host.
+pub(crate) fn profile_holder(platform: Platform, profile: &str) -> Option<String> {
+    let pid = profile_lock_pid(profile)?;
+    let running = if crate::host::in_flatpak() {
+        host_alive(&pid.to_string())
+    } else {
+        alive(pid)
+    };
+    if running && chromium_runs_profile(platform, pid, profile) {
+        return Some(pid.to_string());
+    }
+    profile_browser_by_command_line(platform, profile)
+}
+
+/// The main process of a Chromium of this user started with `--user-data-dir=<profile>`, found
+/// in the host's process list. A Flatpak browser writes its sandbox PID into the profile lock,
+/// which the host cannot use, so this is how such a browser is found.
+fn profile_browser_by_command_line(platform: Platform, profile: &str) -> Option<String> {
+    if !matches!(platform, Platform::Linux | Platform::Macos) {
+        return None;
+    }
+    let listing = run("ps", &["-x", "-ww", "-o", "pid=,command="]).ok()?;
+    main_browser_of_profile(&listing, profile)
+}
+
+fn main_browser_of_profile(listing: &str, profile: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        let (pid, command) = line.trim_start().split_once(char::is_whitespace)?;
+        let main = command_runs_chromium_profile(command, profile)
+            && !command
+                .split(' ')
+                .any(|argument| argument.starts_with("--type="));
+        (main && pid.parse::<u32>().is_ok()).then(|| pid.to_owned())
+    })
+}
+
+/// `kill -0` on the host: whether `pid` there runs as this user.
+fn host_alive(pid: &str) -> bool {
+    crate::host::command("kill")
+        .args(["-0", pid])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Whether the browser listening on `port` runs `profile`. `None` when nothing listens or that
 /// cannot be told: Windows, WSL, `ss`/`lsof` failed or saw no socket (another network
 /// namespace), or a Firefox whose command line cannot be read. Chromium is told by the pid in
@@ -320,90 +367,6 @@ fn exited_by(pid: &str, deadline: Instant) -> Result<bool, BrowserError> {
     }
 }
 
-/// How long a browser left on the profile gets to quit after SIGTERM, and again after SIGKILL.
-const PROFILE_EXIT_WAIT: Duration = Duration::from_secs(5);
-
-/// The main processes of the Chromium browsers started on `profile`, from a
-/// `ps -axww -o pid=,command=` listing. Renderers and other helpers carry `--type=`.
-fn parse_profile_browser_pids(listing: &str, profile: &str) -> Vec<String> {
-    listing
-        .lines()
-        .filter_map(|line| line.trim_start().split_once(char::is_whitespace))
-        .filter(|(_, command)| {
-            command_runs_chromium_profile(command, profile) && !command.contains(" --type=")
-        })
-        .map(|(pid, _)| pid.to_owned())
-        .filter(|pid| pid.parse::<u32>().is_ok())
-        .collect()
-}
-
-/// `ps` with a UTF-8 locale. In the empty environment of an app started from the Finder it
-/// writes every non-ASCII byte of a path as an escape, and no profile path would match.
-fn ps(arguments: &[&str]) -> Result<String, BrowserError> {
-    let output = crate::host::command("ps")
-        .args(arguments)
-        .env("LC_ALL", "en_US.UTF-8")
-        .output()?;
-    match output.status.code() {
-        // 1 is "no such process" for `-p`.
-        Some(0 | 1) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-        _ => Err(BrowserError::Cdp("ps failed".into())),
-    }
-}
-
-/// Whether `pid` is, right now, the main process of a Chromium on `profile`. Asked again
-/// before each signal: the listing ages while an earlier browser is waited for, and a pid may
-/// have gone to another program since. `from_lock` is the pid Chromium wrote into the
-/// profile's own lock, which names the profile even where the command line cannot be matched.
-fn is_profile_browser(pid: &str, profile: &str, from_lock: bool) -> Result<bool, BrowserError> {
-    if !is_chrome_image(&ps(&["-p", pid, "-o", "comm="])?) {
-        return Ok(false);
-    }
-    let command = ps(&["-p", pid, "-ww", "-o", "command="])?;
-    Ok(!command.contains(" --type=")
-        && (from_lock || command_runs_chromium_profile(&command, profile)))
-}
-
-/// Stops every Chromium still running on `profile`: SIGTERM, then SIGKILL. The app starts its
-/// Chromium on a DevTools pipe and never joins a running one. A browser left on the profile,
-/// by a run that was killed or by a version that used a debugging port, would swallow the
-/// next start and keep the old session.
-pub(crate) fn stop_profile_browsers(platform: Platform, profile: &str) -> Result<(), BrowserError> {
-    if !matches!(platform, Platform::Linux | Platform::Macos) {
-        return Ok(());
-    }
-    let listing = ps(&["-axww", "-o", "pid=,command="])?;
-    let mut pids: Vec<(String, bool)> = parse_profile_browser_pids(&listing, profile)
-        .into_iter()
-        .map(|pid| (pid, false))
-        .collect();
-    if let Some(locked) = profile_lock_pid(profile).filter(|pid| alive(*pid)) {
-        let locked = locked.to_string();
-        if !pids.iter().any(|(pid, _)| *pid == locked) {
-            pids.push((locked, true));
-        }
-    }
-    for (pid, from_lock) in pids {
-        if !is_profile_browser(&pid, profile, from_lock)? {
-            continue;
-        }
-        log::info!("stopping a browser left on the profile (pid {pid})");
-        let now = Instant::now();
-        if stop_pid(platform, &pid, now, now + PROFILE_EXIT_WAIT).is_ok()
-            || !is_profile_browser(&pid, profile, from_lock)?
-        {
-            continue;
-        }
-        kill_pid(platform, &pid)?;
-        if !exited_by(&pid, Instant::now() + PROFILE_EXIT_WAIT)? {
-            return Err(BrowserError::Cdp(format!(
-                "pid {pid} did not exit after SIGKILL"
-            )));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn kill_listener(platform: Platform, port: u16) -> Result<(), BrowserError> {
     let pid = browser_listener_pid(platform, port)?;
     kill_pid(platform, &pid)
@@ -421,7 +384,7 @@ fn browser_listener_pid(platform: Platform, port: u16) -> Result<String, Browser
     Ok(pid)
 }
 
-fn kill_pid(platform: Platform, pid: &str) -> Result<(), BrowserError> {
+pub(crate) fn kill_pid(platform: Platform, pid: &str) -> Result<(), BrowserError> {
     let (program, arguments): (&str, Vec<&str>) = match platform {
         Platform::Linux | Platform::Macos => ("kill", vec!["-KILL", pid]),
         Platform::Windows => ("taskkill", vec!["/PID", pid, "/T", "/F"]),
@@ -441,6 +404,20 @@ fn kill_pid(platform: Platform, pid: &str) -> Result<(), BrowserError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_main_browser_of_a_profile_in_the_process_list() {
+        let listing = "\
+  101 /app/chromium/chrome --type=renderer --user-data-dir=/p/teams
+  102 /app/chromium/chrome --user-data-dir=/p/teams-other --headless
+  103 /app/chromium/chrome --remote-debugging-port=9222 --user-data-dir=/p/teams --headless
+";
+        assert_eq!(
+            main_browser_of_profile(listing, "/p/teams"),
+            Some("103".into())
+        );
+        assert_eq!(main_browser_of_profile(listing, "/p/none"), None);
+    }
 
     #[test]
     fn reads_pid_from_ss() {
@@ -617,39 +594,6 @@ mod tests {
             "/app/chromium/chrome --remote-debugging-port=9222",
             profile
         ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_process_that_is_no_chromium_is_never_a_profile_browser() {
-        // This test binary: its command line is made to name the profile by passing it on,
-        // and even the pid from the profile's lock does not make it a browser.
-        let own = std::process::id().to_string();
-        let profile = "/tmp/rusty-teams-chrome";
-        assert!(!is_profile_browser(&own, profile, false).unwrap());
-        assert!(!is_profile_browser(&own, profile, true).unwrap());
-        // A pid that is gone.
-        assert!(!is_profile_browser("999999999", profile, true).unwrap());
-    }
-
-    #[test]
-    fn only_the_main_process_of_a_browser_on_the_profile_is_stopped() {
-        let profile = "/Users/joe/Library/Application Support/RustyTeams/rusty-teams-chrome";
-        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-        let listing = format!(
-            "  501 {chrome} --remote-debugging-pipe --user-data-dir={profile} --no-first-run --headless=new\n\
-             \x20 502 {chrome} Helper (Renderer) --type=renderer --user-data-dir={profile} --lang=en\n\
-             \x20 503 {chrome} --remote-debugging-port=9222 --user-data-dir={profile}\n\
-             \x20 504 {chrome} --user-data-dir={profile}-work --no-first-run\n\
-             \x20 505 {chrome}\n\
-             \x20 506 /usr/bin/grep --user-data-dir={profile}x\n\
-             junk --user-data-dir={profile}\n"
-        );
-        assert_eq!(
-            parse_profile_browser_pids(&listing, profile),
-            ["501", "503"]
-        );
-        assert!(parse_profile_browser_pids("", profile).is_empty());
     }
 
     #[test]
