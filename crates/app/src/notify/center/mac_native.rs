@@ -152,9 +152,7 @@ impl NotificationCenter {
     /// The app's page in System Settings > Notifications.
     pub fn open_system_notification_settings(cx: &mut App) {
         let bundle = crate::notify::platform::bundle_identifier().unwrap_or_default();
-        cx.open_url(&format!(
-            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={bundle}"
-        ));
+        app_base::open_link::open_notification_settings(cx, &bundle);
     }
 
     /// Reads the permission again: the user may have answered the prompt or changed System
