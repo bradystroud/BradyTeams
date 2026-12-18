@@ -171,6 +171,11 @@ impl AccountSession {
         }
     }
 
+    /// The org this window shows, `None` until the account's org list is known.
+    pub fn org(&self) -> Option<app_base::orgs::Org> {
+        self.orgs.active_org().cloned()
+    }
+
     /// Starts the sign-in browser and the backend. Not while the demo runs or the cold-start
     /// email prompt is up: nothing is known yet about which path (work/personal) to even try
     /// (ADR 0031).

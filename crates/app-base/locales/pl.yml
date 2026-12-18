@@ -37,6 +37,27 @@ notice:
   personal_delete_unavailable: "Jeszcze niedostępne w osobistym Teams Free: wiadomość nie została usunięta"
   personal_reply_unavailable: "Jeszcze niedostępne w osobistym Teams Free: można wysyłać tylko zwykłe wiadomości czatu"
 settings:
+  profiles:
+    nav: "Profile"
+    caption: "PROFILE ORGANIZACJI"
+    intro: "Ustawienia dla jednej organizacji"
+    intro_detail: "Profil organizacji obowiązuje w każdym oknie i koncie, które otwiera organizację. Włącz \"Tylko ta organizacja\" obok ustawienia, aby zapisać je w profilu organizacji tego okna. Zmiana przeglądarki logowania obowiązuje od następnego uruchomienia."
+    this_window: "%{name} (to okno)"
+    none: "Brak ustawień dla tej organizacji"
+    clear: "Wyczyść"
+    empty: "Brak organizacji"
+    empty_detail: "Twoje organizacje pojawią się tu po zalogowaniu."
+    org_only: "Tylko ta organizacja"
+    zoom: "Powiększenie"
+    zoom_detail: "%{percent}%. Zmień je klawiszami powiększenia."
+    sign_in_browser: "Przeglądarka logowania"
+    notifications_muted: "Powiadomienia wyciszone"
+    sounds_muted: "Dźwięki wyciszone"
+    this_org: "TA ORGANIZACJA"
+    mute_notifications: "Wycisz powiadomienia z %{name}"
+    mute_notifications_detail: "Bez banerów i dźwięków dla wiadomości w tej organizacji, w każdym oknie"
+    mute_sounds: "Wycisz dźwięki z %{name}"
+    mute_sounds_detail: "Banery nadal się pokazują, bez dźwięku"
   search:
     no_results: Nie znaleziono ustawień
   nav:

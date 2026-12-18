@@ -46,6 +46,27 @@ notice:
   personal_delete_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Nachricht nicht gelöscht"
   personal_reply_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Es können nur einfache Chat-Nachrichten gesendet werden"
 settings:
+  profiles:
+    nav: "Profile"
+    caption: "ORGANISATIONSPROFILE"
+    intro: "Einstellungen für eine Organisation"
+    intro_detail: "Ein Organisationsprofil gilt in jedem Fenster und Konto, das die Organisation öffnet. Schalte \"Nur diese Organisation\" neben einer Einstellung ein, um sie im Profil der Organisation dieses Fensters zu speichern. Ein anderer Anmeldebrowser gilt ab dem nächsten Start."
+    this_window: "%{name} (dieses Fenster)"
+    none: "Keine Einstellungen für diese Organisation"
+    clear: "Löschen"
+    empty: "Noch keine Organisationen"
+    empty_detail: "Deine Organisationen erscheinen hier nach der Anmeldung."
+    org_only: "Nur diese Organisation"
+    zoom: "Zoom"
+    zoom_detail: "%{percent} %. Mit den Zoomtasten ändern."
+    sign_in_browser: "Anmeldebrowser"
+    notifications_muted: "Benachrichtigungen stumm"
+    sounds_muted: "Töne stumm"
+    this_org: "DIESE ORGANISATION"
+    mute_notifications: "Benachrichtigungen von %{name} stummschalten"
+    mute_notifications_detail: "Keine Banner und keine Töne für Nachrichten dieser Organisation, in jedem Fenster"
+    mute_sounds: "Töne von %{name} stummschalten"
+    mute_sounds_detail: "Banner erscheinen weiter, ohne Ton"
   search:
     no_results: Keine Einstellungen gefunden
   nav:

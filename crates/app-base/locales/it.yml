@@ -37,6 +37,27 @@ notice:
   personal_delete_unavailable: "Non ancora disponibile in Teams Free personale: messaggio non eliminato"
   personal_reply_unavailable: "Non ancora disponibile in Teams Free personale: è possibile inviare solo semplici messaggi di chat"
 settings:
+  profiles:
+    nav: "Profili"
+    caption: "PROFILI ORGANIZZAZIONE"
+    intro: "Impostazioni per un'organizzazione"
+    intro_detail: "Un profilo organizzazione vale in ogni finestra e account che apre l'organizzazione. Attiva \"Solo questa organizzazione\" accanto a un'impostazione per salvarla nel profilo dell'organizzazione di questa finestra. Un cambio del browser di accesso vale dal prossimo avvio."
+    this_window: "%{name} (questa finestra)"
+    none: "Nessuna impostazione per questa organizzazione"
+    clear: "Cancella"
+    empty: "Ancora nessuna organizzazione"
+    empty_detail: "Le tue organizzazioni compaiono qui dopo l'accesso."
+    org_only: "Solo questa organizzazione"
+    zoom: "Zoom"
+    zoom_detail: "%{percent}%. Cambialo con i tasti dello zoom."
+    sign_in_browser: "Browser di accesso"
+    notifications_muted: "Notifiche disattivate"
+    sounds_muted: "Suoni disattivati"
+    this_org: "QUESTA ORGANIZZAZIONE"
+    mute_notifications: "Disattiva le notifiche di %{name}"
+    mute_notifications_detail: "Nessun banner e nessun suono per i messaggi di questa organizzazione, in ogni finestra"
+    mute_sounds: "Disattiva i suoni di %{name}"
+    mute_sounds_detail: "I banner restano visibili, senza suono"
   search:
     no_results: Nessuna impostazione trovata
   nav:

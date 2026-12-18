@@ -46,6 +46,27 @@ notice:
   personal_delete_unavailable: "Not available on personal Teams Free yet: message not deleted"
   personal_reply_unavailable: "Not available on personal Teams Free yet: only plain chat messages can be sent"
 settings:
+  profiles:
+    nav: "Profiles"
+    caption: "ORG PROFILES"
+    intro: "Settings for one org"
+    intro_detail: "An org profile applies in every window and account that opens the org. Turn on \"This org only\" beside a setting to save it in the profile of this window's org. A sign-in browser change applies at the next start."
+    this_window: "%{name} (this window)"
+    none: "No settings for this org"
+    clear: "Clear"
+    empty: "No orgs yet"
+    empty_detail: "Your orgs show here after you sign in."
+    org_only: "This org only"
+    zoom: "Zoom"
+    zoom_detail: "%{percent}%. Change it with the zoom keys."
+    sign_in_browser: "Sign-in browser"
+    notifications_muted: "Notifications muted"
+    sounds_muted: "Sounds muted"
+    this_org: "THIS ORG"
+    mute_notifications: "Mute notifications from %{name}"
+    mute_notifications_detail: "No banners and no sounds for messages in this org, in every window"
+    mute_sounds: "Mute sounds from %{name}"
+    mute_sounds_detail: "Banners still show, without a sound"
   search:
     no_results: No settings found
   nav:

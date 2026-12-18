@@ -55,6 +55,7 @@ use crate::own_status;
 use crate::runtime;
 use crate::settings_section::SettingsSection;
 use crate::single_instance;
+use crate::tenant_profile;
 
 #[cfg(target_os = "macos")]
 mod mac_native;
@@ -606,7 +607,10 @@ impl NotificationCenter {
             self.unread_mentions
                 .insert(incoming.conversation_id.clone());
         }
-        let decision = decide(&self.settings, &incoming, environment);
+        let decision = org_rule(
+            decide(&self.settings, &incoming, environment),
+            tenant_profile::rule(cx).as_ref(),
+        );
         self.present(&incoming, decision, cx);
         if !environment.chat_in_foreground {
             self.urgent_repeats.track(&incoming, Utc::now());
@@ -666,7 +670,10 @@ impl NotificationCenter {
     }
 
     fn present_org_message(&mut self, message: &OrgMessage, cx: &mut Context<Self>) {
-        let decision = self.own_feature_decision(cx);
+        let decision = org_rule(
+            self.own_feature_decision(cx),
+            tenant_profile::rule_of(&message.org.id, cx).as_ref(),
+        );
         if !decision.toast {
             return;
         }
@@ -1406,7 +1413,10 @@ impl NotificationCenter {
                 continue;
             }
             self.stack.remove_conversation(&incoming.conversation_id);
-            let decision = decide(&self.settings, &incoming, environment);
+            let decision = org_rule(
+                decide(&self.settings, &incoming, environment),
+                tenant_profile::rule(cx).as_ref(),
+            );
             self.present(&incoming, decision, cx);
             if should_flash(&self.settings, decision.toast, self.main_window_active(cx))
                 && let Some(native) = self.main_native
@@ -2529,6 +2539,20 @@ fn demo_incoming() -> Vec<Incoming> {
     ]
 }
 
+/// The tenant rule of a message's org can silence what the notification settings allow.
+fn org_rule(decision: Decision, rule: Option<&app_base::tenant_profiles::TenantRule>) -> Decision {
+    let Some(rule) = rule else {
+        return decision;
+    };
+    let toast = decision.toast && !rule.notifications_muted();
+    let audible = toast && !rule.sounds_muted();
+    Decision {
+        toast,
+        sound: decision.sound && audible,
+        urgent_sound: decision.urgent_sound && audible,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use store::{ChannelRecord, ChatRecord, SidebarTeam, TeamRecord};
@@ -2539,6 +2563,38 @@ mod tests {
 
     use super::{Slot, WorkArea, popup_options, preview_lines, unread_conversation_ids};
     use store::Sidebar;
+
+    #[test]
+    fn an_org_rule_mutes_banners_or_only_sounds() {
+        use super::{Decision, org_rule};
+        use app_base::tenant_profiles::TenantRule;
+
+        let loud = Decision {
+            toast: true,
+            sound: true,
+            urgent_sound: true,
+        };
+        assert_eq!(org_rule(loud, None), loud);
+        assert_eq!(org_rule(loud, Some(&TenantRule::default())), loud);
+        let quiet = TenantRule {
+            mute_sounds: Some(true),
+            ..TenantRule::default()
+        };
+        assert_eq!(
+            org_rule(loud, Some(&quiet)),
+            Decision {
+                toast: true,
+                sound: false,
+                urgent_sound: false,
+            }
+        );
+        let muted = TenantRule {
+            mute_notifications: Some(true),
+            ..TenantRule::default()
+        };
+        assert!(!org_rule(loud, Some(&muted)).toast);
+        assert!(!org_rule(loud, Some(&muted)).sound);
+    }
 
     #[test]
     fn toast_windows_ask_for_a_transparent_background() {

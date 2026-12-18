@@ -1,12 +1,18 @@
 use gpui_kit::*;
 use store::Store;
 
+use app_base::tenant_profiles::{self, Scoped};
+
 use crate::appearance::{self, AppIcon, AppearanceSettings, SystemTheme, ThemeChoice};
+use crate::tenant_profile;
 use crate::theme::{self, ColorScheme};
 use crate::zoom;
 
 #[derive(Default)]
 pub struct ActiveAppearance {
+    /// The window's own settings, as saved in its store.
+    base: AppearanceSettings,
+    /// What the window shows: `base` with the org's tenant rule on top.
     settings: AppearanceSettings,
     system: SystemTheme,
 }
@@ -24,7 +30,8 @@ pub fn system_theme(appearance: WindowAppearance) -> SystemTheme {
 }
 
 pub fn install(store: &Store, cx: &mut App) {
-    let settings = appearance::load(store);
+    let base = appearance::load(store);
+    let settings = tenant_profile::appearance(base, cx);
     let system = system_theme(cx.window_appearance());
     // Tests keep the fixed fallback accent, so they do not depend on the machine's setting.
     #[cfg(not(test))]
@@ -32,7 +39,45 @@ pub fn install(store: &Store, cx: &mut App) {
     theme::set_active_scheme(settings.color_scheme.id);
     theme::set_active_shade(settings.theme.shade(system));
     zoom::set_factor(settings.zoom);
-    cx.set_global(ActiveAppearance { settings, system });
+    cx.set_global(ActiveAppearance {
+        base,
+        settings,
+        system,
+    });
+}
+
+/// Shows the window's own settings with the org's rule on top again, after the rule changed.
+pub fn reapply(cx: &mut App) {
+    let Some(active) = cx.try_global::<ActiveAppearance>() else {
+        return;
+    };
+    let base = active.base;
+    let system = active.system;
+    let previous_zoom = active.settings.zoom;
+    let settings = tenant_profile::appearance(base, cx);
+    cx.set_global(ActiveAppearance {
+        base,
+        settings,
+        system,
+    });
+    if (settings.zoom - previous_zoom).abs() > f32::EPSILON {
+        zoom::set_factor(settings.zoom);
+    }
+    restyle(cx);
+}
+
+/// Starts or stops saving `setting` in the rule of the window's org. Starting keeps what the
+/// window shows; stopping shows the window's own setting again.
+pub fn set_org_only(setting: Scoped, on: bool, cx: &mut App) {
+    let settings = current(cx);
+    tenant_profile::change_rule(cx, |rule| {
+        if on {
+            rule.hold(setting, &settings);
+        } else {
+            rule.clear(setting);
+        }
+    });
+    reapply(cx);
 }
 
 /// Applies a scheme and theme given on the command line (`--scheme`, `--theme`) for this
@@ -52,7 +97,12 @@ pub fn override_for_session(
         ..current
     };
     let system = system(cx);
-    cx.set_global(ActiveAppearance { settings, system });
+    let base = base(cx);
+    cx.set_global(ActiveAppearance {
+        base,
+        settings,
+        system,
+    });
     restyle(cx);
 }
 
@@ -77,10 +127,27 @@ fn system(cx: &App) -> SystemTheme {
         .unwrap_or_default()
 }
 
+fn base(cx: &App) -> AppearanceSettings {
+    cx.try_global::<ActiveAppearance>()
+        .map(|active| active.base)
+        .unwrap_or_default()
+}
+
+/// Saves each field where it belongs: in the org's rule when the rule holds it, else in the
+/// window's store.
 fn store_settings(settings: AppearanceSettings, store: &Store, cx: &mut App) {
-    appearance::save(store, &settings);
+    let rule = tenant_profile::rule(cx);
+    if rule.is_some() {
+        tenant_profile::change_rule(cx, |rule| rule.absorb(&settings));
+    }
+    let base = tenant_profiles::unscoped(base(cx), &settings, rule.as_ref());
+    appearance::save(store, &base);
     let system = system(cx);
-    cx.set_global(ActiveAppearance { settings, system });
+    cx.set_global(ActiveAppearance {
+        base,
+        settings,
+        system,
+    });
 }
 
 fn restyle(cx: &mut App) {
@@ -131,7 +198,12 @@ pub fn system_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
         return;
     }
     let settings = current(cx);
-    cx.set_global(ActiveAppearance { settings, system });
+    let base = base(cx);
+    cx.set_global(ActiveAppearance {
+        base,
+        settings,
+        system,
+    });
     restyle(cx);
 }
 
@@ -240,6 +312,50 @@ mod tests {
             set_color_scheme(theme::default_scheme(), &store, cx);
             set_theme(ThemeChoice::Dark, &store, cx);
             assert!(!theme::is_native());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_setting_the_org_holds_goes_to_its_rule(cx: &mut TestAppContext) {
+        use crate::tenant_profile::{self, TenantProfile};
+        use app_base::orgs::Org;
+        use app_base::tenant_profiles::Scoped;
+
+        let _theme_state = theme_state();
+        let store = Store::open_in_memory().expect("in-memory store");
+        let org = Org {
+            id: "00000000-0000-0000-0000-00000000c0de".to_owned(),
+            name: "Contoso".to_owned(),
+            guest: true,
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            tenant_profile::install(TenantProfile::open(true, Some(org.clone())), cx);
+            tenant_profile::change_rule(cx, |rule| rule.color_scheme = Some("ssw".to_owned()));
+            install(&store, cx);
+            theme::set_thread_scheme(None);
+            theme::set_thread_shade(None);
+            assert_eq!(current(cx).color_scheme.id, "ssw");
+            assert_eq!(theme::scheme().id, "ssw");
+            let teams = theme::scheme_by_id("teams").expect("teams scheme");
+            set_color_scheme(teams, &store, cx);
+            set_theme(ThemeChoice::Light, &store, cx);
+            let rule = tenant_profile::rule(cx).expect("rule");
+            assert_eq!(rule.color_scheme.as_deref(), Some("teams"));
+            assert_eq!(rule.theme, None);
+            let own = appearance::load(&store);
+            assert_eq!(own.color_scheme.id, theme::default_scheme().id);
+            assert_eq!(own.theme, ThemeChoice::Light);
+            super::set_org_only(Scoped::ColorScheme, false, cx);
+            assert!(tenant_profile::rule(cx).is_none());
+            assert_eq!(current(cx).color_scheme.id, theme::default_scheme().id);
+            super::set_org_only(Scoped::Theme, true, cx);
+            set_theme(ThemeChoice::Dark, &store, cx);
+            assert_eq!(appearance::load(&store).theme, ThemeChoice::Light);
+            assert_eq!(
+                tenant_profile::rule(cx).and_then(|rule| rule.theme),
+                Some("dark".to_owned())
+            );
         });
     }
 

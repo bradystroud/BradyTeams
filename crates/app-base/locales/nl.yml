@@ -33,6 +33,27 @@ notice:
   refused_org_no_sign_in: "%{name} vraagt een aanmelding die BradyTeams hier nog niet kan tonen, daarom is je thuisorganisatie geopend"
   refused_org: "Aanmelden bij %{name} is niet afgerond, daarom is je thuisorganisatie geopend. Schakel opnieuw naar %{name} om het nog eens te proberen."
 settings:
+  profiles:
+    nav: "Profielen"
+    caption: "ORGANISATIEPROFIELEN"
+    intro: "Instellingen voor één organisatie"
+    intro_detail: "Een organisatieprofiel geldt in elk venster en account dat de organisatie opent. Zet \"Alleen deze organisatie\" aan naast een instelling om die op te slaan in het profiel van de organisatie van dit venster. Een andere aanmeldbrowser geldt vanaf de volgende start."
+    this_window: "%{name} (dit venster)"
+    none: "Geen instellingen voor deze organisatie"
+    clear: "Wissen"
+    empty: "Nog geen organisaties"
+    empty_detail: "Je organisaties verschijnen hier nadat je bent aangemeld."
+    org_only: "Alleen deze organisatie"
+    zoom: "Zoom"
+    zoom_detail: "%{percent}%. Wijzig het met de zoomtoetsen."
+    sign_in_browser: "Aanmeldbrowser"
+    notifications_muted: "Meldingen gedempt"
+    sounds_muted: "Geluiden gedempt"
+    this_org: "DEZE ORGANISATIE"
+    mute_notifications: "Meldingen van %{name} dempen"
+    mute_notifications_detail: "Geen banners en geen geluiden voor berichten in deze organisatie, in elk venster"
+    mute_sounds: "Geluiden van %{name} dempen"
+    mute_sounds_detail: "Banners blijven zichtbaar, zonder geluid"
   search:
     no_results: Geen instellingen gevonden
   nav:

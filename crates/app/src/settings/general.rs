@@ -358,7 +358,7 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
             .collect();
         vec![
             caption(tr("settings.caption.browser")).into_any_element(),
-            sign_in_browser_row(),
+            sign_in_browser_row(cx),
             control_row(
                 tr("settings.general.external_browser"),
                 tr("settings.general.external_browser_detail"),
@@ -373,7 +373,7 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
 /// browser on the way out and starts the new one. On macOS Automatic is the built-in WebKit
 /// view (ADR 0043).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sign_in_browser_row() -> AnyElement {
+fn sign_in_browser_row(cx: &App) -> AnyElement {
     use std::sync::LazyLock;
 
     use browser::{InstalledBrowser, SignInBrowser};
@@ -388,7 +388,13 @@ fn sign_in_browser_row() -> AnyElement {
     let built_in = Some(webkit::available());
     #[cfg(not(target_os = "macos"))]
     let built_in = None;
-    let saved = SignInBrowser::load();
+    // With "This org only" on, the org's rule holds the choice instead of the shared file.
+    let org_rule = crate::tenant_profile::rule(cx).and_then(|rule| rule.sign_in_browser);
+    let org_only = org_rule.is_some();
+    let saved = match &org_rule {
+        Some(value) => SignInBrowser::from_rule_value(value),
+        None => SignInBrowser::load(),
+    };
     let automatic_label = match AUTOMATIC.as_deref() {
         _ if built_in == Some(true) => tr("settings.general.sign_in_browser_built_in"),
         Some(name) => format!(
@@ -421,6 +427,14 @@ fn sign_in_browser_row() -> AnyElement {
                 if is_selected {
                     return;
                 }
+                if org_only {
+                    let value = option.rule_value();
+                    crate::tenant_profile::change_rule(cx, |rule| {
+                        rule.sign_in_browser = Some(value)
+                    });
+                    restart_app(cx);
+                    return;
+                }
                 match option.save() {
                     Ok(()) => restart_app(cx),
                     Err(error) => {
@@ -432,10 +446,32 @@ fn sign_in_browser_row() -> AnyElement {
         .collect();
     // A chosen browser that is no longer installed counts as Automatic.
     let current_label = current_label.unwrap_or(automatic_label);
+    let org_switch = super::profiles::org_only(
+        "settings-sign-in-browser-org-only",
+        app_base::tenant_profiles::Scoped::SignInBrowser,
+        |on, cx| {
+            if on {
+                let value = SignInBrowser::current().rule_value();
+                crate::tenant_profile::change_rule(cx, |rule| rule.sign_in_browser = Some(value));
+                cx.refresh_windows();
+                return;
+            }
+            crate::tenant_profile::change_rule(cx, |rule| rule.sign_in_browser = None);
+            if SignInBrowser::load() != SignInBrowser::current() {
+                restart_app(cx);
+            } else {
+                cx.refresh_windows();
+            }
+        },
+        cx,
+    );
     control_row(
         tr("settings.general.sign_in_browser"),
         detail,
-        select("settings-sign-in-browser", current_label, false, choices),
+        super::profiles::with_org_only(
+            select("settings-sign-in-browser", current_label, false, choices),
+            org_switch,
+        ),
     )
     .into_any_element()
 }

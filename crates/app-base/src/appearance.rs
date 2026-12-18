@@ -182,6 +182,15 @@ pub fn load(store: &Store) -> AppearanceSettings {
         .unwrap_or_default()
 }
 
+/// The color scheme this store saved, `None` when it never saved one.
+pub fn saved_scheme(store: &Store) -> Option<&'static ColorScheme> {
+    let text = store.meta(META_KEY).ok().flatten()?;
+    text.lines().find_map(|line| match line.split_once('=') {
+        Some((COLOR_SCHEME_KEY, value)) => theme::scheme_by_id(value),
+        _ => None,
+    })
+}
+
 pub fn save(store: &Store, settings: &AppearanceSettings) {
     let _ = store.set_meta(META_KEY, &serialize(settings));
 }
@@ -273,8 +282,10 @@ mod tests {
             theme: ThemeChoice::Light,
             zoom: 0.9,
         };
+        assert_eq!(saved_scheme(&store), None);
         save(&store, &changed);
         assert_eq!(load(&store), changed);
+        assert_eq!(saved_scheme(&store).map(|scheme| scheme.id), Some("teams"));
     }
 
     #[test]

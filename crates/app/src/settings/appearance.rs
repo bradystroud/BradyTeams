@@ -1,12 +1,15 @@
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
+use app_base::tenant_profiles::Scoped;
+
+use super::profiles::{appearance_org_only, with_org_only};
 use super::rows::{Choice, ROW_INSET, caption, control_row, radio, select_with_width, titled};
 use crate::active_appearance;
 use crate::active_locale;
 use crate::app_state::AppState;
-use crate::appearance::ThemeChoice;
-use crate::i18n::tr;
+use crate::appearance::{self, ThemeChoice};
+use crate::i18n::{tr, tr_with};
 use crate::message_layout::{self, MessageLayout};
 use crate::theme::{self, Palette};
 use app_base::ui_locale::LocalePreference;
@@ -102,14 +105,32 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .child(control_row(
             tr("settings.appearance.theme"),
             tr("settings.appearance.theme_detail"),
-            select_with_width(
-                "settings-theme",
-                current.theme.label(),
-                THEME_SELECT_WIDTH,
-                false,
-                theme_choices,
+            with_org_only(
+                select_with_width(
+                    "settings-theme",
+                    current.theme.label(),
+                    THEME_SELECT_WIDTH,
+                    false,
+                    theme_choices,
+                ),
+                appearance_org_only("settings-theme-org-only", Scoped::Theme, cx),
             ),
         ))
+        .children(
+            appearance_org_only("settings-zoom-org-only", Scoped::Zoom, cx).map(|switch| {
+                control_row(
+                    tr("settings.profiles.zoom"),
+                    tr_with(
+                        "settings.profiles.zoom_detail",
+                        &[(
+                            "percent",
+                            &appearance::zoom_percent(current.zoom).to_string(),
+                        )],
+                    ),
+                    switch,
+                )
+            }),
+        )
         .child(control_row(
             tr("settings.appearance.message_layout"),
             tr("settings.appearance.message_layout_detail"),
@@ -124,6 +145,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .child(choice_group(
             tr("settings.appearance.color_scheme"),
             tr("settings.appearance.color_scheme_detail"),
+            appearance_org_only("settings-color-scheme-org-only", Scoped::ColorScheme, cx),
             scheme_tiles,
         ))
 }
@@ -131,6 +153,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
 fn choice_group(
     title: impl Into<SharedString>,
     detail: impl Into<SharedString>,
+    org_only: Option<Stateful<Div>>,
     tiles: impl Iterator<Item = Stateful<Div>>,
 ) -> Div {
     v_flex()
@@ -138,7 +161,14 @@ fn choice_group(
         .px(px(ROW_INSET))
         .py(px(12.))
         .gap(px(12.))
-        .child(titled(title, detail, theme::text_muted()))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(12.))
+                .items_center()
+                .child(titled(title, detail, theme::text_muted()))
+                .children(org_only),
+        )
         .child(
             h_flex()
                 .w_full()
