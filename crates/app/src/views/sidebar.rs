@@ -732,10 +732,14 @@ impl SidebarView {
             .items_center()
             .justify_center()
             .rounded(px(8.))
-            .bg(theme::surface_raised())
+            .when(!theme::is_native(), |button| {
+                button.bg(theme::surface_raised())
+            })
             .cursor_pointer()
-            .when(active, |button| button.bg(theme::popup_hover()))
-            .hover(|button| button.bg(theme::popup_hover()))
+            .when(active, |button| {
+                button.bg(theme::native_or(theme::quiet_fill(), theme::popup_hover()))
+            })
+            .hover(|button| button.bg(theme::native_or(theme::quiet_fill(), theme::popup_hover())))
             .tooltip(|window, cx| Tooltip::new(tr("sidebar.new_chat_shortcut")).build(window, cx))
             .child(icon(IconName::Pencil, 16., theme::text_soft()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -897,7 +901,7 @@ impl SidebarView {
             .items_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|header| header.bg(theme::row_hover()))
+            .hover(|header| header.bg(theme::sidebar_hover()))
             .when_some(drop_target, |header, drop_target| {
                 header
                     .drag_over::<DraggedChat>(|style, _, _, _| {
@@ -927,13 +931,13 @@ impl SidebarView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_soft())
+                    .text_size(px(theme::native_or(11., 12.)))
+                    .font_weight(theme::native_or(FontWeight::BOLD, FontWeight::SEMIBOLD))
+                    .text_color(section_title_color())
                     .child(emoji_label(
                         section.name.clone().into(),
-                        FontWeight::SEMIBOLD,
-                        theme::text_soft(),
+                        theme::native_or(FontWeight::BOLD, FontWeight::SEMIBOLD),
+                        section_title_color(),
                     )),
             )
             .when(section.collapsed && section.unread_chats > 0, |header| {
@@ -966,7 +970,7 @@ impl SidebarView {
             .items_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|header| header.bg(theme::row_hover()))
+            .hover(|header| header.bg(theme::sidebar_hover()))
             .child(icon(
                 if collapsed {
                     IconName::ChevronRight
@@ -979,9 +983,9 @@ impl SidebarView {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_soft())
+                    .text_size(px(theme::native_or(11., 12.)))
+                    .font_weight(theme::native_or(FontWeight::BOLD, FontWeight::SEMIBOLD))
+                    .text_color(section_title_color())
                     .child(tr("sidebar.quick_views")),
             );
         if collapsed {
@@ -1050,13 +1054,29 @@ impl SidebarView {
             .items_center()
             .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |row| row.bg(theme::surface_raised()))
-            .when(!selected, |row| row.hover(|row| row.bg(theme::row_hover())))
-            .child(symbol(glyph, QUICK_ICON_SIZE, theme::text_soft()))
+            .when(selected, |row| row.bg(theme::list_selection()))
+            .when(!selected, |row| {
+                row.hover(|row| row.bg(theme::sidebar_hover()))
+            })
+            .child(symbol(
+                glyph,
+                QUICK_ICON_SIZE,
+                if selected && theme::is_native() {
+                    theme::on_list_selection()
+                } else if theme::is_native() {
+                    theme::accent()
+                } else {
+                    theme::text_soft()
+                },
+            ))
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(theme::text())
+                    .text_color(if selected {
+                        theme::on_list_selection()
+                    } else {
+                        theme::text()
+                    })
                     .child(view.title()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1104,8 +1124,13 @@ impl SidebarView {
         directory: &Directory,
         menu: &MenuContext,
     ) -> AnyElement {
+        let native = theme::is_native();
+        // A selected row in the Native scheme is an accent pill with white text, as in Mail.
+        let pill = selected && native;
         let ring = if selected {
-            theme::surface_raised()
+            theme::list_selection()
+        } else if native {
+            theme::background()
         } else {
             theme::surface()
         };
@@ -1115,31 +1140,50 @@ impl SidebarView {
             .as_deref()
             .map(|user_id| directory.presence_of(user_id));
         let avatar_size = if compact { 20. } else { AVATAR_SIZE };
+        let secondary_on_pill = theme::on_list_selection().opacity(0.8);
         let avatar = spec_avatar(directory, &item.avatar, avatar_size, ring);
         let avatar = match presence {
             Some(kind) => with_presence(avatar, kind, avatar_size, ring).into_any_element(),
             None => avatar,
         };
         let name_style = chat_name_style(unread, selected);
+        let name_text = if pill {
+            theme::on_list_selection()
+        } else if native && !unread {
+            theme::text()
+        } else {
+            name_color(name_style)
+        };
+        let name_weight = if native {
+            if unread {
+                FontWeight::BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            }
+        } else {
+            name_weight(name_style)
+        };
         let name = div()
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(px(14.))
-            .font_weight(name_weight(name_style))
-            .text_color(name_color(name_style))
+            .text_size(px(theme::native_or(13., 14.)))
+            .font_weight(name_weight)
+            .text_color(name_text)
             .child(emoji_label(
                 item.title.clone().into(),
-                name_weight(name_style),
-                name_color(name_style),
+                name_weight,
+                name_text,
             ));
         let row_group = SharedString::from(format!("chat-row-{}", item.id));
         let time = h_flex()
             .flex_none()
             .gap(px(4.))
             .items_center()
-            .text_size(px(11.))
-            .text_color(if unread {
+            .text_size(px(theme::native_or(11.5, 11.)))
+            .text_color(if pill {
+                secondary_on_pill
+            } else if unread {
                 theme::accent_text()
             } else {
                 theme::text_muted()
@@ -1181,7 +1225,9 @@ impl SidebarView {
                 )
                 .into_any_element()
         } else {
-            let preview_color = if matches!(item.preview, Preview::Typing(_)) {
+            let preview_color = if pill {
+                secondary_on_pill
+            } else if matches!(item.preview, Preview::Typing(_)) {
                 theme::accent_text()
             } else if unread {
                 theme::text_strong()
@@ -1194,8 +1240,12 @@ impl SidebarView {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(12.5))
-                        .text_color(theme::accent_text())
+                        .text_size(px(theme::native_or(12., 12.5)))
+                        .text_color(if pill {
+                            secondary_on_pill
+                        } else {
+                            theme::accent_text()
+                        })
                         .child(div().truncate().child(proposal_label(agent))),
                 ),
                 (None, Some(local)) => Some(local_preview_row(local, preview_color)),
@@ -1206,7 +1256,7 @@ impl SidebarView {
                         .overflow_hidden()
                         .gap(px(4.))
                         .items_center()
-                        .text_size(px(12.5))
+                        .text_size(px(theme::native_or(12., 12.5)))
                         .when(italic, |preview| preview.italic())
                         .text_color(preview_color)
                         .child(div().truncate().child(text))
@@ -1273,16 +1323,18 @@ impl SidebarView {
             .debug_selector(|| chat_row_selector(&item.id))
             .group(row_group)
             .relative()
-            .mx(px(6.))
+            .mx(px(theme::native_or(10., 6.)))
             .h(px(chat_row_height(compact)))
             .flex_none()
-            .px(px(10.))
-            .gap(px(12.))
+            .px(px(theme::native_or(8., 10.)))
+            .gap(px(theme::native_or(10., 12.)))
             .items_center()
             .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |row| row.bg(theme::surface_raised()))
-            .when(!selected, |row| row.hover(|row| row.bg(theme::row_hover())))
+            .when(selected, |row| row.bg(theme::list_selection()))
+            .when(!selected, |row| {
+                row.hover(|row| row.bg(theme::sidebar_hover()))
+            })
             .on_drag(dragged, |dragged, _, _, cx| {
                 let title = dragged.title.clone();
                 cx.new(|_| DragGhost { title })
@@ -2048,6 +2100,11 @@ impl SidebarView {
     }
 }
 
+/// Section titles: AppKit's source-list header gray in the Native scheme.
+fn section_title_color() -> Hsla {
+    theme::native_or(theme::text_muted(), theme::text_soft())
+}
+
 fn name_weight(style: NameStyle) -> FontWeight {
     match style.weight {
         NameWeight::Regular => FontWeight::NORMAL,
@@ -2413,8 +2470,9 @@ impl Render for SidebarView {
             .w_full()
             .h_full()
             .flex_none()
-            .bg(theme::surface())
-            .rounded(px(10.))
+            .when(!theme::is_native(), |sidebar| {
+                sidebar.bg(theme::surface()).rounded(px(10.))
+            })
             .overflow_hidden()
             .children(header)
             .child(body)

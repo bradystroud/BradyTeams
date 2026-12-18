@@ -64,3 +64,5 @@ browser.workspace = true
 browser.workspace = true
 objc2 = "0.6"
 webkit.workspace = true
+objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
+raw-window-handle = "0.6"

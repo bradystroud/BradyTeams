@@ -287,16 +287,47 @@ fn separator_pill(label: &str, fill: Hsla, text_color: Hsla) -> Div {
         )
 }
 
+fn separator_rule(label: &str, line: Hsla, text_color: Hsla) -> Div {
+    h_flex()
+        .w_full()
+        .mt(px(14.))
+        .mb(px(6.))
+        .gap(px(10.))
+        .items_center()
+        .child(div().flex_1().h(px(1.)).bg(line))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_color)
+                .child(label.to_owned()),
+        )
+        .child(div().flex_1().h(px(1.)).bg(line))
+}
+
 pub(super) fn day_separator(label: &str) -> Div {
-    separator_pill(label, theme::row_hover(), theme::text_muted())
+    if theme::is_native() {
+        separator_rule(label, theme::separator(), theme::text_muted())
+    } else {
+        separator_pill(label, theme::row_hover(), theme::text_muted())
+    }
 }
 
 pub(super) fn new_marker() -> Div {
-    separator_pill(
-        &tr("message_row.new"),
-        theme::mention_background(false),
-        theme::accent_text(),
-    )
+    if theme::is_native() {
+        separator_rule(
+            &tr("message_row.new"),
+            theme::red().opacity(0.5),
+            theme::red(),
+        )
+    } else {
+        separator_pill(
+            &tr("message_row.new"),
+            theme::mention_background(false),
+            theme::accent_text(),
+        )
+    }
 }
 
 pub(super) fn deleted_tombstone(index: usize, undo_delete: SharedRowAction) -> Div {
@@ -412,7 +443,7 @@ fn bubble(
                 .px(px(BUBBLE_PADDING_X))
                 .py(px(bubble_padding_y(extras.compact)))
         })
-        .text_size(px(BODY_SIZE))
+        .text_size(px(theme::native_or(13., BODY_SIZE)))
         .line_height(relative(1.45));
     if row.deleted {
         return element

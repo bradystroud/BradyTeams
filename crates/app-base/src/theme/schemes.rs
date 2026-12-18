@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shade {
@@ -1041,6 +1042,239 @@ pub const ASF: ColorScheme = ColorScheme {
     },
 };
 
+pub const NATIVE_ID: &str = "native";
+
+/// The macOS look: AppKit's semantic colors (window and content backgrounds, label and
+/// separator grays) with the system accent. The accent here is the fallback; on macOS
+/// [`set_system_accent`] swaps in the one the user picked in System Settings.
+pub const NATIVE: ColorScheme = ColorScheme {
+    id: NATIVE_ID,
+    name: "Native (macOS)",
+    logo: None,
+    dark: Palette {
+        background: 0x161616,
+        surface: 0x1e1e1e,
+        surface_raised: 0x2c2c2e,
+        row_hover: 0x282828,
+        popup: 0x323234,
+        popup_hover: 0x3c3c3e,
+        popup_nested: 0x3a3a3c,
+        popup_nested_hover: 0x464648,
+        reply_surface: 0x232323,
+        border: 0x2f2f31,
+        border_strong: 0x48484a,
+        foreground: 0xe5e5e7,
+        text_strong: 0xd8d8dc,
+        text_soft: 0xc7c7cc,
+        text_muted: 0x98989d,
+        text_faint: 0x7f7f84,
+        accent: 0x0a6cff,
+        accent_text: 0x4da3ff,
+        accent_soft: 0x8ec5ff,
+        accent_strong: 0x0059d1,
+        on_accent: 0xffffff,
+        bubble_own: 0x1a3a63,
+        bubble_other: 0x3a3a3c,
+        reaction_on_own: 0x1f4a80,
+        mention_background: 0x1a2c44,
+        mention_background_own: 0x1f3d66,
+        own_meta: 0xa9bbd6,
+        own_read: 0x8ec5ff,
+        drop_background: 0x0a84ff14,
+        selection: 0x0a84ff66,
+        rule_own: 0x2a5a96,
+        badge_muted: 0x48484a,
+        toast_mention: 0x1a2c44,
+        green: 0x30d158,
+        red: 0xff453a,
+        red_soft: 0xff6961,
+        red_tint: 0xffa39e,
+        amber: 0xffb340,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..DARK_BASE
+    },
+    light: Palette {
+        background: 0xececec,
+        surface: 0xfefefe,
+        surface_raised: 0xf2f2f2,
+        row_hover: 0xf3f3f3,
+        popup: 0xffffff,
+        popup_hover: 0xebebeb,
+        popup_nested: 0xffffff,
+        popup_nested_hover: 0xe5e5e5,
+        reply_surface: 0xffffff,
+        border: 0xe2e2e2,
+        border_strong: 0xcfcfcf,
+        foreground: 0x1d1d1f,
+        text_strong: 0x2c2c2e,
+        text_soft: 0x3a3a3c,
+        text_muted: 0x6e6e73,
+        text_faint: 0x86868b,
+        accent: 0x0a6cff,
+        accent_text: 0x0062d6,
+        accent_soft: 0x0051b3,
+        accent_strong: 0x0064e1,
+        on_accent: 0xffffff,
+        bubble_own: 0xdbeaff,
+        bubble_other: 0xe9e9eb,
+        reaction_on_own: 0xc5ddff,
+        mention_background: 0xe8f1ff,
+        mention_background_own: 0xc5ddff,
+        own_meta: 0x4a5a73,
+        own_read: 0x0062d6,
+        drop_background: 0x0a6cff14,
+        selection: 0x0a6cff40,
+        rule_own: 0xb3d1ff,
+        badge_muted: 0xc7c7cc,
+        toast_mention: 0xe8f1ff,
+        green: 0x248a3d,
+        red: 0xd70015,
+        red_soft: 0xc00012,
+        red_tint: 0x9b000e,
+        amber: 0xb25000,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..LIGHT_BASE
+    },
+};
+
+/// The accent colors macOS reports for one shade: `NSColor.controlAccentColor` (buttons,
+/// focus rings) and `selectedContentBackgroundColor` (selected rows), as 0xRRGGBB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAccent {
+    pub accent: u32,
+    pub selected: u32,
+}
+
+/// The Native palettes rebuilt around the system accent, leaked once per accent change
+/// (a few hundred bytes, and the user rarely changes it). Null until macOS reported one.
+static NATIVE_LIGHT: AtomicPtr<Palette> = AtomicPtr::new(ptr::null_mut());
+static NATIVE_DARK: AtomicPtr<Palette> = AtomicPtr::new(ptr::null_mut());
+
+/// The accent the Native palettes were last rebuilt for, so a repeated report changes nothing.
+static SYSTEM_ACCENT: std::sync::Mutex<Option<(SystemAccent, SystemAccent)>> =
+    std::sync::Mutex::new(None);
+
+/// Rebuilds the Native scheme around the system accent. Returns false when it was already
+/// built for these colors.
+pub fn set_system_accent(light: SystemAccent, dark: SystemAccent) -> bool {
+    let mut current = SYSTEM_ACCENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *current == Some((light, dark)) {
+        return false;
+    }
+    *current = Some((light, dark));
+    let light = Box::leak(Box::new(with_accent(&NATIVE.light, light)));
+    let dark = Box::leak(Box::new(with_accent(&NATIVE.dark, dark)));
+    NATIVE_LIGHT.store(light, Ordering::Release);
+    NATIVE_DARK.store(dark, Ordering::Release);
+    true
+}
+
+fn system_palette(shade: Shade) -> Option<&'static Palette> {
+    let pointer = match shade {
+        Shade::Light => NATIVE_LIGHT.load(Ordering::Acquire),
+        Shade::Dark => NATIVE_DARK.load(Ordering::Acquire),
+        Shade::HighContrast => return None,
+    };
+    // SAFETY: the pointer is null or comes from `Box::leak` in `set_system_accent`, and a
+    // leaked palette is never freed or written again.
+    unsafe { pointer.as_ref() }
+}
+
+fn mix(first: u32, second: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((first >> shift) & 0xff) as f32;
+        let b = ((second >> shift) & 0xff) as f32;
+        ((a * amount + b * (1. - amount)).round() as u32).min(0xff) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn channel_light(hex: u32, shift: u32) -> f64 {
+    let value = f64::from((hex >> shift) & 0xff) / 255.;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(hex: u32) -> f64 {
+    0.2126 * channel_light(hex, 16)
+        + 0.7152 * channel_light(hex, 8)
+        + 0.0722 * channel_light(hex, 0)
+}
+
+fn contrast_ratio(first: u32, second: u32) -> f64 {
+    let (first, second) = (relative_luminance(first), relative_luminance(second));
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+/// Moves `color` toward black (light shade) or white (dark shade) until it reads at
+/// `minimum` against every ground.
+fn readable_on(color: u32, grounds: &[u32], dark: bool, minimum: f64) -> u32 {
+    let target = if dark { 0xffffff } else { 0x000000 };
+    (0..=20)
+        .map(|step| mix(target, color, step as f32 / 20.))
+        .find(|candidate| {
+            grounds
+                .iter()
+                .all(|ground| contrast_ratio(*candidate, *ground) >= minimum)
+        })
+        .unwrap_or(target)
+}
+
+/// The Native palette for `base`'s shade with every accent-derived color taken from `accent`.
+pub fn with_accent(base: &Palette, accent: SystemAccent) -> Palette {
+    let dark = base.shade.is_dark();
+    let grounds = [
+        base.background,
+        base.surface,
+        base.reply_surface,
+        base.row_hover,
+        base.surface_raised,
+        base.popup,
+        base.bubble_other,
+    ];
+    let tint = |amount: f32| mix(accent.accent, base.surface, amount);
+    let bubble_own = tint(if dark { 0.24 } else { 0.15 });
+    let accent_text = readable_on(
+        accent.accent,
+        &[grounds.as_slice(), &[bubble_own]].concat(),
+        dark,
+        3.5,
+    );
+    let accent_soft = readable_on(accent_text, &grounds, dark, 5.);
+    let own_meta = readable_on(
+        mix(accent.accent, base.text_muted, 0.25),
+        &[bubble_own],
+        dark,
+        4.,
+    );
+    let alpha = |color: u32, alpha: u32| (color << 8) | alpha;
+    Palette {
+        accent: accent.accent,
+        accent_text,
+        accent_soft,
+        accent_strong: accent.selected,
+        on_accent: 0xffffff,
+        bubble_own,
+        reaction_on_own: tint(if dark { 0.36 } else { 0.26 }),
+        mention_background: tint(if dark { 0.16 } else { 0.1 }),
+        mention_background_own: tint(if dark { 0.32 } else { 0.24 }),
+        own_meta,
+        own_read: accent_text,
+        drop_background: alpha(accent.accent, 0x14),
+        selection: alpha(accent.accent, if dark { 0x66 } else { 0x40 }),
+        rule_own: tint(if dark { 0.45 } else { 0.35 }),
+        toast_mention: tint(if dark { 0.16 } else { 0.1 }),
+        ..*base
+    }
+}
+
 pub const HIGH_CONTRAST: Palette = Palette {
     shade: Shade::HighContrast,
     background: 0x000000,
@@ -1094,6 +1328,23 @@ pub const HIGH_CONTRAST: Palette = Palette {
     ..DARK_BASE
 };
 
+/// The Native scheme is offered on macOS only: elsewhere it would promise a look (system
+/// font, vibrancy, accent) the platform cannot give it.
+#[cfg(target_os = "macos")]
+pub const SCHEMES: [&ColorScheme; 10] = [
+    &BRADY_TEAMS,
+    &NATIVE,
+    &OCEAN,
+    &FOREST,
+    &PLUM,
+    &GRAPHITE,
+    &TEAMS,
+    &RUSTY_TEAMS,
+    &SSW,
+    &ASF,
+];
+
+#[cfg(not(target_os = "macos"))]
 pub const SCHEMES: [&ColorScheme; 9] = [
     &BRADY_TEAMS,
     &OCEAN,
@@ -1143,7 +1394,20 @@ pub fn active_shade() -> Shade {
 }
 
 pub fn active_palette() -> &'static Palette {
-    active_scheme().palette(active_shade())
+    let scheme = active_scheme();
+    let shade = active_shade();
+    if scheme.id == NATIVE_ID
+        && let Some(palette) = system_palette(shade)
+    {
+        return palette;
+    }
+    scheme.palette(shade)
+}
+
+/// Whether the Native (macOS) scheme is the active one. Views use it for what a palette
+/// cannot express: the system font, vibrancy, selection pills and the message layout.
+pub fn is_native() -> bool {
+    active_scheme().id == NATIVE_ID
 }
 
 pub fn set_active_scheme(id: &str) {
@@ -1377,6 +1641,59 @@ mod tests {
                 scheme.id,
                 palette.shade
             );
+        }
+    }
+
+    #[test]
+    fn native_is_offered_on_macos_only() {
+        assert_eq!(scheme_by_id(NATIVE_ID).is_some(), cfg!(target_os = "macos"));
+    }
+
+    /// controlAccentColor for each accent in System Settings (light, dark), as macOS 15 reports it.
+    const MACOS_ACCENTS: [(u32, u32); 8] = [
+        (0x007aff, 0x0a84ff),
+        (0x953d96, 0xa550a7),
+        (0xf74f9e, 0xf74f9e),
+        (0xe0383e, 0xff5257),
+        (0xf7821b, 0xf7821b),
+        (0xffc600, 0xffc600),
+        (0x62ba46, 0x62ba46),
+        (0x989898, 0x8c8c8c),
+    ];
+
+    #[test]
+    fn every_system_accent_keeps_the_native_palettes_readable() {
+        for (light, dark) in MACOS_ACCENTS {
+            for (base, accent) in [(&NATIVE.light, light), (&NATIVE.dark, dark)] {
+                let system = SystemAccent {
+                    accent,
+                    selected: mix(accent, 0x000000, 0.8),
+                };
+                let palette = with_accent(base, system);
+                assert_eq!(palette.accent, accent);
+                assert_eq!(palette.accent_strong, system.selected);
+                assert_eq!(palette.surface, base.surface);
+                assert_eq!(palette.foreground, base.foreground);
+                let grounds = [
+                    palette.background,
+                    palette.surface,
+                    palette.reply_surface,
+                    palette.row_hover,
+                    palette.surface_raised,
+                    palette.popup,
+                    palette.bubble_other,
+                    palette.bubble_own,
+                ];
+                for ground in grounds {
+                    let ratio = contrast(palette.accent_text, ground);
+                    assert!(
+                        ratio >= 3.,
+                        "accent #{accent:06x}: accent_text is {ratio:.2}"
+                    );
+                }
+                assert!(contrast(palette.foreground, palette.bubble_own) >= 4.5);
+                assert!(contrast(palette.own_meta, palette.bubble_own) >= 3.);
+            }
         }
     }
 
