@@ -22,10 +22,8 @@ const SEARCH_GAP: f32 = 8.;
 const SHORTCUT_MIN_WIDTH: f32 = 200.;
 const SHORTCUT_HINT: &str = "Ctrl K";
 const APP_ICON_SIZE: f32 = 18.;
-/// A scheme logo, taller than the app icon because its mark has empty space around it.
+/// A scheme logo, taller than the app icon so that the words in a brand mark stay readable.
 const SCHEME_LOGO_HEIGHT: f32 = 26.;
-/// Width over height of a scheme logo (the SSW mark is 90 x 60).
-const SCHEME_LOGO_ASPECT: f32 = 1.5;
 /// Frame of one macOS traffic light button (14 x 14 since macOS 26).
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
 const TRAFFIC_LIGHT_LEFT: f32 = 9.;
@@ -69,7 +67,7 @@ fn scheme_logo() -> Option<Img> {
     Some(
         img(logo.for_shade(theme::shade()))
             .h(px(SCHEME_LOGO_HEIGHT))
-            .w(px(SCHEME_LOGO_HEIGHT * SCHEME_LOGO_ASPECT))
+            .w(px(SCHEME_LOGO_HEIGHT * logo.width_over_height()))
             .flex_none()
             .debug_selector(|| "shell/title-bar/scheme-logo".into()),
     )

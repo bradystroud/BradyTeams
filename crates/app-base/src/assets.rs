@@ -8,7 +8,7 @@ macro_rules! symbols {
     };
 }
 
-const SYMBOLS: [(&str, &[u8]); 211] = symbols![
+const SYMBOLS: [(&str, &[u8]); 213] = symbols![
     "account_circle",
     "add",
     "alarm",
@@ -18,6 +18,8 @@ const SYMBOLS: [(&str, &[u8]); 211] = symbols![
     "arrow_downward",
     "arrow_forward",
     "arrow_upward",
+    "asf_logo_dark",
+    "asf_logo_light",
     "assignment_turned_in",
     "asterisk",
     "attach_file",
