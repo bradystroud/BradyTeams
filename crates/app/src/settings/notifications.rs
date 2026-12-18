@@ -71,6 +71,17 @@ const HIDE_IN_CALLS: Toggle = Toggle {
     field: |settings| &mut settings.mute_in_calls,
 };
 
+/// Muting the window's org: a tenant rule, so it holds in every window that shows the org.
+fn org_mute_rows(cx: &App) -> Vec<AnyElement> {
+    let rows = super::profiles::mute_rows(cx);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(caption(tr("settings.profiles.this_org")).into_any_element())
+        .chain(rows.into_iter().map(IntoElement::into_any_element))
+        .collect()
+}
+
 pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
     let account = app.read(cx).account_chat_settings().notifications;
     let mut current = center.read(cx).settings().clone();
@@ -117,6 +128,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
                 test_center.update(cx, |center, cx| center.send_test_notification(cx))
             }),
         ))
+        .children(org_mute_rows(cx))
         .child(caption(tr("settings.caption.sound")))
         .child(notification_sound)
         .child(sound_row(

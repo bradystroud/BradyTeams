@@ -75,6 +75,13 @@ impl Orgs {
             .find(|org| org.guest && org.id == active && is_tenant_id(&org.id))
     }
 
+    /// The org the window shows: the active guest org, else the home org. `None` until the
+    /// account's org list is known.
+    pub fn active_org(&self) -> Option<&Org> {
+        self.active_guest()
+            .or_else(|| self.list.iter().find(|org| !org.guest))
+    }
+
     pub fn is_active(&self, org: &Org) -> bool {
         match self.active_guest() {
             Some(active) => active.id == org.id,
@@ -190,9 +197,11 @@ mod tests {
             loaded: false,
         };
         assert_eq!(orgs.database_file(), "cache.sqlite3");
+        assert_eq!(orgs.active_org(), Some(&orgs.list[0]));
         assert!(orgs.is_active(&orgs.list[0].clone()));
         orgs.activate(&orgs.list[1].clone());
         assert_eq!(orgs.database_file(), "cache-bbbb-02.sqlite3");
+        assert_eq!(orgs.active_org(), Some(&orgs.list[1]));
         assert!(orgs.is_active(&orgs.list[1].clone()));
         orgs.activate(&orgs.list[0].clone());
         assert_eq!(orgs.active, None);
@@ -228,6 +237,7 @@ mod tests {
         let guest = orgs.list[1].clone();
         assert_eq!(orgs.take_request(), OrgRequest::Opened(guest));
         assert_eq!(orgs.database_file(), "cache-bbbb-02.sqlite3");
+        assert_eq!(orgs.active_org(), Some(&orgs.list[1]));
         assert_eq!(orgs.requested, None);
 
         let home = orgs.list[0].clone();

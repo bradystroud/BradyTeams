@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -14,6 +15,9 @@ use crate::config::{
 };
 
 const CHOICE_FILE: &str = "rusty-teams-sign-in-browser";
+
+/// The org's own sign-in browser, which wins over the saved choice in this process.
+static PROCESS_CHOICE: OnceLock<SignInBrowser> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInBrowser {
@@ -33,6 +37,32 @@ fn choice_path() -> Option<PathBuf> {
 }
 
 impl SignInBrowser {
+    /// Makes `choice` the sign-in browser of this process instead of the saved one: the
+    /// browser a tenant rule names for the window's org. Only the first call counts.
+    pub fn use_for_this_process(choice: SignInBrowser) {
+        let _ = PROCESS_CHOICE.set(choice);
+    }
+
+    /// The browser this process signs in with: the org's own browser, else the saved choice.
+    pub fn current() -> SignInBrowser {
+        PROCESS_CHOICE
+            .get()
+            .cloned()
+            .unwrap_or_else(SignInBrowser::load)
+    }
+
+    /// The rule form of a choice: a program path, empty for Automatic.
+    pub fn rule_value(&self) -> String {
+        match self {
+            SignInBrowser::Automatic => String::new(),
+            SignInBrowser::Program(path) => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn from_rule_value(value: &str) -> SignInBrowser {
+        SignInBrowser::parse(value)
+    }
+
     pub fn load() -> SignInBrowser {
         choice_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -83,7 +113,7 @@ pub fn installed_browsers() -> Vec<InstalledBrowser> {
 pub fn uses_built_in_view(available: bool) -> bool {
     built_in_view_for(
         Platform::detect(),
-        &SignInBrowser::load(),
+        &SignInBrowser::current(),
         &crate::host::is_file,
         available,
     )
@@ -122,7 +152,7 @@ pub(crate) fn chosen_executable(platform: Platform, home: Option<&Path>) -> Opti
             .as_ref()
             .map(|dirs| dirs.data_dir()),
     );
-    if let SignInBrowser::Program(path) = SignInBrowser::load()
+    if let SignInBrowser::Program(path) = SignInBrowser::current()
         && crate::host::is_file(&path)
         && (flatpak_browser(&path).is_none() || !exports.is_empty())
     {
@@ -497,6 +527,18 @@ mod tests {
                 .map(|browser| browser.name.as_str()),
             Some("org.mozilla.firefox")
         );
+    }
+
+    #[test]
+    fn a_rule_value_round_trips() {
+        for choice in [
+            SignInBrowser::Automatic,
+            SignInBrowser::Program(PathBuf::from(
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            )),
+        ] {
+            assert_eq!(SignInBrowser::from_rule_value(&choice.rule_value()), choice);
+        }
     }
 
     #[test]

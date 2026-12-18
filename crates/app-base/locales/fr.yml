@@ -44,6 +44,27 @@ notice:
   personal_delete_unavailable: "Pas encore disponible sur Teams Free personnel : message non supprimé"
   personal_reply_unavailable: "Pas encore disponible sur Teams Free personnel : seuls les messages de conversation simples peuvent être envoyés"
 settings:
+  profiles:
+    nav: "Profils"
+    caption: "PROFILS D'ORGANISATION"
+    intro: "Paramètres pour une organisation"
+    intro_detail: "Un profil d'organisation s'applique dans chaque fenêtre et compte qui ouvre l'organisation. Activez « Cette organisation uniquement » à côté d'un paramètre pour l'enregistrer dans le profil de l'organisation de cette fenêtre. Un changement de navigateur de connexion s'applique au prochain démarrage."
+    this_window: "%{name} (cette fenêtre)"
+    none: "Aucun paramètre pour cette organisation"
+    clear: "Effacer"
+    empty: "Aucune organisation pour l'instant"
+    empty_detail: "Vos organisations apparaissent ici après la connexion."
+    org_only: "Cette organisation uniquement"
+    zoom: "Zoom"
+    zoom_detail: "%{percent} %. Modifiez-le avec les touches de zoom."
+    sign_in_browser: "Navigateur de connexion"
+    notifications_muted: "Notifications désactivées"
+    sounds_muted: "Sons désactivés"
+    this_org: "CETTE ORGANISATION"
+    mute_notifications: "Désactiver les notifications de %{name}"
+    mute_notifications_detail: "Ni bannières ni sons pour les messages de cette organisation, dans toutes les fenêtres"
+    mute_sounds: "Désactiver les sons de %{name}"
+    mute_sounds_detail: "Les bannières restent affichées, sans son"
   search:
     no_results: Aucun paramètre trouvé
   nav:

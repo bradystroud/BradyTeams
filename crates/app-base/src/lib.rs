@@ -55,6 +55,7 @@ pub mod status_choice;
 pub mod stickers;
 pub mod support;
 pub mod task_dialog;
+pub mod tenant_profiles;
 pub mod theme;
 pub mod translation;
 pub mod ui_locale;

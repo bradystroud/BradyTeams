@@ -35,6 +35,7 @@ mod quit;
 mod reopen_view;
 mod settings;
 mod sign_out;
+mod tenant_profile;
 mod video_player;
 mod views;
 #[cfg(target_os = "macos")]
@@ -306,6 +307,17 @@ fn main() {
     updater::clean_up_old_binary();
     let mut session = AccountSession::open(account, &arguments);
     let store = session.store.clone();
+    let mut tenant_profile = tenant_profile::TenantProfile::open(arguments.demo, session.org());
+    tenant_profile.adopt_saved_scheme(&store);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(value) = tenant_profile
+        .rule()
+        .and_then(|rule| rule.sign_in_browser.as_deref())
+    {
+        browser::SignInBrowser::use_for_this_process(browser::SignInBrowser::from_rule_value(
+            value,
+        ));
+    }
     let stored_diag = store
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -340,7 +352,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     let browser_on_exit = browser.clone();
-    let startup_zoom = appearance::load(&store).zoom;
+    let startup_zoom = tenant_profile.appearance(appearance::load(&store)).zoom;
     let platform = zoom::wrap(
         gpui_kit::platform::current_platform(false),
         startup_zoom,
@@ -388,6 +400,7 @@ fn main() {
             })
             .detach();
             theme::load_fonts(cx);
+            tenant_profile::install(tenant_profile, cx);
             active_appearance::install(&store, cx);
             active_appearance::override_for_session(arguments.scheme, arguments.theme, cx);
             message_layout::install(&store, cx);
@@ -434,6 +447,11 @@ fn main() {
             }
             if arguments.demo {
                 demo::start_session(&state, cx);
+                let org = state.read(cx).orgs.active_org().cloned();
+                tenant_profile::set_org(org, cx);
+                tenant_profile::seed_demo(cx);
+                active_appearance::reapply(cx);
+                active_appearance::override_for_session(arguments.scheme, arguments.theme, cx);
             }
             if let Some(events) = events {
                 events.forward(state.clone(), cx);

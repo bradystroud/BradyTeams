@@ -33,6 +33,27 @@ notice:
   refused_org_no_sign_in: "%{name} pide un inicio de sesión que BradyTeams aún no puede mostrar aquí, así que tu organización principal está abierta"
   refused_org: "El inicio de sesión en %{name} no ha terminado, así que tu organización principal está abierta. Cambia otra vez a %{name} para reintentarlo."
 settings:
+  profiles:
+    nav: "Perfiles"
+    caption: "PERFILES DE ORGANIZACIÓN"
+    intro: "Configuración para una organización"
+    intro_detail: "Un perfil de organización se aplica en cada ventana y cuenta que abre la organización. Activa \"Solo esta organización\" junto a una opción para guardarla en el perfil de la organización de esta ventana. Un cambio de navegador de inicio de sesión se aplica en el próximo inicio."
+    this_window: "%{name} (esta ventana)"
+    none: "Sin configuración para esta organización"
+    clear: "Borrar"
+    empty: "Aún no hay organizaciones"
+    empty_detail: "Tus organizaciones aparecen aquí después de iniciar sesión."
+    org_only: "Solo esta organización"
+    zoom: "Zoom"
+    zoom_detail: "%{percent} %. Cámbialo con las teclas de zoom."
+    sign_in_browser: "Navegador de inicio de sesión"
+    notifications_muted: "Notificaciones silenciadas"
+    sounds_muted: "Sonidos silenciados"
+    this_org: "ESTA ORGANIZACIÓN"
+    mute_notifications: "Silenciar notificaciones de %{name}"
+    mute_notifications_detail: "Sin banners ni sonidos para mensajes de esta organización, en todas las ventanas"
+    mute_sounds: "Silenciar sonidos de %{name}"
+    mute_sounds_detail: "Los banners se siguen mostrando, sin sonido"
   search:
     no_results: No se han encontrado ajustes
   nav:

@@ -13,6 +13,7 @@ mod help;
 mod mcp;
 mod nav;
 mod notifications;
+mod profiles;
 mod regional;
 mod rows;
 
