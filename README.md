@@ -69,6 +69,13 @@ Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>
 - One-click setup for Claude Code, Codex CLI, Copilot CLI, VS Code and Cursor
 - Hand a message to a coding-agent CLI from the message toolbar
 
+**Command line (`bteams`)**
+
+- Use the running app from a terminal or a script: `cargo install --path crates/bteams`
+- `bteams chats`, `bteams find <name>`, `bteams read <chat>`, `bteams send <chat> <text>`, `bteams react <chat> <message-id> like`, `bteams search <words>`, `bteams recent`, `bteams watch`, `bteams meetings`, `bteams transcript <meeting-chat-id>`
+- A chat is its id or a part of its name. `--json` prints the raw result. `bteams tools` and `bteams call <tool> '<json>'` reach every MCP tool
+- It is a client of the local MCP server: turn the server on and allow chats in Settings > MCP. Writing and "Review before sending" apply as they do for agents. On macOS the first run asks for keychain access to the MCP token: choose Always Allow
+
 **App**
 
 - Automatic updates on Windows, opt-in on Linux
@@ -195,6 +202,7 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 | `webkit` | Built-in WKWebView host and its CDP translation (macOS) |
 | `browser` | Chrome lifecycle and watchdog for the CDP transport |
 | `cli` | `teams-probe`, a read-only end-to-end check |
+| `bteams` | `bteams`, a command line for the running app through its MCP server |
 
 </details>
 
