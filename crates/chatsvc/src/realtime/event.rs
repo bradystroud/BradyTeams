@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::host::is_trouter_host;
 use crate::error::{Error, Result};
@@ -34,6 +35,8 @@ pub struct MessageEvent {
     pub conversation_id: Option<String>,
     pub message_id: Option<String>,
     pub received_at: DateTime<Utc>,
+    /// The new message as the chat service stores it, when the push carried it.
+    pub message: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +117,8 @@ enum Wire {
         sender_id: Option<String>,
         #[serde(rename = "senderName", default)]
         sender_name: Option<String>,
+        #[serde(default)]
+        message: Option<Value>,
     },
     Status {
         kind: StatusKind,
@@ -144,6 +149,7 @@ pub fn decode_payload(payload: &str) -> Result<RealtimeEvent> {
             typing,
             sender_id,
             sender_name,
+            message,
         } => {
             let received_at = DateTime::from_timestamp_millis(received_at)
                 .ok_or_else(|| Error::Decode("receivedAt out of range".into()))?;
@@ -164,6 +170,7 @@ pub fn decode_payload(payload: &str) -> Result<RealtimeEvent> {
             }
             Ok(RealtimeEvent::Message(MessageEvent {
                 resource_type: bounded(resource_type),
+                message: message.filter(|_| event_kind == EventKind::NewMessage),
                 kind: event_kind,
                 conversation_id,
                 message_id: message_id.map(bounded).filter(|value| !value.is_empty()),

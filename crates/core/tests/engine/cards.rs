@@ -222,7 +222,7 @@ async fn bot_messages_remember_their_application() {
     assert_eq!(record.sender_application_id.as_deref(), Some(BOT_GUID));
     assert_eq!(record.sender_id, None);
 }
-const PREVIEW_LINKS: &str =
+pub(crate) const PREVIEW_LINKS: &str =
     r#"[{"url":"https://a.example/x","preview":{"title":"Example"},"previewenabled":true}]"#;
 #[tokio::test]
 async fn links_from_the_chat_service_survive_the_next_graph_sync() {

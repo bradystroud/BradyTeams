@@ -313,6 +313,7 @@ pub(crate) fn read_event(conversation_id: Option<&str>) -> chatsvc::MessageEvent
         conversation_id: conversation_id.map(str::to_owned),
         message_id: None,
         received_at: base(),
+        message: None,
     }
 }
 #[tokio::test]
