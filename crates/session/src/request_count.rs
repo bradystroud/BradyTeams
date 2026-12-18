@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod tmp_routes;
+
 /// Checked in order: the first marker found in the URL names the family.
 const FAMILIES: [(&str, &str); 9] = [
     ("/conversationFolders", "csa folders"),
@@ -32,7 +34,9 @@ fn family_name(index: usize) -> &'static str {
 }
 
 pub(crate) fn note(url: &str) {
-    COUNTS[family_index(url)].fetch_add(1, Ordering::Relaxed);
+    let index = family_index(url);
+    COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    tmp_routes::note(family_name(index), url);
 }
 
 /// Requests sent since the last call, by family, most first; families without any are left out.
