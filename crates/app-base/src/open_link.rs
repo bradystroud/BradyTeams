@@ -62,6 +62,14 @@ pub fn open_url(cx: &mut App, raw: &str) {
     }
 }
 
+/// The app's page in System Settings > Notifications on macOS. The link is built here from the
+/// app's own bundle identifier, not taken from a message, so it does not go through the allow list.
+pub fn open_notification_settings(cx: &mut App, bundle_identifier: &str) {
+    cx.open_url(&format!(
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={bundle_identifier}"
+    ));
+}
+
 fn scheme_of(raw: &str) -> &str {
     raw.trim()
         .split_once(':')
