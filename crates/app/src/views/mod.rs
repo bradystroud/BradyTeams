@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod activity_panel;
 pub mod adaptive_card;
+pub mod add_account_dialog;
 pub mod add_people_dialog;
 pub mod announcement_banner;
 pub mod attachment_tray;

@@ -512,6 +512,7 @@ async fn org_list(
         match chatsvc::list_tenants(&home).await {
             Ok(tenants) => {
                 let mut orgs = Vec::with_capacity(tenants.len());
+                let mut shown = None;
                 for tenant in tenants {
                     let org = app_base::orgs::Org {
                         id: tenant.id,
@@ -522,12 +523,17 @@ async fn org_list(
                         Some(open) => *open == org.id,
                         None => !org.guest,
                     };
-                    if !open && refused_org.as_deref() != Some(org.id.as_str()) {
-                        let session = if org.guest {
+                    let session = || {
+                        if org.guest {
                             home.in_tenant(&org.id)
                         } else {
                             home.clone()
-                        };
+                        }
+                    };
+                    if open {
+                        shown = Some((org.id.clone(), tenant.user_id.clone(), session()));
+                    } else if refused_org.as_deref() != Some(org.id.as_str()) {
+                        let session = session();
                         tokio::spawn(crate::org_watch::watch(
                             session,
                             org.clone(),
@@ -537,7 +543,15 @@ async fn org_list(
                     }
                     orgs.push(org);
                 }
+                // With one org, no instance of the account watches it.
+                let several = orgs.len() > 1;
                 let _ = events.send(BackendEvent::Orgs(orgs));
+                if let Some((tenant_id, user_id, session)) = shown.filter(|_| several) {
+                    let claim = claim_shown_org(tenant_id, user_id, &session).await;
+                    // Held while the session's events have a reader, in practice until the process ends.
+                    events.closed().await;
+                    drop(claim);
+                }
                 return;
             }
             Err(error) => {
@@ -546,6 +560,32 @@ async fn org_list(
             }
         }
     }
+}
+
+/// Tells other instances of this account that this window shows the org, so their watch of it
+/// does not toast too. The user id is found the way [`crate::org_watch::watch`] finds it, so
+/// both sides name the same lock.
+async fn claim_shown_org(
+    tenant_id: String,
+    user_id: Option<String>,
+    session: &Session,
+) -> Option<app_base::open_org::OpenOrgClaim> {
+    let mut user_id = user_id;
+    // Graph can refuse while sign-in settles; without a claim the other instance toasts twice.
+    for _ in 0..ORG_LIST_ATTEMPTS {
+        if user_id.is_some() {
+            break;
+        }
+        user_id = crate::org_watch::own_object_id(session).await;
+        if user_id.is_none() {
+            tokio::time::sleep(CONNECT_RETRY).await;
+        }
+    }
+    let user_id = user_id?;
+    tokio::task::spawn_blocking(move || app_base::open_org::claim(&tenant_id, &user_id))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {

@@ -2045,7 +2045,7 @@ impl AppState {
                 cx.emit(AppEvent::Status);
             }
             BackendEvent::Orgs(list) => {
-                if !self.take_org_list(list) {
+                if !self.take_org_list(list, cx) {
                     return;
                 }
                 self.apply_recording_rights();

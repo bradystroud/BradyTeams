@@ -40,6 +40,8 @@ notice:
   generic_detail: "Something went wrong: %{detail}"
   refused_org_no_sign_in: "%{name} asks for a sign-in that BradyTeams cannot show here yet, so your home organization is open"
   refused_org: "Sign-in to %{name} did not finish, so your home organization is open. Switch to %{name} again to retry."
+  org_unknown: "This account has no organization named %{name}"
+  org_in_call: "Leave the call first, then open %{name}"
   personal_reaction_unavailable: "Not available on personal Teams Free yet: reaction not sent"
   personal_delete_unavailable: "Not available on personal Teams Free yet: message not deleted"
   personal_reply_unavailable: "Not available on personal Teams Free yet: only plain chat messages can be sent"
@@ -1260,6 +1262,13 @@ status_menu:
   view_account: View account
   sign_out: "Sign out"
   switch_account: Switch account
+  open_in_new_window: Open in new window
+  add_account: Add another account
+  add_account_name: Name for this account
+  add_account_hint: "It opens in a new window and asks you to sign in. Use lowercase letters, digits, - and _."
+  add_account_open: Open
+  add_account_invalid: "Use 1 to 32 characters: lowercase letters, digits, - and _."
+  add_account_this_window: This window already shows that account.
   set_status_message: Set status message
   resume_notifications: Resume notifications
   chat_list: Chat list

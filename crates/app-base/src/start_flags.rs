@@ -2,7 +2,7 @@
 //! keeps the other flags of the process but must not repeat these.
 use std::ffi::OsString;
 
-use crate::orgs::{OPEN_CONVERSATION_FLAG, REFUSED_ORG_FLAG};
+use crate::orgs::{OPEN_CONVERSATION_FLAG, ORG_FLAG, REFUSED_ORG_FLAG};
 
 pub const JOIN_FLAG: &str = "--join";
 pub const HANG_UP_FLAG: &str = "--hang-up";
@@ -10,13 +10,15 @@ pub const ADMIT_ALL_FLAG: &str = "--admit-all";
 pub const UNMUTE_FLAG: &str = "--unmute";
 pub const CALL_FLAG: &str = "--call";
 
-const ONE_SHOT_WITH_VALUE: [&str; 8] = [
+const ONE_SHOT_WITH_VALUE: [&str; 9] = [
     "--query",
     "--type",
     "--open",
     "--open-channel",
     OPEN_CONVERSATION_FLAG,
     REFUSED_ORG_FLAG,
+    // Saved in the orgs file at start, so a restart needs it no more.
+    ORG_FLAG,
     JOIN_FLAG,
     CALL_FLAG,
 ];
@@ -80,6 +82,8 @@ mod tests {
             "--demo",
             REFUSED_ORG_FLAG,
             "bbbb-02",
+            ORG_FLAG,
+            "Contoso",
             JOIN_FLAG,
             "https://teams.microsoft.com/l/meetup-join/x",
             "--switcher",

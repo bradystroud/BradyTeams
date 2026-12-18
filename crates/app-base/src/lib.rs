@@ -38,6 +38,7 @@ pub mod mac_update;
 pub mod native_dumps;
 pub mod notify;
 pub mod open_link;
+pub mod open_org;
 pub mod orgs;
 pub mod presence_link;
 pub mod read_state;

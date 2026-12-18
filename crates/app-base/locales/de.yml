@@ -40,6 +40,8 @@ notice:
   generic_detail: "Etwas ist schiefgelaufen: %{detail}"
   refused_org_no_sign_in: "%{name} verlangt eine Anmeldung, die BradyTeams hier noch nicht anzeigen kann, darum ist deine Stammorganisation geöffnet"
   refused_org: "Die Anmeldung bei %{name} wurde nicht abgeschlossen, darum ist deine Stammorganisation geöffnet. Wechsle erneut zu %{name}, um es nochmal zu versuchen."
+  org_unknown: "Dieses Konto hat keine Organisation namens %{name}"
+  org_in_call: "Verlasse zuerst den Anruf und öffne dann %{name}"
   personal_reaction_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Reaktion nicht gesendet"
   personal_delete_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Nachricht nicht gelöscht"
   personal_reply_unavailable: "Auf persönlichem Teams Free noch nicht verfügbar: Es können nur einfache Chat-Nachrichten gesendet werden"
@@ -1260,6 +1262,13 @@ status_menu:
   view_account: Konto anzeigen
   sign_out: "Abmelden"
   switch_account: Konto wechseln
+  open_in_new_window: In neuem Fenster öffnen
+  add_account: Weiteres Konto hinzufügen
+  add_account_name: Name für dieses Konto
+  add_account_hint: "Es öffnet sich in einem neuen Fenster und fragt nach deiner Anmeldung. Verwende Kleinbuchstaben, Ziffern, - und _."
+  add_account_open: Öffnen
+  add_account_invalid: "Verwende 1 bis 32 Zeichen: Kleinbuchstaben, Ziffern, - und _."
+  add_account_this_window: Dieses Fenster zeigt das Konto bereits.
   set_status_message: Statusmeldung festlegen
   resume_notifications: Benachrichtigungen fortsetzen
   chat_list: Chatliste
