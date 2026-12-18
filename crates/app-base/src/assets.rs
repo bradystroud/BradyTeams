@@ -8,7 +8,7 @@ macro_rules! symbols {
     };
 }
 
-const SYMBOLS: [(&str, &[u8]); 209] = symbols![
+const SYMBOLS: [(&str, &[u8]); 213] = symbols![
     "account_circle",
     "add",
     "alarm",
@@ -18,6 +18,8 @@ const SYMBOLS: [(&str, &[u8]); 209] = symbols![
     "arrow_downward",
     "arrow_forward",
     "arrow_upward",
+    "asf_logo_dark",
+    "asf_logo_light",
     "assignment_turned_in",
     "asterisk",
     "attach_file",
@@ -179,6 +181,8 @@ const SYMBOLS: [(&str, &[u8]); 209] = symbols![
     "spellcheck",
     "spinner_arc",
     "spinner_track",
+    "ssw_logo_dark",
+    "ssw_logo_light",
     "star",
     "star_fill",
     "status_available",

@@ -7,7 +7,7 @@ use gpui_kit::*;
 mod schemes;
 
 pub use schemes::{
-    ColorScheme, HIGH_CONTRAST, Palette, SCHEMES, Shade, active_palette as palette,
+    ColorScheme, HIGH_CONTRAST, Palette, SCHEMES, SchemeLogo, Shade, active_palette as palette,
     active_scheme as scheme, active_shade as shade, default_scheme, palettes, scheme_by_id,
     set_active_scheme, set_active_shade, set_thread_scheme, set_thread_shade,
 };

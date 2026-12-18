@@ -94,8 +94,34 @@ pub struct Palette {
 pub struct ColorScheme {
     pub id: &'static str,
     pub name: &'static str,
+    /// A brand mark the title bar shows beside the app name, so a window in this scheme is easy
+    /// to tell apart from a window of another profile.
+    pub logo: Option<SchemeLogo>,
     pub dark: Palette,
     pub light: Palette,
+}
+
+/// Asset paths of one logo, for dark and for light grounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemeLogo {
+    pub dark: &'static str,
+    pub light: &'static str,
+    /// Width and height of the SVG view box. Both variants share it.
+    pub size: (u16, u16),
+}
+
+impl SchemeLogo {
+    pub fn width_over_height(self) -> f32 {
+        f32::from(self.size.0) / f32::from(self.size.1)
+    }
+
+    pub fn for_shade(self, shade: Shade) -> &'static str {
+        if shade.is_dark() {
+            self.dark
+        } else {
+            self.light
+        }
+    }
 }
 
 impl ColorScheme {
@@ -182,6 +208,7 @@ const LIGHT_BASE: Palette = Palette {
 pub const BRADY_TEAMS: ColorScheme = ColorScheme {
     id: "bradyteams",
     name: "BradyTeams",
+    logo: None,
     dark: Palette {
         background: 0x12141a,
         surface: 0x181a20,
@@ -273,6 +300,7 @@ pub const BRADY_TEAMS: ColorScheme = ColorScheme {
 pub const OCEAN: ColorScheme = ColorScheme {
     id: "ocean",
     name: "Ocean",
+    logo: None,
     dark: Palette {
         background: 0x111619,
         surface: 0x181c1f,
@@ -364,6 +392,7 @@ pub const OCEAN: ColorScheme = ColorScheme {
 pub const FOREST: ColorScheme = ColorScheme {
     id: "forest",
     name: "Forest",
+    logo: None,
     dark: Palette {
         background: 0x121615,
         surface: 0x181c1b,
@@ -455,6 +484,7 @@ pub const FOREST: ColorScheme = ColorScheme {
 pub const PLUM: ColorScheme = ColorScheme {
     id: "plum",
     name: "Plum",
+    logo: None,
     dark: Palette {
         background: 0x161218,
         surface: 0x1c191e,
@@ -546,6 +576,7 @@ pub const PLUM: ColorScheme = ColorScheme {
 pub const GRAPHITE: ColorScheme = ColorScheme {
     id: "graphite",
     name: "Graphite",
+    logo: None,
     dark: Palette {
         background: 0x0f0f10,
         surface: 0x161617,
@@ -637,6 +668,7 @@ pub const GRAPHITE: ColorScheme = ColorScheme {
 pub const RUSTY_TEAMS: ColorScheme = ColorScheme {
     id: "rusty-teams",
     name: "Ember",
+    logo: None,
     dark: Palette {
         background: 0x0f0f10,
         surface: 0x161617,
@@ -728,6 +760,7 @@ pub const RUSTY_TEAMS: ColorScheme = ColorScheme {
 pub const TEAMS: ColorScheme = ColorScheme {
     id: "teams",
     name: "Teams",
+    logo: None,
     dark: Palette {
         background: 0x0a0a0a,
         surface: 0x1f1f1f,
@@ -816,6 +849,198 @@ pub const TEAMS: ColorScheme = ColorScheme {
     },
 };
 
+pub const SSW: ColorScheme = ColorScheme {
+    id: "ssw",
+    name: "SSW",
+    logo: Some(SchemeLogo {
+        dark: "symbols/ssw_logo_dark.svg",
+        light: "symbols/ssw_logo_light.svg",
+        size: (90, 60),
+    }),
+    dark: Palette {
+        background: 0x111111,
+        surface: 0x171717,
+        surface_raised: 0x262626,
+        row_hover: 0x1f1f1f,
+        popup: 0x2e2e2e,
+        popup_hover: 0x3a3a3a,
+        popup_nested: 0x3c3c3c,
+        popup_nested_hover: 0x494949,
+        reply_surface: 0x1b1b1b,
+        border: 0x2a2a2a,
+        border_strong: 0x444444,
+        foreground: 0xf5f5f5,
+        text_strong: 0xe5e5e5,
+        text_soft: 0xd6d6d6,
+        text_muted: 0xaaaaaa,
+        text_faint: 0x8f8f8f,
+        accent: 0xcc4141,
+        accent_text: 0xeb6b6b,
+        accent_soft: 0xf5b5b5,
+        accent_strong: 0xa83232,
+        on_accent: 0xffffff,
+        bubble_own: 0x4a1f1f,
+        bubble_other: 0x262626,
+        reaction_on_own: 0x6b2c2c,
+        mention_background: 0x3a2424,
+        mention_background_own: 0x3d1515,
+        own_meta: 0xd9a8a8,
+        own_read: 0xf5b5b5,
+        drop_background: 0xcc414114,
+        selection: 0xcc414166,
+        rule_own: 0x6e2b2b,
+        badge_muted: 0x444444,
+        toast_mention: 0x2e1818,
+        green: 0x22c55e,
+        red: 0xef4444,
+        red_soft: 0xf87171,
+        red_tint: 0xfca5a5,
+        amber: 0xfbbf24,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..DARK_BASE
+    },
+    light: Palette {
+        background: 0xebebeb,
+        surface: 0xf5f5f5,
+        surface_raised: 0xffffff,
+        row_hover: 0xfafafa,
+        popup: 0xffffff,
+        popup_hover: 0xf2f2f2,
+        popup_nested: 0xffffff,
+        popup_nested_hover: 0xececec,
+        reply_surface: 0xfafafa,
+        border: 0xe3e3e3,
+        border_strong: 0xd1d1d1,
+        foreground: 0x1a1a1a,
+        text_strong: 0x262626,
+        text_soft: 0x333333,
+        text_muted: 0x5e5e5e,
+        text_faint: 0x707070,
+        accent: 0xcc4141,
+        accent_text: 0xb33636,
+        accent_soft: 0x8f2a2a,
+        accent_strong: 0xa83232,
+        on_accent: 0xffffff,
+        bubble_own: 0xfbe3e3,
+        bubble_other: 0xffffff,
+        reaction_on_own: 0xf2c4c4,
+        mention_background: 0xfcebeb,
+        mention_background_own: 0xf2c4c4,
+        own_meta: 0x7a4444,
+        own_read: 0xb33636,
+        drop_background: 0xcc414114,
+        selection: 0xcc414140,
+        rule_own: 0xedbdbd,
+        badge_muted: 0xd1d1d1,
+        toast_mention: 0xfcebeb,
+        green: 0x16a34a,
+        red: 0xc81e1e,
+        red_soft: 0xb91c1c,
+        red_tint: 0x991b1b,
+        amber: 0xc27c0e,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..LIGHT_BASE
+    },
+};
+
+pub const ASF: ColorScheme = ColorScheme {
+    id: "asf",
+    name: "ASF",
+    logo: Some(SchemeLogo {
+        dark: "symbols/asf_logo_dark.svg",
+        light: "symbols/asf_logo_light.svg",
+        size: (540, 245),
+    }),
+    dark: Palette {
+        background: 0x05152b,
+        surface: 0x081d38,
+        surface_raised: 0x112c50,
+        row_hover: 0x0d2648,
+        popup: 0x14315a,
+        popup_hover: 0x1a3a66,
+        popup_nested: 0x1b3c69,
+        popup_nested_hover: 0x224576,
+        reply_surface: 0x0a2140,
+        border: 0x15304f,
+        border_strong: 0x2a4a72,
+        foreground: 0xfffdf3,
+        text_strong: 0xf2efe4,
+        text_soft: 0xe0ddd2,
+        text_muted: 0xa9b4c4,
+        text_faint: 0x8c99ad,
+        accent: 0x105aff,
+        accent_text: 0x7aa5ff,
+        accent_soft: 0xb8cfff,
+        accent_strong: 0x0a47d1,
+        on_accent: 0xffffff,
+        bubble_own: 0x0f2f66,
+        bubble_other: 0x112c50,
+        reaction_on_own: 0x1a4590,
+        mention_background: 0x16305a,
+        mention_background_own: 0x0b2552,
+        own_meta: 0xa8c0ea,
+        own_read: 0xb8cfff,
+        drop_background: 0x105aff14,
+        selection: 0x105aff66,
+        rule_own: 0x24468a,
+        badge_muted: 0x2a4a72,
+        toast_mention: 0x0f2a52,
+        green: 0x22c55e,
+        red: 0xef4444,
+        red_soft: 0xf87171,
+        red_tint: 0xfca5a5,
+        amber: 0xffd44d,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..DARK_BASE
+    },
+    light: Palette {
+        background: 0xebe7dd,
+        surface: 0xf6f3ea,
+        surface_raised: 0xfffdf3,
+        row_hover: 0xfbf9f1,
+        popup: 0xfffdf3,
+        popup_hover: 0xf4f1e6,
+        popup_nested: 0xfffdf3,
+        popup_nested_hover: 0xefebe0,
+        reply_surface: 0xfaf8f0,
+        border: 0xe0dbcd,
+        border_strong: 0xcdc7b6,
+        foreground: 0x061a33,
+        text_strong: 0x0b2240,
+        text_soft: 0x1c3050,
+        text_muted: 0x4f5c6e,
+        text_faint: 0x6b7482,
+        accent: 0x105aff,
+        accent_text: 0x0d4fe0,
+        accent_soft: 0x0a3a9e,
+        accent_strong: 0x0a47d1,
+        on_accent: 0xffffff,
+        bubble_own: 0xdfe8fb,
+        bubble_other: 0xfffdf3,
+        reaction_on_own: 0xc3d5fa,
+        mention_background: 0xe6eefc,
+        mention_background_own: 0xc3d5fa,
+        own_meta: 0x3e5274,
+        own_read: 0x0d4fe0,
+        drop_background: 0x105aff14,
+        selection: 0x105aff40,
+        rule_own: 0xb9cdf5,
+        badge_muted: 0xcdc7b6,
+        toast_mention: 0xe6eefc,
+        green: 0x16a34a,
+        red: 0xc81e1e,
+        red_soft: 0xb91c1c,
+        red_tint: 0x991b1b,
+        amber: 0xc27c0e,
+        close_button_hover: 0xc42b1c,
+        close_button_pressed: 0xb5271a,
+        ..LIGHT_BASE
+    },
+};
+
 pub const HIGH_CONTRAST: Palette = Palette {
     shade: Shade::HighContrast,
     background: 0x000000,
@@ -869,7 +1094,7 @@ pub const HIGH_CONTRAST: Palette = Palette {
     ..DARK_BASE
 };
 
-pub const SCHEMES: [&ColorScheme; 7] = [
+pub const SCHEMES: [&ColorScheme; 9] = [
     &BRADY_TEAMS,
     &OCEAN,
     &FOREST,
@@ -877,6 +1102,8 @@ pub const SCHEMES: [&ColorScheme; 7] = [
     &GRAPHITE,
     &TEAMS,
     &RUSTY_TEAMS,
+    &SSW,
+    &ASF,
 ];
 
 static ACTIVE_SCHEME: AtomicUsize = AtomicUsize::new(0);
@@ -991,6 +1218,67 @@ mod tests {
         assert_eq!(TEAMS.light.bubble_own, 0xe8ebfa);
         assert_eq!(TEAMS.light.foreground, 0x242424);
         assert_eq!(TEAMS.light.background, 0xebebeb);
+    }
+
+    #[test]
+    fn a_scheme_logo_is_a_bundled_asset_for_each_shade() {
+        use gpui_kit::AssetSource as _;
+        for scheme in SCHEMES {
+            let Some(logo) = scheme.logo else { continue };
+            for shade in Shade::ALL {
+                let bytes = crate::assets::AppAssets
+                    .load(logo.for_shade(shade))
+                    .unwrap();
+                assert!(
+                    bytes.is_some_and(|bytes| bytes.starts_with(b"<svg")),
+                    "{}",
+                    scheme.id
+                );
+            }
+        }
+        assert_eq!(
+            SSW.logo.unwrap().for_shade(Shade::Light),
+            "symbols/ssw_logo_light.svg"
+        );
+        assert_eq!(
+            ASF.logo.unwrap().for_shade(Shade::Dark),
+            "symbols/asf_logo_dark.svg"
+        );
+        assert_eq!(
+            ASF.logo.unwrap().for_shade(Shade::HighContrast),
+            "symbols/asf_logo_dark.svg"
+        );
+    }
+
+    #[test]
+    fn a_scheme_logo_size_matches_its_svg_view_box() {
+        use gpui_kit::AssetSource as _;
+        for scheme in SCHEMES {
+            let Some(logo) = scheme.logo else { continue };
+            let (width, height) = logo.size;
+            for shade in [Shade::Dark, Shade::Light] {
+                let bytes = crate::assets::AppAssets
+                    .load(logo.for_shade(shade))
+                    .unwrap()
+                    .unwrap();
+                let svg = std::str::from_utf8(&bytes).unwrap();
+                let view_box = svg.split("viewBox=\"").nth(1).unwrap();
+                let numbers: Vec<f32> = view_box
+                    .split('"')
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|number| number.parse().unwrap())
+                    .collect();
+                assert_eq!(
+                    (numbers[2].round(), numbers[3].round()),
+                    (f32::from(width), f32::from(height)),
+                    "{}",
+                    scheme.id
+                );
+            }
+        }
+        assert!((ASF.logo.unwrap().width_over_height() - 540. / 245.).abs() < 1e-6);
     }
 
     #[test]
