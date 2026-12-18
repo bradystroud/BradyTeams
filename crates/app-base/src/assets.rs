@@ -8,7 +8,7 @@ macro_rules! symbols {
     };
 }
 
-const SYMBOLS: [(&str, &[u8]); 209] = symbols![
+const SYMBOLS: [(&str, &[u8]); 211] = symbols![
     "account_circle",
     "add",
     "alarm",
@@ -179,6 +179,8 @@ const SYMBOLS: [(&str, &[u8]); 209] = symbols![
     "spellcheck",
     "spinner_arc",
     "spinner_track",
+    "ssw_logo_dark",
+    "ssw_logo_light",
     "star",
     "star_fill",
     "status_available",

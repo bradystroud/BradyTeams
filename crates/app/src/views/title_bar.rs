@@ -22,6 +22,10 @@ const SEARCH_GAP: f32 = 8.;
 const SHORTCUT_MIN_WIDTH: f32 = 200.;
 const SHORTCUT_HINT: &str = "Ctrl K";
 const APP_ICON_SIZE: f32 = 18.;
+/// A scheme logo, taller than the app icon because its mark has empty space around it.
+const SCHEME_LOGO_HEIGHT: f32 = 26.;
+/// Width over height of a scheme logo (the SSW mark is 90 x 60).
+const SCHEME_LOGO_ASPECT: f32 = 1.5;
 /// Frame of one macOS traffic light button (14 x 14 since macOS 26).
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
 const TRAFFIC_LIGHT_LEFT: f32 = 9.;
@@ -57,6 +61,18 @@ pub fn app_icon_image(app_icon: AppIcon) -> Arc<Image> {
     IMAGES[index]
         .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, app_icon.png().to_vec())))
         .clone()
+}
+
+/// The active scheme's brand mark, so each profile's window shows whose it is.
+fn scheme_logo() -> Option<Img> {
+    let logo = theme::scheme().logo?;
+    Some(
+        img(logo.for_shade(theme::shade()))
+            .h(px(SCHEME_LOGO_HEIGHT))
+            .w(px(SCHEME_LOGO_HEIGHT * SCHEME_LOGO_ASPECT))
+            .flex_none()
+            .debug_selector(|| "shell/title-bar/scheme-logo".into()),
+    )
 }
 
 fn mode_pill(label: String) -> Div {
@@ -272,6 +288,7 @@ impl RenderOnce for TitleBarRow {
                     .text_color(theme::text())
                     .child(app_base::APP_NAME),
             )
+            .children(scheme_logo())
             .children(self.account.map(account_pill))
             .children(self.mode_label.map(mode_pill));
         let trailing = h_flex()
