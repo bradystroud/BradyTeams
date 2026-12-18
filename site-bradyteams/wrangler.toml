@@ -1,0 +1,14 @@
+# Static site on Workers (assets only, no script). Deploy from this folder with
+# Brady's personal Cloudflare account; see README.md.
+name = "bradyteams"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "bradyteams.stroud.dev", custom_domain = true },
+]
+
+[assets]
+directory = "./public"
+not_found_handling = "404-page"
+html_handling = "auto-trailing-slash"
