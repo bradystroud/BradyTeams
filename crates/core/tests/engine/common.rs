@@ -131,6 +131,10 @@ pub(crate) struct Fake {
     pub(crate) chats_fail: Mutex<bool>,
     pub(crate) muted_fails: Mutex<bool>,
     pub(crate) link_pages: Mutex<Vec<chatsvc::MessageLinks>>,
+    /// The chat service reactions; `None` answers as a client without that read.
+    pub(crate) emotions: Mutex<Option<Vec<chatsvc::MessageEmotions>>>,
+    /// When set, the reactions read answers only after a notification.
+    pub(crate) emotions_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) link_page_calls: Mutex<Vec<String>>,
     pub(crate) links_put: Mutex<Vec<(String, String)>>,
     pub(crate) link_info_calls: Mutex<usize>,
@@ -1140,6 +1144,23 @@ impl Remote for Handle {
             .unwrap()
             .push(conversation.conversation_id());
         Ok(self.link_pages.lock().unwrap().clone())
+    }
+
+    async fn message_emotions(
+        &self,
+        _conversation: &chatsvc::ConversationRef,
+        _newest_message_id: &str,
+        _page_size: usize,
+    ) -> Result<Vec<chatsvc::MessageEmotions>> {
+        let gate = self.emotions_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        self.emotions
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(teams_core::Error::Unsupported("chat service reactions"))
     }
 
     async fn set_message_links(&self, target: &MessageTarget, links_json: &str) -> Result<()> {

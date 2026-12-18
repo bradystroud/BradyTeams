@@ -1738,3 +1738,103 @@ async fn a_pushed_message_gets_its_links_after_the_read() {
     assert_eq!(records["1700"].links_json, super::cards::PREVIEW_LINKS);
     assert!(!engine.attach_message_links(CHAT, "1700").await);
 }
+fn bob_likes(message_id: &str) -> chatsvc::MessageEmotions {
+    chatsvc::MessageEmotions {
+        message_id: message_id.to_owned(),
+        reactions: vec![chatsvc::EmotionReaction {
+            key: "like".to_owned(),
+            user_id: Some("user-bob".to_owned()),
+            time_ms: Some(1_700_000_000_000),
+        }],
+    }
+}
+
+/// Answers the gated reactions read once the read announced its messages.
+async fn open_gate_when_announced(
+    engine: &SyncEngine<Handle>,
+    events: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+    gate: &tokio::sync::Notify,
+) -> String {
+    loop {
+        // Before the reactions answer: a read that waits for them never gets here.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("messages announced before the reactions answer")
+            .unwrap();
+        if let CoreEvent::MessagesChanged { conversation_id } = event
+            && conversation_id == CHAT
+        {
+            break;
+        }
+    }
+    let stored = engine
+        .store()
+        .messages_by_id(CHAT, &["m0003".to_owned()])
+        .unwrap();
+    gate.notify_one();
+    stored["m0003"].reactions_json.clone()
+}
+
+#[tokio::test]
+async fn a_read_shows_its_messages_before_their_reactions_answer() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(3));
+    let engine = chat_engine(&fake, small_pages()).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.emotions_gate.lock().unwrap() = Some(gate.clone());
+    *fake.emotions.lock().unwrap() = Some(vec![bob_likes("m0003")]);
+    let mut events = engine.subscribe();
+
+    let (delta, shown) = tokio::join!(
+        engine.fetch_newer(CHAT),
+        open_gate_when_announced(&engine, &mut events, &gate)
+    );
+
+    assert!(!shown.contains("user-bob"));
+    let delta = delta.unwrap();
+    let added: Vec<_> = delta
+        .added
+        .iter()
+        .filter(|record| record.message_id == "m0003")
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert!(added[0].reactions_json.contains("user-bob"));
+    assert!(delta.updated.is_empty());
+    let stored = engine
+        .store()
+        .messages_by_id(CHAT, &["m0003".to_owned()])
+        .unwrap();
+    assert!(stored["m0003"].reactions_json.contains("user-bob"));
+}
+
+#[tokio::test]
+async fn a_read_keeps_the_stored_reactions_until_the_reactions_answer() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(3));
+    let engine = chat_engine(&fake, small_pages()).await;
+    *fake.emotions.lock().unwrap() = Some(vec![bob_likes("m0003")]);
+    engine.fetch_newer(CHAT).await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.emotions_gate.lock().unwrap() = Some(gate.clone());
+    fake.set_chat_messages(vec![
+        message(1, 1, "<p>n1</p>"),
+        message(2, 2, "<p>n2</p>"),
+        message(3, 3, "<p>n3</p>"),
+        message(4, 4, "<p>n4</p>"),
+    ]);
+    let mut events = engine.subscribe();
+
+    let (delta, shown) = tokio::join!(
+        engine.fetch_newer(CHAT),
+        open_gate_when_announced(&engine, &mut events, &gate)
+    );
+
+    assert!(shown.contains("user-bob"));
+    let delta = delta.unwrap();
+    assert!(
+        delta
+            .updated
+            .iter()
+            .all(|record| record.message_id != "m0003")
+    );
+}

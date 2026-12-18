@@ -101,6 +101,29 @@ impl Delta {
         }
     }
 
+    /// A later write to the same read: a message added by the read stays added, in its newer version.
+    fn absorb_completion(&mut self, completion: Delta) {
+        for record in completion.added {
+            self.updated
+                .retain(|known| known.message_id != record.message_id);
+            self.added.push(record);
+        }
+        for record in completion.updated {
+            match self
+                .added
+                .iter_mut()
+                .find(|known| known.message_id == record.message_id)
+            {
+                Some(known) => *known = record,
+                None => {
+                    self.updated
+                        .retain(|known| known.message_id != record.message_id);
+                    self.updated.push(record);
+                }
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.updated.is_empty()
     }
@@ -616,13 +639,38 @@ impl<R: Remote> SyncEngine<R> {
                 delta_link: None,
             },
         };
-        let mut collected = collected;
-        self.apply_chat_emotions(conversation_id, &mut collected)
-            .await;
-        let covered = covered_fetched.filter(|_| has_next);
-        collected.extend(self.meeting_activities(conversation_id, covered).await);
-        let delta = self.ingest_with(conversation_id, collected, false, true)?;
+        // The messages show before the reads that only complete them: each read takes a round trip.
+        // Until then a stored message keeps its reactions, which have the skin tones Graph leaves out.
+        let mut completed = collected.clone();
+        let ids: Vec<String> = collected
+            .iter()
+            .map(|record| record.message_id.clone())
+            .collect();
+        let stored = self.store.messages_by_id(conversation_id, &ids)?;
+        for record in &mut collected {
+            if let Some(stored) = stored.get(&record.message_id) {
+                record.reactions_json.clone_from(&stored.reactions_json);
+            }
+        }
+        let mut delta = self.ingest_with(conversation_id, collected.clone(), false, true)?;
         self.store.set_sync_state(conversation_id, &state)?;
+        self.announce(conversation_id, !delta.is_empty());
+        let covered = covered_fetched.filter(|_| has_next);
+        let ((), activities) = tokio::join!(
+            self.apply_chat_emotions(conversation_id, &mut completed),
+            self.meeting_activities(conversation_id, covered)
+        );
+        let mut changed: Vec<MessageRecord> = completed
+            .into_iter()
+            .zip(&collected)
+            .filter(|(completed, first)| completed.reactions_json != first.reactions_json)
+            .map(|(completed, _)| completed)
+            .collect();
+        changed.extend(activities);
+        if !changed.is_empty() {
+            let completion = self.ingest_with(conversation_id, changed, false, true)?;
+            delta.absorb_completion(completion);
+        }
         Ok(delta)
     }
 
