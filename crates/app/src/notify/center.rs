@@ -793,8 +793,7 @@ impl NotificationCenter {
         let audible =
             outcome.plays_sound(throttle_allows) || (decision.urgent_sound && throttle_allows);
         if let Some(user_id) = incoming.sender_id.clone() {
-            self.app
-                .update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
+            source.update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
         }
         // Notification Center plays the macOS sound itself, which Focus can silence. It needs no
         // download, so it plays in the demo too.

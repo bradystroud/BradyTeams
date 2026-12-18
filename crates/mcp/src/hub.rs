@@ -526,8 +526,12 @@ impl AgentHub {
             return;
         };
         self.save_free_writing(&state);
+        let policy = state.policy.clone();
+        drop(state);
+        // The store is asked without the lock, because the UI thread takes that lock too.
         let closes_access =
-            removed.from_user && !state.policy.can_read_stored(&self.store, conversation_id);
+            removed.from_user && !policy.can_read_stored(&self.store, conversation_id);
+        let mut state = self.lock();
         push_event(
             &mut state,
             EventKind::FreeWritingChanged {
