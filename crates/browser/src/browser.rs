@@ -173,6 +173,17 @@ pub fn tenant_start_url(tenant_id: &str) -> Option<String> {
     tenant_url(tenant_id, false)
 }
 
+/// The page script of [`Browser::teams_guest_sign_in_ready`], for a page this crate does not
+/// drive; [`guest_sign_in_ready`] reads its answer. `None` when `realm` is not a tenant id.
+pub fn guest_sign_in_expression(realm: &str, since_ms: u64) -> Option<String> {
+    tenant_start_url(realm)?;
+    Some(crate::sign_in_ready::guest_page_expression(realm, since_ms))
+}
+
+pub fn guest_sign_in_ready(value: &Value) -> bool {
+    crate::sign_in_ready::guest_sign_in_ready(value)
+}
+
 fn tenant_url(tenant_id: &str, mcas: bool) -> Option<String> {
     let is_tenant_id = !tenant_id.is_empty()
         && tenant_id

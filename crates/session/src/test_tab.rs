@@ -4,28 +4,41 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::app::App;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::events::{TabChannel, TabCommand};
 use crate::transport::{BoxFuture, Diagnosis, OpenedTab, Transport};
 
-/// A Teams tab that answers each `Runtime.evaluate` with the next scripted value.
-/// Without a value left the evaluation stays pending, like a stuck page.
+/// A Teams tab that answers each `Runtime.evaluate` with the next scripted answer.
+/// Without an answer left the evaluation stays pending, like a stuck page.
 #[derive(Default)]
 pub(crate) struct ScriptedTab {
-    answers: Arc<Mutex<VecDeque<Value>>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
     expressions: Arc<Mutex<Vec<String>>>,
+}
+
+enum Answer {
+    Value(Value),
+    /// The page is not the app's, as the built-in view reports a sign-in page.
+    NoAppTab,
 }
 
 impl ScriptedTab {
     pub(crate) fn answering(answers: Vec<Value>) -> Arc<Self> {
         Arc::new(ScriptedTab {
-            answers: Arc::new(Mutex::new(answers.into())),
+            answers: Arc::new(Mutex::new(answers.into_iter().map(Answer::Value).collect())),
             expressions: Arc::default(),
         })
     }
 
     pub(crate) fn push(&self, answer: Value) {
-        self.answers.lock().unwrap().push_back(answer);
+        self.answers
+            .lock()
+            .unwrap()
+            .push_back(Answer::Value(answer));
+    }
+
+    pub(crate) fn push_no_app_tab(&self) {
+        self.answers.lock().unwrap().push_back(Answer::NoAppTab);
     }
 
     pub(crate) fn expressions(&self) -> Vec<String> {
@@ -70,7 +83,10 @@ impl Transport for ScriptedTab {
                     );
                     let next = answers.lock().unwrap().pop_front();
                     match next {
-                        Some(value) => command.respond(Ok(json!({"result": {"value": value}}))),
+                        Some(Answer::Value(value)) => {
+                            command.respond(Ok(json!({"result": {"value": value}})))
+                        }
+                        Some(Answer::NoAppTab) => command.respond(Err(Error::NoAppTab)),
                         None => stuck.push(command),
                     }
                 }

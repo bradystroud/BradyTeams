@@ -1,6 +1,7 @@
-//! Which browser the app signs in with. The user picks one in Settings; Automatic takes the
-//! system's default browser when it is Chromium- or Firefox-based, else the first one installed.
-//! The choice lives in a file beside the browser profiles, since every org shares them.
+//! Which browser the app signs in with. The user picks one in Settings. On macOS 26 and later
+//! Automatic is the app's built-in WebKit view; elsewhere it takes the system's default browser
+//! when it is Chromium- or Firefox-based, else the first one installed. The choice lives in a
+//! file beside the browser profiles, since every org shares them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +77,33 @@ pub fn installed_browsers() -> Vec<InstalledBrowser> {
     )
 }
 
-/// The browser Automatic stands for.
+/// Whether the Teams session runs in the app's built-in web view rather than a browser: macOS
+/// with Automatic, or with a chosen browser that is no longer installed, while the view is
+/// `available` there (`webkit::available`, macOS 26 and later).
+pub fn uses_built_in_view(available: bool) -> bool {
+    built_in_view_for(
+        Platform::detect(),
+        &SignInBrowser::load(),
+        &crate::host::is_file,
+        available,
+    )
+}
+
+fn built_in_view_for(
+    platform: Platform,
+    saved: &SignInBrowser,
+    exists: &dyn Fn(&Path) -> bool,
+    available: bool,
+) -> bool {
+    platform == Platform::Macos
+        && available
+        && match saved {
+            SignInBrowser::Automatic => true,
+            SignInBrowser::Program(path) => !exists(path),
+        }
+}
+
+/// The browser Automatic stands for on Linux, and on macOS without the built-in view.
 pub fn automatic_browser(installed: &[InstalledBrowser]) -> Option<&InstalledBrowser> {
     automatic_in(Platform::detect(), installed)
 }
@@ -280,6 +307,49 @@ mod tests {
             [("Helium", Engine::Chromium), ("Zen", Engine::Firefox)]
         );
         assert_eq!(found[1].path, PathBuf::from(installed[0]));
+    }
+
+    #[test]
+    fn automatic_on_macos_is_the_built_in_view_where_it_is_available() {
+        let chrome = SignInBrowser::Program(PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ));
+        let installed = |path: &Path| path.starts_with("/Applications/Google Chrome.app");
+        let missing = |_: &Path| false;
+        let automatic = SignInBrowser::Automatic;
+        assert!(built_in_view_for(
+            Platform::Macos,
+            &automatic,
+            &installed,
+            true
+        ));
+        assert!(!built_in_view_for(
+            Platform::Macos,
+            &chrome,
+            &installed,
+            true
+        ));
+        assert!(built_in_view_for(Platform::Macos, &chrome, &missing, true));
+        // macOS 14 and 15: Automatic is a browser, and so is a chosen one that is gone.
+        assert!(!built_in_view_for(
+            Platform::Macos,
+            &automatic,
+            &installed,
+            false
+        ));
+        assert!(!built_in_view_for(
+            Platform::Macos,
+            &chrome,
+            &missing,
+            false
+        ));
+        assert!(!built_in_view_for(
+            Platform::Linux,
+            &automatic,
+            &installed,
+            true
+        ));
+        assert!(!built_in_view_for(Platform::Linux, &chrome, &missing, true));
     }
 
     #[test]

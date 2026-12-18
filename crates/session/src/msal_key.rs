@@ -2,7 +2,9 @@
 //!
 //! MSAL.js encrypts its localStorage cache with a key held in the session cookie
 //! `msal.cache.encryption`. A session cookie dies with the page, so every restart made MSAL create
-//! a new key, drop the cache and ask for sign-in again. While the page is signed in, the cookie
+//! a new key, drop the cache and ask for sign-in again. After "Keep me signed in" (`kmsi` or
+//! `dvc_dmjd` in the ID token's `signin_state`) MSAL does not encrypt the cache at all: its tokens,
+//! the refresh token included, are plain JSON in the profile's local storage (ADR 0043). While the page is signed in, the cookie
 //! gets an expiry instead; the key then sits in the profile next to the cache it protects, which
 //! the profile already holds. The managed Chromium path also does this once more on a graceful
 //! stop as a second chance. A Firefox sign-in browser, driven over WebDriver BiDi, writes the same

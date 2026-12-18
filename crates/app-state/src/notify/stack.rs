@@ -420,6 +420,40 @@ impl ToastStack {
         Some(self.toasts.remove(index))
     }
 
+    /// Puts back a toast that was taken out with [`ToastStack::remove`], as a new toast with its
+    /// own timer. Used when the OS notification center refuses a notification. A chat message
+    /// joins the chat's toast if one is up, as a new message would.
+    pub fn readmit(&mut self, mut toast: ToastModel, now: Instant) -> u64 {
+        let joins = toast.agent.is_none() && !toast.status_change && toast.org.is_none();
+        if joins
+            && let Some(existing) = self.toasts.iter_mut().find(|existing| {
+                existing.takes_new_messages() && existing.conversation_id == toast.conversation_id
+            })
+        {
+            existing.count += toast.count;
+            existing.mentions_me |= toast.mentions_me;
+            existing.urgent |= toast.urgent;
+            existing.message_id = toast.message_id;
+            existing.sender_id = toast.sender_id;
+            existing.sender_name = toast.sender_name;
+            existing.preview = toast.preview;
+            let mention = existing.mentions_me;
+            existing.timer.restart(now, mention);
+            return existing.id;
+        }
+        self.next_id += 1;
+        toast.id = self.next_id;
+        toast.queued = self.toasts.len() >= MAX_VISIBLE;
+        toast.dismissed = false;
+        toast.hovered = false;
+        toast.reply = ReplyState::Closed;
+        toast.reply_text.clear();
+        toast.timer = ToastTimer::new(now, toast.mentions_me || toast.agent.is_some());
+        toast.fade = Fade::new(0., 1., now, FADE_IN, Curve::Linear);
+        self.toasts.push(toast);
+        self.next_id
+    }
+
     pub fn remove_conversation(&mut self, conversation_id: &str) -> Vec<u64> {
         let matches =
             |toast: &ToastModel| toast.agent.is_none() && toast.conversation_id == conversation_id;
@@ -779,5 +813,38 @@ mod tests {
         let message_id = stack.push(&incoming("a", false), now).id;
         assert_eq!(stack.remove_conversation("a"), vec![message_id]);
         assert!(stack.get(agent_id).is_some());
+    }
+
+    #[test]
+    fn a_readmitted_toast_comes_back_fresh_under_a_new_id() {
+        let mut stack = ToastStack::default();
+        let now = Instant::now();
+        let id = stack.push(&incoming("a", true), now).id;
+        let mut taken = stack.remove(id).unwrap();
+        taken.dismissed = true;
+        let later = now + Duration::from_secs(30);
+        let readmitted = stack.readmit(taken, later);
+        assert_ne!(readmitted, id);
+        let toast = stack.get(readmitted).unwrap();
+        assert!(!toast.dismissed && !toast.queued && toast.mentions_me);
+        assert!(!toast.timer.expired(later + MESSAGE_DURATION));
+        assert!(toast.timer.expired(later + MENTION_DURATION));
+        assert!(stack.push(&incoming("b", false), later).id > readmitted);
+    }
+
+    #[test]
+    fn readmitted_messages_of_one_chat_join_one_toast() {
+        let mut stack = ToastStack::default();
+        let now = Instant::now();
+        let first = stack.push(&incoming("a", false), now).id;
+        let first = stack.remove(first).unwrap();
+        let second = stack.push(&incoming("a", true), now).id;
+        let second = stack.remove(second).unwrap();
+        let shown = stack.readmit(first, now);
+        assert_eq!(stack.readmit(second, now), shown);
+        let toast = stack.get(shown).unwrap();
+        assert_eq!(toast.count, 2);
+        assert!(toast.mentions_me);
+        assert_eq!(stack.visible().len(), 1);
     }
 }

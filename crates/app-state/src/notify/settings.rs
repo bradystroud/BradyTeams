@@ -1,6 +1,6 @@
 use store::Store;
 
-use super::rules::{Corner, Settings};
+use super::rules::{Corner, NotificationStyle, Settings};
 use super::sounds::{AlertSound, Ringtone, RingtoneAssignments, RingtoneCallType};
 
 const META_KEY: &str = "notifications.settings";
@@ -57,6 +57,7 @@ fn serialize(settings: &Settings) -> String {
             "mute_in_calls".to_owned(),
             settings.mute_in_calls.to_string(),
         ),
+        ("style".to_owned(), settings.style.key().to_owned()),
     ]
     .into_iter()
     .chain(ringtones)
@@ -85,6 +86,9 @@ fn parse(text: &str) -> Settings {
             "show_in_tray" => settings.show_in_tray = flag,
             "close_to_tray" => settings.close_to_tray = flag,
             "mute_in_calls" => settings.mute_in_calls = flag,
+            "style" => {
+                settings.style = NotificationStyle::from_key(value).unwrap_or_default();
+            }
             _ => set_ringtone(&mut sounds.ringtones, key, value),
         }
     }
@@ -120,6 +124,7 @@ mod tests {
             show_in_tray: false,
             close_to_tray: false,
             mute_in_calls: true,
+            style: NotificationStyle::InApp,
             sounds: SoundSettings {
                 notification_sound: false,
                 notification_sound_type: AlertSound::Ping,
@@ -156,6 +161,19 @@ mod tests {
     fn empty_or_garbage_gives_defaults() {
         assert_eq!(parse(""), Settings::default());
         assert_eq!(parse("junk\ncorner=nowhere"), Settings::default());
+        assert_eq!(parse("style=bubbles"), Settings::default());
+    }
+
+    #[test]
+    fn the_style_defaults_to_notification_center_on_macos_only() {
+        let expected = if cfg!(target_os = "macos") {
+            NotificationStyle::Native
+        } else {
+            NotificationStyle::InApp
+        };
+        assert_eq!(parse("").style, expected);
+        assert_eq!(parse("style=in_app").style, NotificationStyle::InApp);
+        assert_eq!(parse("style=native").style, NotificationStyle::Native);
     }
 
     #[test]

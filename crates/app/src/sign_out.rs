@@ -1,7 +1,8 @@
 //! Sign out from the account menu, as in Teams.
 //!
-//! The session lives in the sign-in browser profile (ADR 0003), and the account's chats, drafts
-//! and local settings live in the cache databases. Neither can be removed while this process
+//! The session lives in the sign-in browser profile (ADR 0003), on macOS also in the built-in
+//! view's sealed snapshot and its Keychain key (ADR 0043), and the account's chats, drafts and
+//! local settings live in the cache databases. None of them can be removed while this process
 //! holds them, so signing out leaves a marker file and restarts. The next start removes the
 //! profile and the account's files before it opens anything, then shows the sign-in as on a
 //! first start. During a call the app hangs up first, like quitting does.
@@ -25,13 +26,14 @@ const MARKER_FILE: &str = "sign-out-pending";
 const CREDENTIALS_FILE: &str = "sign-out-credentials.json";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
-const ACCOUNT_ENTRIES: [&str; 6] = [
+const ACCOUNT_ENTRIES: [&str; 7] = [
     app_base::orgs::ORGS_FILE,
     app_base::account_context::CONTEXT_FILE,
     app_base::account_context::OS_SSO_REFUSED_FILE,
     "images",
     "images-personal",
     "banners",
+    crate::notify::native::PICTURE_FOLDER,
 ];
 /// The WebView2 profiles of both contexts, in the data folder (Windows has no managed
 /// Chromium profile). Must match `WEBVIEW_FOLDER` in `crates/app/src/main.rs`.
@@ -156,7 +158,12 @@ fn restart(state: &Entity<AppState>, cx: &mut App) {
             spawned.map(|_| ())
         });
     match result {
-        Ok(()) => cx.quit(),
+        Ok(()) => {
+            // Senders, chat titles and message texts would stay in Notification Center.
+            #[cfg(target_os = "macos")]
+            app_base::notify::platform::remove_all_delivered("sign-out");
+            cx.quit()
+        }
         Err(error) => {
             app_base::diagnostics::record(format!("sign-out: restart failed: {error}"));
             let text = tr("notice.generic_detail").replace("%{detail}", &error.to_string());
@@ -173,23 +180,44 @@ fn marker_path(account: &Account) -> Option<PathBuf> {
 
 /// Runs at start, before the store, the orgs and the sign-in browser open: after a sign-out,
 /// removes the session and the account's files of both contexts. Linux and macOS find their
-/// sign-in browser profiles themselves, Windows the WebView2 folders.
+/// sign-in browser profiles themselves, Windows the WebView2 folders. macOS also removes the
+/// built-in view's data stores, which WebKit allows only while no view uses them: on the main
+/// thread, before the view starts.
 ///
 /// When something cannot be removed the marker stays, so the next start tries again (up to
 /// [`MAX_ATTEMPTS`] starts). Returns the text key of the notice the window shows then.
 pub fn finish_pending(account: &Account) -> Option<&'static str> {
     let marker = marker_path(account).filter(|marker| marker.exists())?;
     let data_dir = marker.parent()?;
-    let attempt = attempts(&std::fs::read_to_string(&marker).unwrap_or_default()) + 1;
+    let mut pending = read_pending(&std::fs::read_to_string(&marker).unwrap_or_default());
+    pending.attempt += 1;
+    #[cfg(target_os = "macos")]
+    let retired = retired_generation(&mut pending, data_dir);
+    // Counted before the try, so a start that crashes in it still uses up an attempt.
+    let counted = write_pending(&marker, &pending);
+    if let Err(error) = &counted {
+        app_base::diagnostics::record(format!("sign-out: marker not updated: {error}"));
+    }
+    #[cfg(target_os = "macos")]
+    let retire_failed = retired
+        .and_then(|retired| retire_webkit_generation(data_dir, retired))
+        .err();
+    let attempt = pending.attempt;
     app_base::diagnostics::record(format!("sign-out: finishing, attempt {attempt}"));
-    let failed = remove_account(account, data_dir, attempt >= MAX_ATTEMPTS);
+    // Again, for a sign-out whose process ended before it could.
+    #[cfg(target_os = "macos")]
+    app_base::notify::platform::remove_all_delivered("sign-out");
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut failed = remove_account(account, data_dir, &pending, attempt >= MAX_ATTEMPTS);
+    #[cfg(target_os = "macos")]
+    failed.extend(retire_failed);
     if failed.is_empty() {
         let _ = std::fs::remove_file(&marker);
         app_base::diagnostics::record("sign-out: account removed from this device");
         return None;
     }
     let failed = failed.join("; ");
-    if attempt < MAX_ATTEMPTS && std::fs::write(&marker, attempt.to_string()).is_ok() {
+    if attempt < MAX_ATTEMPTS && counted.is_ok() {
         app_base::diagnostics::record(format!("sign-out: tries again on the next start: {failed}"));
         return Some("sign_out.incomplete");
     }
@@ -200,8 +228,56 @@ pub fn finish_pending(account: &Account) -> Option<&'static str> {
     Some("sign_out.given_up")
 }
 
-fn attempts(marker_text: &str) -> u32 {
-    marker_text.trim().parse().unwrap_or(0)
+/// What the marker keeps between the starts that try to finish one sign-out.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Pending {
+    /// The starts that tried so far.
+    #[serde(default)]
+    attempt: u32,
+    /// The built-in view's store generation this sign-out retires (macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webkit_generation: Option<u64>,
+}
+
+/// The sign-out writes an empty marker; a marker from before the JSON form holds the count.
+fn read_pending(marker_text: &str) -> Pending {
+    serde_json::from_str(marker_text).unwrap_or_else(|_| Pending {
+        attempt: marker_text.trim().parse().unwrap_or(0),
+        webkit_generation: None,
+    })
+}
+
+fn write_pending(marker: &Path, pending: &Pending) -> std::io::Result<()> {
+    let json = serde_json::to_vec(pending).map_err(std::io::Error::other)?;
+    std::fs::write(marker, json)
+}
+
+/// The built-in view's store generation this sign-out retires: the one the marker names, else
+/// the account's current one, which the marker names from now on.
+#[cfg(target_os = "macos")]
+fn retired_generation(pending: &mut Pending, data_dir: &Path) -> Result<u64, String> {
+    if let Some(generation) = pending.webkit_generation {
+        return Ok(generation);
+    }
+    let generation = crate::webkit_store::generation_in(data_dir).map_err(|error| {
+        format!("built-in sign-in view: store generation not readable: {error}")
+    })?;
+    pending.webkit_generation = Some(generation);
+    Ok(generation)
+}
+
+/// Moves the account off the retired generation, so its stores are never opened again even
+/// when WebKit will not remove them. Done on every try: the marker names `retired` first.
+#[cfg(target_os = "macos")]
+fn retire_webkit_generation(data_dir: &Path, retired: u64) -> Result<(), String> {
+    let current = crate::webkit_store::generation_in(data_dir).map_err(|error| {
+        format!("built-in sign-in view: store generation not readable: {error}")
+    })?;
+    if current != retired {
+        return Ok(());
+    }
+    crate::webkit_store::retire(data_dir, retired)
+        .map_err(|error| format!("built-in sign-in view: store generation not moved on: {error}"))
 }
 
 /// Removes the session, the account's files of both contexts and its secrets in the OS
@@ -210,9 +286,16 @@ fn attempts(marker_text: &str) -> u32 {
 /// A cache whose list of calendar accounts cannot be read stays for the next start, since
 /// only it names their secrets. On the `last_try` it goes anyway: the chats in it matter
 /// more than a secret left in the keyring.
-fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<String> {
+fn remove_account(
+    account: &Account,
+    data_dir: &Path,
+    pending: &Pending,
+    last_try: bool,
+) -> Vec<String> {
     #[cfg(windows)]
     let _ = account;
+    #[cfg(not(target_os = "macos"))]
+    let _ = pending;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let running = stop_sign_in_browsers(account);
@@ -225,7 +308,22 @@ fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<Str
                 .collect();
         }
     }
-    let (mut failed, unreadable) = remove_credentials(data_dir, delete_credential, KEYRING_WAIT);
+    #[cfg(target_os = "macos")]
+    let webkit_stores: Vec<uuid::Uuid> = pending
+        .webkit_generation
+        .map(|generation| crate::webkit_store::store_ids(account, generation).to_vec())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let webkit::SessionItems {
+        secrets: webkit_secrets,
+        files: webkit_files,
+    } = webkit::session_items(&webkit_stores, data_dir);
+    #[cfg(target_os = "macos")]
+    let also = webkit_secrets.into_iter().map(Credential::Secret).collect();
+    #[cfg(not(target_os = "macos"))]
+    let also = Vec::new();
+    let (mut failed, unreadable) =
+        remove_credentials(data_dir, also, delete_credential, KEYRING_WAIT);
     // Listed after the caches were read: opening one may have left its journal files.
     let mut targets = account_paths(data_dir);
     if !last_try {
@@ -235,10 +333,18 @@ fn remove_account(account: &Account, data_dir: &Path, last_try: bool) -> Vec<Str
     targets.extend(browser_profiles(account));
     #[cfg(windows)]
     targets.extend(WEBVIEW_FOLDERS.map(|name| data_dir.join(name)));
+    #[cfg(target_os = "macos")]
+    targets.extend(webkit_files);
     failed.extend(
         remove_all(&targets, Instant::now() + REMOVE_WAIT)
             .into_iter()
             .map(|(path, error)| format!("{}: {error}", path.display())),
+    );
+    #[cfg(target_os = "macos")]
+    failed.extend(
+        webkit::remove_data_stores(&webkit_stores, REMOVE_WAIT)
+            .into_iter()
+            .map(|(store, error)| format!("built-in sign-in view store {store}: {error}")),
     );
     failed
 }
@@ -291,8 +397,9 @@ enum Credential {
     Caldav(String),
     /// The refresh token of a Google Calendar account.
     Google(String),
-    /// A keyring entry of a cache database (`Store::secret_entries`): the MCP token, the API
-    /// key of an agent.
+    /// A keyring entry of the app's service: one a cache database names
+    /// (`Store::secret_entries`), such as the MCP token or an agent's API key, or the key of the
+    /// built-in view's session snapshot.
     Secret(String),
 }
 
@@ -308,18 +415,20 @@ fn delete_credential(credential: &Credential) -> Result<(), String> {
     }
 }
 
-/// Removes the account's secrets from the OS keyring: those the caches in `data_dir` name and
-/// those an earlier start left in the retry list. The ones still there are written to the
-/// retry list before the caches go.
+/// Removes the account's secrets from the OS keyring: `also`, those the caches in `data_dir`
+/// name and those an earlier start left in the retry list. The ones still there are written to
+/// the retry list before the caches go.
 ///
 /// Returns what could not be removed, and the caches whose secrets could not be listed.
 fn remove_credentials(
     data_dir: &Path,
+    also: Vec<Credential>,
     delete: impl Fn(&Credential) -> Result<(), String> + Send + 'static,
     wait: Duration,
 ) -> (Vec<String>, Vec<PathBuf>) {
     let retry_list = data_dir.join(CREDENTIALS_FILE);
     let (mut credentials, unreadable) = listed_credentials(&account_paths(data_dir));
+    credentials.extend(also);
     credentials.extend(read_retry_list(&retry_list));
     credentials.sort();
     credentials.dedup();
@@ -556,9 +665,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CREDENTIALS_FILE, Credential, account_paths, attempts, belongs_to_cache, custom_session,
-        delete_credentials, is_account_entry, read_retry_list, remove, remove_all,
-        remove_credentials,
+        CREDENTIALS_FILE, Credential, Pending, account_paths, belongs_to_cache, custom_session,
+        delete_credentials, is_account_entry, read_pending, read_retry_list, remove, remove_all,
+        remove_credentials, write_pending,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -628,7 +737,9 @@ mod tests {
             seen.lock().unwrap().push(credential.clone());
             Ok(())
         };
-        let (failed, unreadable) = remove_credentials(root.path(), delete, WAIT);
+        let vault = Credential::Secret("webkit-cookies.store".to_owned());
+        let (failed, unreadable) =
+            remove_credentials(root.path(), vec![vault.clone()], delete, WAIT);
         assert!(failed.is_empty(), "{failed:?}");
         assert!(unreadable.is_empty());
         assert_eq!(
@@ -637,7 +748,8 @@ mod tests {
                 caldav("dav-1"),
                 caldav("dav-2"),
                 google("google-1"),
-                google("google-2")
+                google("google-2"),
+                vault
             ]
         );
         assert!(!root.path().join(CREDENTIALS_FILE).exists());
@@ -651,7 +763,7 @@ mod tests {
             Credential::Google(_) => Err("keyring locked".to_owned()),
             _ => Ok(()),
         };
-        let (failed, _) = remove_credentials(root.path(), refuse_google, WAIT);
+        let (failed, _) = remove_credentials(root.path(), Vec::new(), refuse_google, WAIT);
         assert_eq!(failed, ["1 keyring secrets not removed: keyring locked"]);
         let retry_list = root.path().join(CREDENTIALS_FILE);
         assert_eq!(read_retry_list(&retry_list), [google("google-1")]);
@@ -668,7 +780,7 @@ mod tests {
             seen.lock().unwrap().push(credential.clone());
             Ok(())
         };
-        let (failed, _) = remove_credentials(root.path(), delete, WAIT);
+        let (failed, _) = remove_credentials(root.path(), Vec::new(), delete, WAIT);
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(*deleted.lock().unwrap(), [google("google-1")]);
         assert!(!retry_list.exists());
@@ -716,7 +828,7 @@ mod tests {
         cache_with_calendar_accounts(root.path(), "cache.sqlite3", "dav-1", "google-1");
         let broken = root.path().join("cache-aaaa-01.sqlite3");
         std::fs::write(&broken, b"not a database").unwrap();
-        let (failed, unreadable) = remove_credentials(root.path(), |_| Ok(()), WAIT);
+        let (failed, unreadable) = remove_credentials(root.path(), Vec::new(), |_| Ok(()), WAIT);
         assert_eq!(unreadable, std::slice::from_ref(&broken));
         assert_eq!(failed.len(), 1);
         assert!(failed[0].ends_with("calendar accounts not readable"));
@@ -743,9 +855,21 @@ mod tests {
 
     #[test]
     fn counts_the_starts_that_tried() {
-        assert_eq!(attempts(""), 0);
-        assert_eq!(attempts("2\n"), 2);
-        assert_eq!(attempts("junk"), 0);
+        let count = |text: &str| read_pending(text).attempt;
+        assert_eq!(count(""), 0);
+        assert_eq!(count("2\n"), 2);
+        assert_eq!(count("junk"), 0);
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("marker");
+        let pending = Pending {
+            attempt: 2,
+            webkit_generation: Some(7),
+        };
+        write_pending(&marker, &pending).unwrap();
+        assert_eq!(
+            read_pending(&std::fs::read_to_string(&marker).unwrap()),
+            pending
+        );
     }
 
     #[test]
@@ -840,6 +964,56 @@ mod tests {
             ]);
         }
         assert_eq!(names, expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sign_out_moves_the_built_in_view_to_a_store_it_never_used() {
+        use crate::webkit_store::{GENERATION_FILE, generation_in};
+        let root = tempfile::tempdir().unwrap();
+        // Every try of the same sign-out retires the same generation, once.
+        let mut pending = Pending::default();
+        let retired = super::retired_generation(&mut pending, root.path()).unwrap();
+        assert_eq!((retired, pending.webkit_generation), (0, Some(0)));
+        super::retire_webkit_generation(root.path(), retired).unwrap();
+        super::retire_webkit_generation(root.path(), retired).unwrap();
+        assert_eq!(super::retired_generation(&mut pending, root.path()), Ok(0));
+        assert_eq!(generation_in(root.path()).unwrap(), 1);
+        // The generation outlives the sign-out that removes the account's files.
+        assert!(!is_account_entry(GENERATION_FILE));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sign_out_removes_the_snapshots_and_their_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let store = webkit::data_store_id("work", None, 0);
+        let file = webkit::snapshot_file(&store);
+        for name in [format!("{file}.partial"), file] {
+            std::fs::write(root.path().join(name), b"sealed").unwrap();
+        }
+        let items = webkit::session_items(&[store], root.path());
+        assert_eq!(
+            items.secrets,
+            [
+                format!("webkit-session-key.{store}"),
+                format!("webkit-cookies.{store}"),
+            ]
+        );
+        assert!(remove_all(&items.files, Instant::now() + WAIT).is_empty());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_generation_that_cannot_be_read_keeps_the_sign_out_pending() {
+        use crate::webkit_store::GENERATION_FILE;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(GENERATION_FILE)).unwrap();
+        let mut pending = Pending::default();
+        assert!(super::retired_generation(&mut pending, root.path()).is_err());
+        assert_eq!(pending.webkit_generation, None);
+        assert!(super::retire_webkit_generation(root.path(), 0).is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

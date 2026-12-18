@@ -101,8 +101,20 @@ pub(crate) fn with_keyring_entry<T: Send>(
     })
 }
 
-/// Removes one keyring entry named by [`Store::secret_entries`]. One that is already gone
-/// counts as removed.
+/// Reads a keyring entry that no database names, such as the built-in view's cookies; `None`
+/// when it was never saved.
+pub fn load_secret_entry(entry: &str) -> Result<Option<String>> {
+    Backend::Keyring.load(entry)
+}
+
+/// Saves a keyring entry that no database names. Its owner removes it with
+/// [`delete_secret_entry`].
+pub fn save_secret_entry(entry: &str, secret: &str) -> Result<()> {
+    Backend::Keyring.save(entry, secret)
+}
+
+/// Removes one keyring entry named by [`Store::secret_entries`] or saved with
+/// [`save_secret_entry`]. One that is already gone counts as removed.
 pub fn delete_secret_entry(entry: &str) -> Result<()> {
     with_keyring_entry(SERVICE, entry, |entry| match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),

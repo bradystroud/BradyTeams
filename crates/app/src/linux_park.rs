@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use session::Transport as _;
 
-const PARK_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const PARK_DELAY: Duration = Duration::from_secs(60);
 const PARK_POLL: Duration = Duration::from_secs(15);
 /// How long the navigation to the park page may take before it counts as not landed.
 const PARK_SETTLE: Duration = Duration::from_secs(10);

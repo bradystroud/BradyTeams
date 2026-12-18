@@ -370,7 +370,8 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
 }
 
 /// The browser the Teams session runs in. Changing it restarts the app, which stops the old
-/// browser on the way out and starts the new one.
+/// browser on the way out and starts the new one. On macOS Automatic is the built-in WebKit
+/// view (ADR 0043).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sign_in_browser_row() -> AnyElement {
     use std::sync::LazyLock;
@@ -382,15 +383,26 @@ fn sign_in_browser_row() -> AnyElement {
         browser::automatic_browser(&INSTALLED).map(|browser| browser.name.clone())
     });
 
+    // Whether the built-in window runs on this macOS (26 and later); `None` on Linux.
+    #[cfg(target_os = "macos")]
+    let built_in = Some(webkit::available());
+    #[cfg(not(target_os = "macos"))]
+    let built_in = None;
     let saved = SignInBrowser::load();
     let automatic_label = match AUTOMATIC.as_deref() {
+        _ if built_in == Some(true) => tr("settings.general.sign_in_browser_built_in"),
         Some(name) => format!(
             "{} ({name})",
             tr("settings.general.sign_in_browser_automatic")
         ),
         None => tr("settings.general.sign_in_browser_automatic"),
     };
-    let options = std::iter::once((SignInBrowser::Automatic, automatic_label)).chain(
+    let detail = match built_in {
+        Some(true) => tr("settings.general.sign_in_browser_detail_macos"),
+        Some(false) => tr("settings.general.sign_in_browser_detail_macos_without_built_in"),
+        None => tr("settings.general.sign_in_browser_detail"),
+    };
+    let options = std::iter::once((SignInBrowser::Automatic, automatic_label.clone())).chain(
         INSTALLED.iter().map(|browser| {
             (
                 SignInBrowser::Program(browser.path.clone()),
@@ -418,11 +430,11 @@ fn sign_in_browser_row() -> AnyElement {
             })
         })
         .collect();
-    let current_label =
-        current_label.unwrap_or_else(|| tr("settings.general.sign_in_browser_automatic"));
+    // A chosen browser that is no longer installed counts as Automatic.
+    let current_label = current_label.unwrap_or(automatic_label);
     control_row(
         tr("settings.general.sign_in_browser"),
-        tr("settings.general.sign_in_browser_detail"),
+        detail,
         select("settings-sign-in-browser", current_label, false, choices),
     )
     .into_any_element()

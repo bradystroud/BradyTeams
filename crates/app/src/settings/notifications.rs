@@ -86,9 +86,14 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
     let call_sounds: Vec<Stateful<Div>> = CALL_SOUNDS.iter().map(&mut toggle).collect();
     let hide_in_calls = toggle(&HIDE_IN_CALLS);
     let test_center = center.clone();
+    #[cfg(target_os = "macos")]
+    let style = Some(style_row(center, cx));
+    #[cfg(not(target_os = "macos"))]
+    let style: Option<Div> = None;
     v_flex()
         .w_full()
         .child(caption(tr("settings.caption.appearance_and_sound")))
+        .children(style)
         .child(preview_toggle(app, account.show_preview))
         .child(flash)
         .child(control_row(
@@ -298,6 +303,63 @@ fn toggle_element(center: &Entity<NotificationCenter>, toggle: &Toggle, on: bool
             })
         })
     })
+}
+
+/// Notification Center or the app's own toasts. When macOS cannot show them, the row says why
+/// and that the app shows them itself.
+#[cfg(target_os = "macos")]
+fn style_row(center: &Entity<NotificationCenter>, cx: &App) -> Div {
+    use gpui_kit::prelude::FluentBuilder as _;
+
+    use crate::notify::native_gate::NativeStatus;
+    use crate::notify::rules::NotificationStyle;
+
+    let label = |style: NotificationStyle| match style {
+        NotificationStyle::Native => tr("settings.notifications.style_native"),
+        NotificationStyle::InApp => tr("settings.notifications.style_in_app"),
+    };
+    let current = center.read(cx).settings().style;
+    let status = center.read(cx).native_status();
+    let detail = match status {
+        NativeStatus::Denied => tr("settings.notifications.style_denied"),
+        NativeStatus::AwaitingAnswer => tr("settings.notifications.style_waiting"),
+        NativeStatus::Unavailable => tr("settings.notifications.style_unavailable"),
+        NativeStatus::InApp | NativeStatus::Ready => tr("settings.notifications.style_detail"),
+    };
+    let choices = NotificationStyle::ALL
+        .into_iter()
+        .map(|style| {
+            let center = center.clone();
+            Choice::new(label(style), style == current, move |cx| {
+                center.update(cx, |center, cx| {
+                    center.update_settings(cx, |settings| settings.style = style)
+                })
+            })
+        })
+        .collect();
+    let denied = matches!(status, NativeStatus::Denied | NativeStatus::AwaitingAnswer);
+    control_row(
+        tr("settings.notifications.style"),
+        detail,
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .when(denied, |row| {
+                row.child(
+                    text_button(
+                        "settings-open-system-notifications",
+                        tr("settings.notifications.open_system_settings"),
+                    )
+                    .on_click(|_, _, cx| NotificationCenter::open_system_notification_settings(cx)),
+                )
+            })
+            .child(select(
+                "settings-notification-style",
+                label(current),
+                false,
+                choices,
+            )),
+    )
 }
 
 fn corner_choices(center: &Entity<NotificationCenter>, current: Corner) -> Vec<Choice> {

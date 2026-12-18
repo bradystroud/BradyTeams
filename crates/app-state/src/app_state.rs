@@ -2162,6 +2162,8 @@ impl AppState {
     pub fn switch_account(&mut self, cx: &mut Context<Self>) {
         app_base::diagnostics::record("connection: switching account, back to the email prompt");
         app_base::account_context::clear_and_skip_profile_detection(&self.account);
+        #[cfg(target_os = "macos")]
+        app_base::notify::platform::remove_all_delivered("account switch");
         self.relaunch_process(cx, "switch account");
     }
 

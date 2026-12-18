@@ -35,6 +35,8 @@ mod settings;
 mod sign_out;
 mod video_player;
 mod views;
+#[cfg(target_os = "macos")]
+mod webkit_store;
 mod window_corners;
 mod window_placement;
 
@@ -278,6 +280,8 @@ fn main() {
             return;
         }
         sign_out_notice = sign_out::finish_pending(&account);
+        #[cfg(target_os = "macos")]
+        webkit_store::remove_earlier_stores();
     }
     #[cfg(any(windows, target_os = "linux"))]
     updater::clean_up_old_binary();

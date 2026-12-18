@@ -44,6 +44,9 @@ pub struct SyncConfig {
     pub teams_refresh_interval: Duration,
     pub team_layout_refresh_interval: Duration,
     pub full_chat_refresh_interval: Duration,
+    /// A chat refresh applies the conversation states last read instead of reading them first.
+    /// The caller then reads them with [`SyncEngine::refresh_chat_states_now`].
+    pub background_chat_states: bool,
 }
 
 impl Default for SyncConfig {
@@ -58,6 +61,7 @@ impl Default for SyncConfig {
             teams_refresh_interval: Duration::hours(6),
             team_layout_refresh_interval: Duration::minutes(15),
             full_chat_refresh_interval: Duration::days(7),
+            background_chat_states: false,
         }
     }
 }
@@ -147,6 +151,8 @@ pub struct SyncEngine<R: Remote = Graph> {
     pub(crate) links_backfilled: Mutex<HashSet<String>>,
     pub(crate) forwards_healed: Mutex<HashSet<String>>,
     pub(crate) chat_states: Mutex<HashMap<String, ConversationState>>,
+    /// A [`SyncEngine::refresh_chat_states_now`] is running.
+    pub(crate) chat_states_reading: AtomicBool,
     pub(crate) app_channel_horizon_ms: Mutex<i64>,
     pub(crate) activity: Mutex<crate::activity_sync::ActivityState>,
     pub(crate) chat_paging: Mutex<ChatPaging>,
@@ -200,6 +206,7 @@ impl<R: Remote> SyncEngine<R> {
             links_backfilled: Mutex::new(HashSet::new()),
             forwards_healed: Mutex::new(HashSet::new()),
             chat_states: Mutex::new(HashMap::new()),
+            chat_states_reading: AtomicBool::new(false),
             app_channel_horizon_ms: Mutex::new(0),
             activity: Mutex::new(crate::activity_sync::ActivityState::default()),
             chat_paging,

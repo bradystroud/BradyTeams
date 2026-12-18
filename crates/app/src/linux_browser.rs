@@ -12,7 +12,15 @@ use crate::backend::BackendEvent;
 use crate::browser_sign_in::BrowserSignInState;
 use crate::linux_park::{self, ParkClock};
 
+#[cfg(target_os = "macos")]
+#[path = "mac_webkit.rs"]
+mod mac_webkit;
+
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
+/// The Keychain may be slow to answer; quitting waits this long at most for the newest session
+/// snapshot.
+#[cfg(target_os = "macos")]
+const SNAPSHOT_FLUSH_WAIT: Duration = Duration::from_secs(3);
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(100);
 const CHECK_WAIT: Duration = Duration::from_millis(250);
@@ -61,6 +69,9 @@ struct Host {
     /// Guest tenant the shared tab is (or will be) on after a guest sign-in. Survives hide so a later
     /// MFA page in headless does not open the plain home sign-in window.
     guest_session_tenant: Mutex<Option<String>>,
+    /// The built-in WebKit view, when it runs the session instead of a browser.
+    #[cfg(target_os = "macos")]
+    webkit: OnceLock<Arc<webkit::WebKitTransport>>,
 }
 
 fn describe_browser_error(error: &browser::BrowserError) -> String {
@@ -140,6 +151,8 @@ impl BrowserHost {
             guest_sign_in_tries: AtomicU8::new(0),
             guest_sign_in_tenant: Mutex::new(None),
             guest_session_tenant: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            webkit: OnceLock::new(),
         }))
     }
 
@@ -199,12 +212,20 @@ impl BrowserHost {
                 self.0.typed_email.forget();
                 self.set_login_launch(LoginLaunch::Idle);
                 self.publish_sign_in(BrowserSignInState::Idle);
+                #[cfg(target_os = "macos")]
+                if let Some(webkit) = self.webkit() {
+                    webkit.signed_in();
+                }
             }
             BackendEvent::Connection(crate::backend::ConnectionState::UnsupportedAccount) => {
                 self.0.consumer_refused.store(true, Ordering::SeqCst);
                 // Clear stale AwaitingSignIn / Opening so splash and banner show the stop.
                 self.set_login_launch(LoginLaunch::Idle);
                 self.publish_sign_in(BrowserSignInState::Idle);
+                #[cfg(target_os = "macos")]
+                if let Some(webkit) = self.webkit() {
+                    webkit.dismiss_sign_in();
+                }
                 if let Some(browser) = self.browser() {
                     app_base::runtime::handle().spawn(async move {
                         let _ = browser.headless().await;
@@ -225,6 +246,11 @@ impl BrowserHost {
     /// `force` is the banner action: it may open the window again after the user closed it.
     /// An automatic request opens it once and does not reopen a closed window.
     pub fn request_login_window(&self, force: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(webkit) = self.webkit() {
+            webkit.show_sign_in(force);
+            return;
+        }
         let Some(browser) = self.browser() else {
             return;
         };
@@ -258,7 +284,9 @@ impl BrowserHost {
                 Err(error) => {
                     log::warn!("browser login window failed: {error}");
                     host.set_login_launch(LoginLaunch::Idle);
-                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 }
             }
         });
@@ -270,6 +298,10 @@ impl BrowserHost {
     /// `false` when that was used up or cannot be shown, so the caller leaves the guest org instead.
     /// A window that is showing or opening is another sign-in in progress: wait for it, the refusal comes again.
     pub fn request_guest_sign_in(&self, tenant_id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(webkit) = self.webkit() {
+            return self.webkit_guest_sign_in(&webkit, tenant_id);
+        }
         let (Some(browser), Some(url)) = (self.browser(), browser::tenant_start_url(tenant_id))
         else {
             return false;
@@ -321,7 +353,9 @@ impl BrowserHost {
                     host.set_guest_sign_in_tenant(None);
                     host.set_guest_sign_in_since(None);
                     host.set_login_launch(LoginLaunch::Idle);
-                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 }
             }
         });
@@ -437,7 +471,9 @@ impl BrowserHost {
                 };
                 if let Err(error) = hidden {
                     log::error!("Failed to switch Chrome to headless: {error}");
-                    self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
+                    self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
+                        &error,
+                    )));
                 } else {
                     if let Some(realm) = guest {
                         self.set_guest_session_tenant(Some(realm));
@@ -452,6 +488,10 @@ impl BrowserHost {
     /// The work or personal Teams Free browser, with account- and context-scoped profile names.
     /// Personal opens `teams.live.com` and never parks: it has no MSAL cache to check (ADR 0031).
     pub fn start(&self, store: Arc<store::Store>) -> Arc<dyn session::Transport> {
+        #[cfg(target_os = "macos")]
+        if browser::uses_built_in_view(webkit::available()) {
+            return self.start_webkit(store);
+        }
         let (account, context) = (&self.0.account, self.0.context);
         let personal = context == TeamsContext::Personal;
         let candidates = account.port_candidates(browser::DEFAULT_PORT);
@@ -608,6 +648,15 @@ impl BrowserHost {
     }
 
     pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(webkit) = self.webkit() {
+            webkit::before_exit();
+            if !webkit.flush_snapshot(SNAPSHOT_FLUSH_WAIT) {
+                app_base::diagnostics::record(
+                    "sign-in view: the newest session snapshot was not saved before quitting",
+                );
+            }
+        }
         let Some(browser) = self.browser() else {
             return;
         };
@@ -829,8 +878,9 @@ fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// The transport when no sign-in browser is installed. The app drives only a browser it
-/// started itself, so it does not fall back to whatever listens on the default debugging port.
+/// The transport when no sign-in browser can run: none is installed, or the built-in view has
+/// no store it may open. The app drives only a browser it started itself, so it does not fall
+/// back to whatever listens on the default debugging port.
 struct NoBrowser {
     reason: String,
 }

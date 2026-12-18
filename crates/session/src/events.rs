@@ -41,6 +41,12 @@ impl TabCommand {
     pub fn respond(self, outcome: Result<Value>) {
         let _ = self.reply.send(outcome);
     }
+
+    /// The caller stopped waiting for the answer, e.g. after its timeout: a command that has
+    /// not run yet must not run any more.
+    pub fn is_closed(&self) -> bool {
+        self.reply.is_closed()
+    }
 }
 
 /// Both ends of a tab connection, for a transport that serves the commands itself.
@@ -124,6 +130,11 @@ impl TabControl {
 
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
         self.evaluate_within(expression, EVALUATE_TIMEOUT).await
+    }
+
+    /// Both handles talk to the same tab connection.
+    pub fn is_same(&self, other: &TabControl) -> bool {
+        self.commands.same_channel(&other.commands)
     }
 
     pub async fn evaluate_within(&self, expression: &str, timeout: Duration) -> Result<Value> {
@@ -303,6 +314,22 @@ mod tests {
             answer["base64"].as_str().map(str::len),
             Some(expected.len())
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_caller_gave_up_is_closed() {
+        let mut channel = TabChannel::new(false);
+        let control = channel.control;
+        let call = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                control.call("Runtime.evaluate", json!({})),
+            )
+            .await;
+        });
+        let command = channel.commands.recv().await.expect("a command");
+        call.await.unwrap();
+        assert!(command.is_closed());
     }
 
     #[test]

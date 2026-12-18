@@ -267,6 +267,9 @@ impl AppState {
     }
 
     fn restart_on(&mut self, next: Orgs, added: Option<(&str, &str)>, cx: &mut Context<Self>) {
+        // Their replies and marks would act in the org this window leaves.
+        #[cfg(target_os = "macos")]
+        app_base::notify::platform::remove_all_delivered("org switch");
         if !self.save_orgs(&next) {
             if !self.mode.demo {
                 self.raise_restart_failure(

@@ -27,7 +27,7 @@ Download the build for your platform from [Releases](https://github.com/danielda
 
 - Works in company tenants: no app registration, no admin consent. It uses the Teams web app your account may already use.
 - Starts from a local cache, then syncs live over the Teams realtime socket.
-- Never sees your password. The Microsoft session stays in the sign-in browser profile; Google Calendar refresh tokens go to the OS keyring.
+- Never sees your password. The Microsoft session stays in the sign-in browser profile (on macOS 26 and later, the built-in sign-in window keeps it in memory and saves it encrypted, with its key in the Keychain); Google Calendar refresh tokens go to the OS keyring.
 
 Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>`. A nightly updates to newer nightlies and then to the next release.
 
@@ -82,16 +82,18 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 | | Windows | Linux | macOS |
 |---|---|---|---|
 | Download | `.exe` (x64, ARM64) | `.tar.gz`, AppImage, deb, rpm, Arch package, Flatpak | `.app` (Apple Silicon, macOS 14+) |
-| Sign-in | Embedded WebView2 | Your browser, headless | Your browser, headless |
+| Sign-in | Embedded WebView2 | Your browser, headless | Built-in WebKit window (macOS 26+), or your browser |
 | Tray | Yes | StatusNotifierItem | Menu bar |
 | Updates | Download in the background, restart when idle | Asks, when installed under `~/.local`. Flatpak does not check | Opens the release page |
 
 <details>
 <summary><b>Sign-in on Linux and macOS</b></summary>
 
-- Uses your default browser if it is Chromium- or Firefox-based, else the first one installed: Chrome, Chromium, Edge, Brave, Helium, Vivaldi, Firefox, Zen, LibreWolf, Floorp.
-- Settings > General > Teams session browser picks another one.
-- The browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
+- **macOS 26 and later:** Teams runs in the app's own WebKit view, with its own storage per account, never Safari's. That storage stays in memory; the session is saved encrypted between starts. A small window shows only when Microsoft asks you to sign in. Device-based conditional access, the Enterprise SSO plug-in and passkeys may not work there (ADR 0043); pick a browser below instead.
+- **macOS 14 and 15:** as on Linux, below. The built-in window needs macOS 26.
+- **Linux:** uses your default browser if it is Chromium- or Firefox-based, else the first one installed: Chrome, Chromium, Edge, Brave, Helium, Vivaldi, Firefox, Zen, LibreWolf, Floorp.
+- Settings > General > Teams session browser picks another one. On macOS 26 and later, Built-in window is the default.
+- A browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
 - `--endpoint` connects to a Chrome you started yourself.
 
 </details>
@@ -134,10 +136,11 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
 |  session    requests inside the Teams page                               |
 |  mcp        local MCP server                                             |
 +------------------------------------|-------------------------------------+
-                                     | DevTools protocol (CDP)
+                                     | DevTools protocol (CDP), translated for WebKit
 +------------------------------------v-------------------------------------+
 |  Hidden browser page on teams.cloud.microsoft, own profile               |
-|  webview: WebView2 (Windows)   or   browser: Chrome, debug pipe or port  |
+|  webview: WebView2 (Windows)   webkit: WKWebView (macOS)                 |
+|  or browser: Chrome or Firefox, debug pipe or port                       |
 +------------------------------------|-------------------------------------+
                                      | HTTPS with the page's own MSAL tokens
                Graph  |  chat service (ic3)  |  presence  |  Trouter socket
@@ -147,10 +150,10 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
 <summary><b>Sign-in and tokens</b></summary>
 
 1. A hidden browser page loads Teams web with its own profile. On Windows this is WebView2, so single sign-on with the Windows account usually just works. On Linux, an identity broker on the session bus (Intune broker or Himmelblau) provides SSO, so device-based conditional access passes.
-   On macOS a Chromium browser takes its commands over a pipe that only the app holds (ADR 0041). On Linux, and with a Firefox-based browser on macOS, it listens on a debugging port on 127.0.0.1 that other programs on the machine can reach.
+   On macOS 26 and later it is a `WKWebView` in the app's own process, with a memory-only WebKit data store per account and context (ADR 0043). The session's calls go to WebKit's own API, translated from CDP, so no debugging port or pipe exists. A persistent store would write the session cookies and the MSAL cache to disk in plain text, so the view saves a snapshot of its cookies and local storage instead, sealed with AES-256-GCM under a key in the Keychain, in one file in the account's data folder. A Chromium browser picked in Settings takes its commands over a pipe that only the app holds (ADR 0041). On Linux, and with a Firefox-based browser on macOS, the browser listens on a debugging port on 127.0.0.1 that other programs on the machine can reach.
 2. If Teams asks for a login, the login window shows itself. Afterwards the page stays parked in the background.
 3. A small script (`crates/session/assets/fetch.js`) picks the matching token from the page's MSAL cache and refreshes it when needed.
-4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile: its MSAL cache is on disk and its cache-key cookie is kept for 90 days (`crates/session/src/msal_key.rs`). `TEAMS_PAGE_FETCH=1` sends everything through the page instead.
+4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile, or in the built-in view's sealed snapshot: its MSAL cache and its cache-key cookie, kept for 90 days (`crates/session/src/msal_key.rs`). A browser profile keeps the MSAL cache in plain files; after "Keep me signed in" it is not encrypted, so the refresh token is readable there. `TEAMS_PAGE_FETCH=1` sends everything through the page instead.
 5. The Trouter socket is opened from Rust too, so the page can stay parked during a call.
 
 Google Calendar refresh tokens use the OS keyring, keyed by account id; access tokens stay in memory. Existing plaintext Google tokens are removed from calendar metadata only after their keyring write succeeds. If the keyring is unavailable, the existing tokens remain in the private database and migration retries after restart. Inactive organizations keep their legacy plaintext tokens until that organization's calendar accounts are loaded. Connecting a Google account requires an available keyring. The MCP server token and the API keys of chat agents are in the keyring too; without a keyring they stay in the private database (ADR 0042).
@@ -189,6 +192,7 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 | `chatsvc` | Teams chat service: Trouter realtime, pins, folders, receipts |
 | `session` | `Transport` trait, CDP session, in-page fetch |
 | `webview` | Hidden WebView2 host (Windows only) |
+| `webkit` | Built-in WKWebView host and its CDP translation (macOS) |
 | `browser` | Chrome lifecycle and watchdog for the CDP transport |
 | `cli` | `teams-probe`, a read-only end-to-end check |
 

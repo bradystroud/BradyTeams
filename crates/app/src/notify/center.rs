@@ -56,6 +56,11 @@ use crate::runtime;
 use crate::settings_section::SettingsSection;
 use crate::single_instance;
 
+#[cfg(target_os = "macos")]
+mod mac_native;
+#[cfg(target_os = "macos")]
+use crate::notify::native_gate::{Alert, message_alert};
+
 const TICK: Duration = Duration::from_millis(33);
 const SLIDE_DURATION: Duration = Duration::from_millis(180);
 const SLIDE_DISTANCE: f32 = 48.;
@@ -63,6 +68,8 @@ const DEMO_SPEC_DELAY: Duration = Duration::from_secs(3);
 const DEMO_RING_ENV: &str = "TEAMS_DEMO_RING";
 const DEMO_RING_KIND_ENV: &str = "TEAMS_DEMO_RING_KIND";
 const DEMO_CALL_ENV: &str = "TEAMS_DEMO_CALL";
+const DEMO_MESSAGE_ENV: &str = "TEAMS_DEMO_MESSAGE";
+const DEMO_MESSAGE_COUNT: usize = 6;
 const DEMO_SCENE_DELAY: Duration = Duration::from_millis(1500);
 const AGENT_BODY_LINES: usize = 2;
 
@@ -141,6 +148,8 @@ pub struct NotificationCenter {
     desktop_withdraw: Vec<String>,
     #[cfg(target_os = "linux")]
     desktop_avatar_cache: HashMap<String, (u64, NotificationImage)>,
+    #[cfg(target_os = "macos")]
+    mac: mac_native::MacState,
     last_tray_presence: Option<TrayPresence>,
     app_icon: AppIcon,
     shown_badge: Option<Badge>,
@@ -165,6 +174,8 @@ impl NotificationCenter {
     ) -> Self {
         let mut settings = settings::load(&app.read(cx).store);
         settings.account = app.read(cx).account_chat_settings().notifications;
+        #[cfg(target_os = "macos")]
+        let mac = mac_native::MacState::start(&app.read(cx).account);
         let app_icon = active_appearance::current(cx).app_icon;
         let initial_presence = tray_presence_from(&app.read(cx), false);
         let tray = if app.read(cx).mode.demo || !settings.show_in_tray {
@@ -182,6 +193,8 @@ impl NotificationCenter {
             this.last_tray_presence = None;
             this.relocalize_tray();
             this.sync_tray(cx);
+            #[cfg(target_os = "macos")]
+            this.relabel_native();
         });
         let subscription = cx.subscribe(&app, |this, _, event: &AppEvent, cx| {
             this.on_app_event(event, cx);
@@ -242,6 +255,8 @@ impl NotificationCenter {
             desktop_withdraw: Vec::new(),
             #[cfg(target_os = "linux")]
             desktop_avatar_cache: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            mac,
             last_tray_presence,
             app_icon,
             shown_badge: None,
@@ -297,6 +312,16 @@ impl NotificationCenter {
                 cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(DEMO_SCENE_DELAY).await;
                     app.update(cx, |state, cx| state.start_demo_scene(scene, cx));
+                })
+                .detach();
+            }
+            if let Some(interval) = demo_message_interval() {
+                let app = center.app.clone();
+                cx.spawn(async move |_, cx| {
+                    for turn in 0..DEMO_MESSAGE_COUNT {
+                        cx.background_executor().timer(interval).await;
+                        app.update(cx, |state, cx| state.demo_incoming_message(turn, cx));
+                    }
                 })
                 .detach();
             }
@@ -505,6 +530,8 @@ impl NotificationCenter {
             self.unread_mentions.remove(&conversation_id);
             self.stack.remove_conversation(&conversation_id);
             self.urgent_repeats.stop_conversation(&conversation_id);
+            #[cfg(target_os = "macos")]
+            self.withdraw_native(vec![conversation_id], cx);
         }
         self.refresh_badge(cx);
     }
@@ -605,16 +632,26 @@ impl NotificationCenter {
         let throttle_allows = self.throttle.allow(&incoming.conversation_id, now);
         let audible =
             outcome.plays_sound(throttle_allows) || (decision.urgent_sound && throttle_allows);
+        if let Some(user_id) = incoming.sender_id.clone() {
+            self.app
+                .update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
+        }
+        // Notification Center plays the macOS sound itself, which Focus can silence. It needs no
+        // download, so it plays in the demo too.
+        #[cfg(target_os = "macos")]
+        if self.hand_to_native(
+            outcome.id,
+            message_alert(decision, audible, incoming.mentions_me),
+            cx,
+        ) {
+            return;
+        }
         if decision.sound && audible && !self.app.read(cx).mode.demo {
             if decision.urgent_sound {
                 self.play_urgent_sound(cx);
             } else {
                 self.play_notification_sound(cx);
             }
-        }
-        if let Some(user_id) = incoming.sender_id.clone() {
-            self.app
-                .update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
         }
         self.sync_windows(cx);
     }
@@ -640,7 +677,12 @@ impl NotificationCenter {
                 .format(crate::format::clock_format())
                 .to_string();
         }
-        if decision.sound && self.throttle.allow(&message.conversation_id, now) {
+        let sound = decision.sound && self.throttle.allow(&message.conversation_id, now);
+        #[cfg(target_os = "macos")]
+        if self.hand_to_native(id, Alert::of(sound), cx) {
+            return;
+        }
+        if sound {
             self.play_notification_sound(cx);
         }
         self.sync_windows(cx);
@@ -674,6 +716,10 @@ impl NotificationCenter {
         let user_id = user_id.to_owned();
         self.app
             .update(cx, |state, cx| state.request_avatars(vec![user_id], cx));
+        #[cfg(target_os = "macos")]
+        if self.hand_to_native(id, Alert::Silent, cx) {
+            return;
+        }
         self.sync_windows(cx);
     }
 
@@ -727,6 +773,10 @@ impl NotificationCenter {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
                 .to_string();
+        }
+        #[cfg(target_os = "macos")]
+        if self.hand_to_native(id, Alert::of(decision.sound), cx) {
+            return;
         }
         if decision.sound && !self.app.read(cx).mode.demo {
             self.play_notification_sound(cx);
@@ -815,6 +865,10 @@ impl NotificationCenter {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
                 .to_string();
+        }
+        #[cfg(target_os = "macos")]
+        if self.hand_to_native(id, Alert::of(decision.sound), cx) {
+            return;
         }
         if decision.sound && !self.demo_mode {
             self.play_notification_sound(cx);
@@ -1319,6 +1373,8 @@ impl NotificationCenter {
         if self.desktop.is_some() {
             self.poll_desktop(cx);
         }
+        #[cfg(target_os = "macos")]
+        self.poll_native(cx);
         if needs_sync {
             self.sync_windows(cx);
             cx.notify();
@@ -1817,6 +1873,8 @@ impl NotificationCenter {
             let withdraw = self.desktop_history.read_since(&still_unread, &showing);
             self.desktop_withdraw.extend(withdraw);
         }
+        #[cfg(target_os = "macos")]
+        self.withdraw_read_native(&still_unread, cx);
         let badge = badge_for(count);
         let mention_dot = !self.unread_mentions.is_empty();
         if badge == self.shown_badge && mention_dot == self.shown_mention_dot {
@@ -1933,6 +1991,8 @@ impl NotificationCenter {
 
     fn mark_conversation_read(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
         self.unread_mentions.remove(conversation_id);
+        #[cfg(target_os = "macos")]
+        self.withdraw_native(vec![conversation_id.to_owned()], cx);
         let conversation_id = conversation_id.to_owned();
         self.app
             .update(cx, |state, cx| state.mark_chat_read(&conversation_id, cx));
@@ -2112,6 +2172,11 @@ impl NotificationCenter {
     }
 
     fn show_demo_toasts(&mut self, cx: &mut Context<Self>) {
+        // The sample cards show the in-app style. In Notification Center they would only pile up.
+        #[cfg(target_os = "macos")]
+        if self.presents_natively() {
+            return;
+        }
         let channels = self.app.read(cx).mode.capabilities().teams_and_channels;
         for incoming in demo_incoming() {
             if !channels && matches!(incoming.kind, ChatKind::Channel { .. }) {
@@ -2242,6 +2307,13 @@ fn demo_scene() -> Option<DemoScene> {
 fn demo_ring_delay() -> Option<Duration> {
     let seconds: f32 = std::env::var(DEMO_RING_ENV).ok()?.trim().parse().ok()?;
     (seconds >= 0.).then(|| Duration::from_secs_f32(seconds))
+}
+
+/// `TEAMS_DEMO_MESSAGE=<seconds>` fakes an incoming chat message every that many seconds,
+/// [`DEMO_MESSAGE_COUNT`] times, to try notifications in the demo.
+fn demo_message_interval() -> Option<Duration> {
+    let seconds: f32 = std::env::var(DEMO_MESSAGE_ENV).ok()?.trim().parse().ok()?;
+    (seconds >= 1.).then(|| Duration::from_secs_f32(seconds))
 }
 
 fn first_lines(text: &str, count: usize) -> String {

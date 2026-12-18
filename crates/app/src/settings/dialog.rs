@@ -133,6 +133,11 @@ impl SettingsDialog {
             self.body_scroll = ScrollHandle::new();
         }
         self.section = section;
+        // The answer to the permission prompt, or a change in System Settings, shows right away.
+        #[cfg(target_os = "macos")]
+        if section == SettingsSection::Notifications {
+            self.center.read(cx).refresh_native_access();
+        }
         if section == SettingsSection::Devices {
             if self.devices.is_none() {
                 let app = self.app.clone();
