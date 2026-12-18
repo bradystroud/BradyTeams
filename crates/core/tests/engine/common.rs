@@ -144,6 +144,8 @@ pub(crate) struct Fake {
     pub(crate) link_page_calls: Mutex<Vec<String>>,
     pub(crate) link_page_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) emotion_page_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// The chat service reactions; `None` answers as a client without that read.
+    pub(crate) emotions: Mutex<Option<Vec<chatsvc::MessageEmotions>>>,
     pub(crate) links_put: Mutex<Vec<(String, String)>>,
     pub(crate) link_info_calls: Mutex<usize>,
     pub(crate) translate_calls: Mutex<Vec<String>>,
@@ -1212,7 +1214,10 @@ impl Remote for Handle {
             self.record("message_emotions".to_owned());
             gate.acquire().await.unwrap().forget();
         }
-        unsupported()
+        match self.emotions.lock().unwrap().clone() {
+            Some(emotions) => Ok(emotions),
+            None => unsupported(),
+        }
     }
 
     async fn set_message_links(&self, target: &MessageTarget, links_json: &str) -> Result<()> {
