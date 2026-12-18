@@ -1014,6 +1014,14 @@ async fn handle_message_event(
         }
         return;
     };
+    let tmp_id = match &plan {
+        RefreshPlan::Arrival { message_id, .. } => message_id.clone(),
+        _ => String::new(),
+    };
+    let tmp_start = std::time::Instant::now();
+    if !tmp_id.is_empty() {
+        chatsvc::tmp_arrival::record("handler_start", &tmp_id, serde_json::json!({"push_received_ms": event.received_at.timestamp_millis()}));
+    }
     let outcome = match &plan {
         RefreshPlan::Newer { conversation_id }
         | RefreshPlan::Arrival {
@@ -1039,9 +1047,21 @@ async fn handle_message_event(
         },
     ) = (outcome, &plan)
     {
+        let cached_first = engine
+            .store()
+            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
+            .map(|records| records.contains_key(message_id))
+            .unwrap_or(false);
+        chatsvc::tmp_arrival::record("first_fetch_done", message_id, serde_json::json!({"fetch_ms": tmp_start.elapsed().as_millis() as u64, "cached": cached_first}));
         let _ = engine
             .fetch_until_cached(conversation_id, message_id, &ARRIVAL_RETRY_DELAYS)
             .await;
+        let cached_last = engine
+            .store()
+            .messages_by_id(conversation_id, std::slice::from_ref(message_id))
+            .map(|records| records.contains_key(message_id))
+            .unwrap_or(false);
+        chatsvc::tmp_arrival::record("cached", message_id, serde_json::json!({"total_ms": tmp_start.elapsed().as_millis() as u64, "cached": cached_last}));
         if let Ok(records) = engine
             .store()
             .messages_by_id(conversation_id, std::slice::from_ref(message_id))

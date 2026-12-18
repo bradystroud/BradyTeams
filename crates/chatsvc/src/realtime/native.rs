@@ -729,6 +729,15 @@ impl NativeTrouter {
                     return true;
                 }
                 if let Some(payload) = notification_payload(&path, body.as_ref(), now_ms()) {
+                    if payload.get("eventKind").and_then(Value::as_str) == Some("new_message") {
+                        let resource = body.as_ref().and_then(|body| body.get("resource"));
+                        let field = |name: &str| resource.and_then(|r| r.get(name)).and_then(Value::as_str).map(str::to_owned);
+                        crate::tmp_arrival::record(
+                            "push",
+                            payload.get("messageId").and_then(Value::as_str).unwrap_or(""),
+                            json!({"originalarrivaltime": field("originalarrivaltime"), "composetime": field("composetime"), "has_content": resource.and_then(|r| r.get("content")).is_some()}),
+                        );
+                    }
                     self.forward(&payload.to_string());
                 }
             }
