@@ -312,7 +312,7 @@ fn content(
         message = message.child(forwarded_header());
     }
     if let Some(jumbo) = jumbo {
-        message = message.child(jumbo_row(&row.key, jumbo, false, cx));
+        message = message.child(jumbo_row(&row.key, jumbo, false, directory, cx));
     } else if has_text(row) {
         let quotes = leading_quotes(&row.blocks);
         message = message.children(

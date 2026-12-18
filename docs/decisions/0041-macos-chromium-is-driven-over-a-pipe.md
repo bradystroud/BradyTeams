@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: superseded
 date: 2026-12-15
-superseded-by:
+superseded-by: 0045
 ---
 
 # ADR 0041: On macOS a Chromium sign-in browser is driven over a pipe, not a port

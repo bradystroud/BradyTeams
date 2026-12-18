@@ -26,6 +26,7 @@ const POLL_STEP: Duration = Duration::from_millis(100);
 const CHECK_WAIT: Duration = Duration::from_millis(250);
 const HIDE_POLL: Duration = Duration::from_millis(500);
 const META_EMAIL: &str = "me_email";
+const META_UPN: &str = "me_upn";
 const META_USER_ID: &str = "me_user_id";
 const HIDE_STABLE_CHECKS: u32 = 4;
 /// A refusal sooner than this after a guest window signed in means the window did not help: leave instead.
@@ -97,6 +98,10 @@ fn describe_browser_error(error: &browser::BrowserError) -> String {
         BrowserError::StartTimeout { port, seconds } => tr_with(
             "errors.browser.start_timeout",
             &[("port", &number(port)), ("seconds", &number(seconds))],
+        ),
+        BrowserError::PipeTimeout { seconds } => tr_with(
+            "errors.browser.pipe_timeout",
+            &[("seconds", &number(seconds))],
         ),
         BrowserError::StopTimeout { port, seconds } => tr_with(
             "errors.browser.stop_timeout",
@@ -276,14 +281,17 @@ impl BrowserHost {
         self.publish_sign_in(BrowserSignInState::Opening);
         let host = self.clone();
         app_base::runtime::handle().spawn(async move {
-            match browser.login_window().await {
+            match open_login_window(&browser).await {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
                     host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
                 }
                 Err(error) => {
                     log::warn!("browser login window failed: {error}");
-                    host.set_login_launch(LoginLaunch::Idle);
+                    // Counts as shown: each LoginRequired would otherwise stop the hidden browser
+                    // that was just brought back and fail again. The banner's sign-in action still
+                    // retries.
+                    host.set_login_launch(LoginLaunch::Shown);
                     host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
                         &error,
                     )));
@@ -632,11 +640,11 @@ impl BrowserHost {
             }
         });
         let park = ParkClock::new();
-        // Parking checks the MSAL cache over CDP, so it runs with a Chromium Work browser only.
-        // macOS keeps the clock but never parks: nobody has run it there yet. Personal has no MSAL
-        // cache to check (ADR 0031), so it never parks either.
-        if cfg!(target_os = "linux") && browser.bidi().is_none() && !personal {
-            linux_park::spawn(park.clone(), browser.clone(), endpoint);
+        // Parking navigates over a raw CDP transport, so Chromium Work browsers only.
+        if browser.bidi().is_none() && !personal {
+            let host = self.clone();
+            let on_guest_tenant = move || host.guest_session_tenant().is_some();
+            linux_park::spawn(park.clone(), browser.clone(), endpoint, on_guest_tenant);
         }
         Arc::new(LinuxTransport::new(
             endpoint,
@@ -685,6 +693,9 @@ fn login_hint<E>(
     typed_email: &TypedEmail,
 ) -> Option<String> {
     let known = |key: &str| meta(key).map(|value| value.filter(|value| !value.is_empty()));
+    if let Ok(Some(upn)) = known(META_UPN) {
+        return Some(upn);
+    }
     let email = known(META_EMAIL).ok()?;
     if email.is_some() {
         return email;
@@ -769,6 +780,33 @@ fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// Opens the visible sign-in window. A browser that did not come up gets one more start after
+/// the old one is killed. When that fails too, the hidden browser starts again: without it the
+/// app has no Teams tab at all and waits minutes for the next sign-in prompt, while the
+/// banner's sign-in action can still open the window.
+async fn open_login_window(browser: &browser::Browser) -> Result<(), browser::BrowserError> {
+    let Err(first) = browser.login_window().await else {
+        return Ok(());
+    };
+    app_base::diagnostics::record(format!(
+        "browser_sign_in: window did not open ({first}), trying again"
+    ));
+    let _ = browser.stop_or_kill().await;
+    let Err(second) = browser.login_window().await else {
+        return Ok(());
+    };
+    app_base::diagnostics::record(format!(
+        "browser_sign_in: window did not open again ({second}), back to the hidden browser"
+    ));
+    let _ = browser.stop_or_kill().await;
+    if let Err(error) = browser.headless().await {
+        app_base::diagnostics::record(format!(
+            "browser_sign_in: hidden browser did not start: {error}"
+        ));
+    }
+    Err(second)
+}
+
 /// `Some(Opening)` means start the visible window. `None` means leave it alone.
 fn login_launch_decision(
     current: LoginLaunch,
@@ -849,8 +887,9 @@ fn with_own_port(
     config: browser::Config,
     candidates: &[u16],
 ) -> browser::Config {
-    // A browser on a DevTools pipe has no port to pick or to find a running browser on.
-    if config.debug_pipe() {
+    if !config.listens_on_port() || config.debug_port_requested() {
+        // On the debugging pipe each account's browser is reached through its own pipe: no
+        // port to share out, and none to probe. A port a developer asked for stays theirs.
         return config;
     }
     let launcher = browser::SystemLauncher::new(config.clone());
@@ -1122,6 +1161,25 @@ mod tests {
         assert_eq!(
             hint(&[(META_EMAIL, "grace@contoso.example")], &work).as_deref(),
             Some("grace@contoso.example")
+        );
+        assert_eq!(
+            hint(
+                &[
+                    (META_EMAIL, "grace.hopper@contoso.example"),
+                    (META_UPN, "ghopper@contoso.example"),
+                ],
+                &work
+            )
+            .as_deref(),
+            Some("ghopper@contoso.example")
+        );
+        assert_eq!(
+            hint(
+                &[(META_EMAIL, "grace.hopper@contoso.example"), (META_UPN, ""),],
+                &work
+            )
+            .as_deref(),
+            Some("grace.hopper@contoso.example")
         );
         assert_eq!(hint(&[], &typed_email(TeamsContext::Work, true)), None);
         assert_eq!(hint(&[], &typed_email(TeamsContext::Personal, false)), None);

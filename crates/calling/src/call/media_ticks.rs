@@ -7,6 +7,9 @@ use super::*;
 
 // Direct calls may spend five seconds gathering ICE candidates before the signaling POST.
 const ICE_RESTART_OFFER_LIMIT: Duration = Duration::from_secs(7);
+/// A restart answer that has not come this soon is lost with the old route: offer again.
+const ICE_RESTART_ANSWER_LIMIT: Duration = Duration::from_secs(8);
+const RESTART_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 #[allow(unused_variables, unreachable_code, clippy::too_many_arguments)]
 pub(super) async fn on_stats(
@@ -52,6 +55,13 @@ pub(super) async fn on_stats(
     }
     let snapshot = collect_stats(&s.current.peer, &s.layout_plan.screen_share_mids).await;
     s.ticks += 1;
+    if !s.remote_audio_received && snapshot.inbound_packets > 0 {
+        s.remote_audio_received = true;
+        timeline.record(
+            "first remote audio",
+            format!("received, {} packet(s) in", snapshot.inbound_packets),
+        );
+    }
     if s.caption_deadline
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
@@ -150,6 +160,10 @@ pub(super) async fn on_stats(
             },
             share_in_packets: snapshot.share_inbound_packets,
             share_out_packets: snapshot.share_outbound_packets,
+            audio: crate::diagnostics::AudioCounters {
+                collected_ms: snapshot.collected.then(|| timeline.elapsed_ms()),
+                ..snapshot.audio.clone()
+            },
         }));
     }
     if s.ticks.is_multiple_of(HEALTH_EVERY_TICKS)
@@ -161,25 +175,24 @@ pub(super) async fn on_stats(
         let quality = s
             .quality_tracker
             .observe(std::time::Instant::now(), &sample);
-        if s.local_video.camera_on()
-            && snapshot.camera_target_bitrate > 0
-            && s.bitrate_governor.observe(
+        if !s.local_video.camera_on() {
+            s.bitrate_governor.reset();
+            s.last_bitrate_cap_error = None;
+            let _ = s.local_video.cap_camera_bitrate(None);
+        } else if snapshot.camera_target_bitrate > 0 {
+            let changed = s.bitrate_governor.observe(
                 std::time::Instant::now(),
                 snapshot.video.remote_round_trip_ms,
                 sample.loss_percent,
                 snapshot.camera_target_bitrate,
-            )
-        {
+            );
             let cap = s.bitrate_governor.cap_bps();
-            if let Err(error) = s.local_video.cap_camera_bitrate(cap) {
-                timeline.record("bitrate cap failed", error.to_string());
-            } else {
-                timeline.record(
-                    "bitrate cap",
-                    match cap {
-                        Some(bps) => format!("{} kbit/s", bps / 1000),
-                        None => "cleared".into(),
-                    },
+            if changed || s.local_video.camera_bitrate_cap() != cap {
+                record_bitrate_cap_result(
+                    s.local_video.cap_camera_bitrate(cap),
+                    cap,
+                    &mut s.last_bitrate_cap_error,
+                    timeline,
                 );
             }
         }
@@ -308,13 +321,19 @@ pub(super) async fn on_device_settle(
         let previous = std::mem::replace(&mut s.device_lists, devices::list_devices(&s.factory));
         control.send(CallUpdate::Devices(s.device_lists.clone()));
         if live.audio.as_ref().is_some_and(AudioSetup::uses_devices) {
+            let input_before = s.applied_input.clone();
+            let input_started = std::cell::Cell::new(true);
             let input_changed = follow_device_change(
                 Flow::Capture,
                 (&previous.inputs, &s.device_lists.inputs),
                 &s.input,
                 &mut s.applied_input,
                 &touched_ids,
-                |index| devices::select_input_index(&s.factory, index),
+                |index| {
+                    let started = devices::select_input_index(&s.factory, index);
+                    input_started.set(started);
+                    started
+                },
                 timeline,
                 control,
             );
@@ -328,6 +347,14 @@ pub(super) async fn on_device_settle(
                 timeline,
                 control,
             );
+            super::mic_start::note_input_switch(s, input_started.get());
+            // Opening a Bluetooth microphone can itself touch the endpoint. While it opens, only
+            // another device starts a new open, or the open would never finish.
+            if s.applied_input != input_before {
+                s.mic.reopen_changed(&s.input);
+            } else if input_changed {
+                s.mic.retry_failed(&s.input);
+            }
             if input_changed || output_changed {
                 record_audio_devices(
                     timeline,
@@ -462,7 +489,9 @@ pub(super) async fn on_next_peer_timeout(
             "escalation failed",
             "no answer for the new peer connection in time",
         );
-        control.send(CallUpdate::Notice(VIDEO_FAILED_NOTICE.into()));
+        if !share_carry_failed(s, options, live, control, timeline) {
+            control.send(CallUpdate::Notice(VIDEO_FAILED_NOTICE.into()));
+        }
     }
 
     Ok(DriveStep::Stay)
@@ -580,7 +609,15 @@ pub(super) async fn on_same_peer_timeout(
     report: &mut CallReport,
 ) -> Result<DriveStep> {
     s.same_peer_deadline = None;
-    if s.same_peer.is_some() {
+    if s.same_peer
+        .as_ref()
+        .is_some_and(|pending| pending.change == Change::IceRestart)
+    {
+        s.same_peer = None;
+        timeline.record("ICE restart", "no answer in time");
+        discard_restart_offer(&s.current.peer, &mut s.negotiator).await;
+        s.restart_at = retry_restart_at(s.reconnect_deadline, Instant::now());
+    } else if s.same_peer.is_some() {
         s.same_peer_grace_until = Some(Instant::now() + SAME_PEER_LATE_GRACE);
         timeline.record("same-peer offer", "no answer yet, waiting a little longer");
     }
@@ -662,12 +699,14 @@ pub(super) async fn on_keep_alive(
 
 pub(super) async fn restart_ice(
     s: &mut DriveState,
+    live: &Live,
     state: &mut CallState,
     control: &mut CallControl,
     timeline: &Timeline,
 ) -> DriveStep {
     s.restart_requested = false;
     s.restart_attempted = true;
+    s.restart_at = None;
     s.current.gathered.restart(&s.current.peer);
     timeline.record(
         "ICE restart",
@@ -698,6 +737,12 @@ pub(super) async fn restart_ice(
     {
         Err(_) => {
             timeline.record("ICE restart", "cancelled by hangup");
+            silence_for_hold(
+                true,
+                s.muted,
+                live.audio.as_ref(),
+                s.software_audio.as_ref(),
+            );
             leave_then(
                 state,
                 control,
@@ -724,6 +769,7 @@ pub(super) async fn restart_ice(
                 "ICE restart offer timed out",
                 "waiting for transport recovery",
             );
+            s.restart_at = retry_restart_at(s.reconnect_deadline, Instant::now());
         }
         Ok(Ok(Ok((browser_offer, signaled, reply_tags)))) => {
             s.same_peer = Some(SamePeerOffer {
@@ -732,12 +778,51 @@ pub(super) async fn restart_ice(
                 change: Change::IceRestart,
                 reply_tags,
             });
-            s.same_peer_deadline = Some(Instant::now() + SAME_PEER_ANSWER_LIMIT);
+            s.same_peer_deadline = Some(Instant::now() + ICE_RESTART_ANSWER_LIMIT);
             s.same_peer_grace_until = None;
         }
-        Ok(Ok(Err(error))) => timeline.record("ICE restart offer failed", error.to_string()),
+        Ok(Ok(Err(error))) => {
+            timeline.record("ICE restart offer failed", error.to_string());
+            s.restart_at = retry_restart_at(s.reconnect_deadline, Instant::now());
+        }
     }
     DriveStep::Stay
+}
+
+/// A restart that could not be offered or got no answer, as while the network is still changing,
+/// is asked for again as long as the reconnect window leaves room for it.
+fn retry_restart_at(reconnect_deadline: Option<Instant>, now: Instant) -> Option<Instant> {
+    let retry_at = now + RESTART_RETRY_AFTER;
+    reconnect_deadline
+        .is_some_and(|deadline| retry_at < deadline)
+        .then_some(retry_at)
+}
+
+fn record_bitrate_cap_result(
+    result: Result<()>,
+    cap: Option<u64>,
+    last_error: &mut Option<String>,
+    timeline: &Timeline,
+) {
+    match result {
+        Err(error) => {
+            let detail = error.to_string();
+            if last_error.as_deref() != Some(detail.as_str()) {
+                *last_error = Some(detail.clone());
+                timeline.record("bitrate cap failed", detail);
+            }
+        }
+        Ok(()) => {
+            *last_error = None;
+            timeline.record(
+                "bitrate cap",
+                match cap {
+                    Some(bps) => format!("{} kbit/s", bps / 1000),
+                    None => "cleared".into(),
+                },
+            );
+        }
+    }
 }
 
 async fn discard_restart_offer(peer: &PeerConnection, negotiator: &mut MediaNegotiator) {
@@ -750,6 +835,17 @@ async fn discard_restart_offer(peer: &PeerConnection, negotiator: &mut MediaNego
 #[cfg(test)]
 mod restart_timeout_tests {
     use super::*;
+
+    #[test]
+    fn a_restart_is_retried_only_while_the_reconnect_window_leaves_room() {
+        let now = Instant::now();
+        assert_eq!(retry_restart_at(None, now), None);
+        assert_eq!(
+            retry_restart_at(Some(now + Duration::from_secs(20)), now),
+            Some(now + RESTART_RETRY_AFTER)
+        );
+        assert_eq!(retry_restart_at(Some(now + RESTART_RETRY_AFTER), now), None);
+    }
 
     #[tokio::test]
     async fn a_timed_out_restart_releases_the_peer_for_another_offer() {
@@ -772,5 +868,54 @@ mod restart_timeout_tests {
         assert_eq!(negotiator.on_media_answer(), MediaAction::Ignore);
         assert!(negotiator.begin_same_peer_offer());
         peer.close();
+    }
+
+    #[test]
+    fn repeated_bitrate_cap_failures_only_record_when_error_changes_or_after_recovery() {
+        let timeline = Timeline::new(false);
+        let mut last_error = None;
+
+        record_bitrate_cap_result(
+            Err(Error::Webrtc("set_parameters rejected".into())),
+            Some(500_000),
+            &mut last_error,
+            &timeline,
+        );
+        record_bitrate_cap_result(
+            Err(Error::Webrtc("set_parameters rejected".into())),
+            Some(500_000),
+            &mut last_error,
+            &timeline,
+        );
+        record_bitrate_cap_result(
+            Err(Error::Webrtc("sender closed".into())),
+            Some(500_000),
+            &mut last_error,
+            &timeline,
+        );
+        record_bitrate_cap_result(Ok(()), Some(500_000), &mut last_error, &timeline);
+        record_bitrate_cap_result(
+            Err(Error::Webrtc("sender closed".into())),
+            None,
+            &mut last_error,
+            &timeline,
+        );
+
+        let entries = timeline.entries();
+        let recorded: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.label.as_str(), e.detail.as_str()))
+            .collect();
+        let rejected = Error::Webrtc("set_parameters rejected".into()).to_string();
+        let closed = Error::Webrtc("sender closed".into()).to_string();
+        assert_eq!(
+            recorded,
+            vec![
+                ("bitrate cap failed", rejected.as_str()),
+                ("bitrate cap failed", closed.as_str()),
+                ("bitrate cap", "500 kbit/s"),
+                ("bitrate cap failed", closed.as_str()),
+            ]
+        );
     }
 }

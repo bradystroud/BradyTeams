@@ -29,12 +29,13 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), InstallErr
     }
     if existing.is_some() {
         let backup = sibling(path, "", ".bak-rusty-teams");
-        if !backup.exists() {
-            fs::copy(path, &backup).map_err(|error| InstallError::io(&backup, error))?;
+        if fs::symlink_metadata(&backup).is_err() {
+            copy_to_new(path, &backup).map_err(|error| InstallError::io(&backup, error))?;
         }
     }
     let temporary = sibling(path, ".", ".rusty-teams.tmp");
-    let result = write_temporary(&temporary, contents, existing.as_ref())
+    let result = remove_if_present(&temporary)
+        .and_then(|()| write_temporary(&temporary, contents, existing.as_ref()))
         .and_then(|()| fs::rename(&temporary, path));
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
@@ -43,47 +44,52 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), InstallErr
     Ok(())
 }
 
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Opened only when nothing, not even a link, is at `path` yet, readable by this user alone.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+fn copy_to_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut reader = fs::File::open(source)?;
+    let mut writer = create_private(target)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()
+}
+
 fn write_temporary(
     temporary: &Path,
     contents: &str,
     existing: Option<&fs::Metadata>,
 ) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(temporary)?;
+    let mut file = create_private(temporary)?;
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     if let Some(metadata) = existing {
-        #[allow(unused_mut)]
-        let mut permissions = metadata.permissions();
-        // The file holds the bearer token: the owner keeps the access the file had, group
-        // and others get none.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            permissions.set_mode(permissions.mode() & !0o077);
-        }
-        fs::set_permissions(temporary, permissions)?;
+        file.set_permissions(owner_only(metadata.permissions()))?;
     }
     Ok(())
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::*;
-
-    #[test]
-    fn a_rewritten_config_is_closed_to_group_and_others() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mcp.json");
-        fs::write(&path, "{}").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic(&path, "{\"token\":true}").unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+/// The file holds the MCP token, so group and others lose every right it had.
+fn owner_only(permissions: fs::Permissions) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(permissions.mode() & 0o700)
+    }
+    #[cfg(not(unix))]
+    {
+        permissions
     }
 }

@@ -1,5 +1,5 @@
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ClientConfig};
+use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Map, Value};
@@ -19,11 +19,23 @@ pub struct ToolSession {
 
 impl ToolSession {
     pub async fn connect(endpoint: &McpEndpoint) -> Result<Self, String> {
+        Self::connect_with(endpoint, ClientConfig::default()).await
+    }
+
+    /// The server names the agent on its review cards from this client name, never from a
+    /// tool argument.
+    pub async fn connect_as(endpoint: &McpEndpoint, client_name: &str) -> Result<Self, String> {
+        let mut config = ClientConfig::default();
+        config.client_info = Implementation::new(client_name, env!("CARGO_PKG_VERSION"));
+        Self::connect_with(endpoint, config).await
+    }
+
+    async fn connect_with(endpoint: &McpEndpoint, config: ClientConfig) -> Result<Self, String> {
         let transport = StreamableHttpClientTransport::from_config(
             StreamableHttpClientTransportConfig::with_uri(endpoint.url.clone())
                 .auth_header(endpoint.token.clone()),
         );
-        let client = ClientConfig::default()
+        let client = config
             .serve(transport)
             .await
             .map_err(|error| error.to_string())?;

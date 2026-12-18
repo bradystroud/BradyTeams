@@ -40,6 +40,8 @@ pub struct AgentPolicy {
     pub calendar: bool,
     pub transcripts: bool,
     pub meetings: bool,
+    /// Conversations with a running write window: readable and writable while it lasts.
+    pub granted: BTreeSet<String>,
 }
 
 impl Default for AgentPolicy {
@@ -54,6 +56,7 @@ impl Default for AgentPolicy {
             calendar: false,
             transcripts: false,
             meetings: false,
+            granted: BTreeSet::new(),
         }
     }
 }
@@ -67,11 +70,13 @@ impl AgentPolicy {
     }
 
     pub fn can_read(&self, kind: ConversationKind, conversation_id: &str) -> bool {
-        self.enabled && self.access(kind).allows(conversation_id)
+        self.enabled
+            && (self.access(kind).allows(conversation_id) || self.granted.contains(conversation_id))
     }
 
     pub fn can_write(&self, kind: ConversationKind, conversation_id: &str) -> bool {
-        self.can_read(kind, conversation_id) && self.write
+        self.can_read(kind, conversation_id)
+            && (self.write || self.granted.contains(conversation_id))
     }
 
     pub fn can_organize_meetings(&self) -> bool {
@@ -79,10 +84,14 @@ impl AgentPolicy {
     }
 
     /// Each kind has its own scope, so the kind is read from the store. A conversation the
-    /// store does not hold has no kind and is readable only when both scopes allow it.
+    /// store does not hold has no kind and is readable only when both scopes allow it, or when
+    /// the user granted it a write window.
     pub fn can_read_stored(&self, store: &Store, conversation_id: &str) -> bool {
         if !self.enabled {
             return false;
+        }
+        if self.granted.contains(conversation_id) {
+            return true;
         }
         match stored_kind(store, conversation_id) {
             Ok(Some(kind)) => self.access(kind).allows(conversation_id),
@@ -140,6 +149,20 @@ mod tests {
             write,
             ..AgentPolicy::default()
         }
+    }
+
+    #[test]
+    fn a_write_window_opens_one_conversation_for_reading_and_writing() {
+        let mut policy = policy(Access::None, Access::None, false);
+        policy.granted.insert("c1".to_owned());
+        assert!(policy.can_read(ConversationKind::Chat, "c1"));
+        assert!(policy.can_write(ConversationKind::Channel, "c1"));
+        let store = Store::open_in_memory().unwrap();
+        assert!(policy.can_read_stored(&store, "c1"));
+        assert!(!policy.can_read_stored(&store, "c2"));
+        assert!(!policy.can_read(ConversationKind::Chat, "c2"));
+        policy.enabled = false;
+        assert!(!policy.can_write(ConversationKind::Chat, "c1"));
     }
 
     #[test]

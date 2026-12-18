@@ -26,7 +26,7 @@ const MARKER_FILE: &str = "sign-out-pending";
 const CREDENTIALS_FILE: &str = "sign-out-credentials.json";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
-const ACCOUNT_ENTRIES: [&str; 7] = [
+const ACCOUNT_ENTRIES: [&str; 8] = [
     app_base::orgs::ORGS_FILE,
     app_base::account_context::CONTEXT_FILE,
     app_base::account_context::OS_SSO_REFUSED_FILE,
@@ -34,6 +34,7 @@ const ACCOUNT_ENTRIES: [&str; 7] = [
     "images-personal",
     "banners",
     crate::notify::native::PICTURE_FOLDER,
+    crate::views::image_viewer::PICTURE_FOLDER,
 ];
 /// The WebView2 profiles of both contexts, in the data folder (Windows has no managed
 /// Chromium profile). Must match `WEBVIEW_FOLDER` in `crates/app/src/main.rs`.
@@ -77,7 +78,7 @@ pub fn confirm(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
         state.update(cx, |state, cx| state.raise_notice(tr(key), None, cx));
         return;
     }
-    let state = state.clone();
+    let state = crate::loaded_orgs::call_or_shown(cx).unwrap_or_else(|| state.clone());
     let app = [("app", app_base::APP_NAME)];
     let mut description = tr_with("sign_out.body", &app);
     if state.read(cx).in_call() {
@@ -143,7 +144,7 @@ fn restart(state: &Entity<AppState>, cx: &mut App) {
             std::fs::write(&marker, b"")?;
             let spawned = std::env::current_exe().and_then(|exe| {
                 std::process::Command::new(exe)
-                    .args(app_base::start_flags::current_restart_arguments(None))
+                    .args(app_base::start_flags::current_restart_arguments())
                     .env(
                         app_base::updater::RELAUNCH_ENV,
                         std::process::id().to_string(),
@@ -557,7 +558,8 @@ fn write_retry_list(path: &Path, credentials: &[Credential]) -> std::io::Result<
 
 /// The managed sign-in browser profiles of both contexts (Chromium and Firefox), their mode
 /// files and the MCAS marker of the old tenant. A Flatpak browser's profiles are in its own
-/// data folder; every known one is cleared, since the user may have switched browsers.
+/// data folder unless the app runs as a Flatpak too; every known one is cleared, since the user
+/// may have switched browsers.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn browser_profiles(account: &Account) -> Vec<PathBuf> {
     let Some(config) = crate::linux_browser::account_browser_config(
@@ -658,6 +660,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::time::Instant;
 
     use std::path::Path;
@@ -888,6 +891,7 @@ mod tests {
             "images",
             "images-personal",
             "banners",
+            "opened-pictures",
         ] {
             assert!(is_account_entry(name), "{name}");
         }
@@ -906,6 +910,7 @@ mod tests {
             "cache.sqlite3.bak",
             "sign-out-pending",
             "sign-out-credentials.json",
+            "cache.opened-pictures",
         ] {
             assert!(!is_account_entry(name), "{name}");
         }

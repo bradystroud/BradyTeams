@@ -18,3 +18,14 @@ No real account data in the report: no tokens, chats, names or ids.
 ## Supported versions
 
 Only the latest release gets security fixes.
+
+## Verify a download
+
+BradyTeams releases are macOS builds made by `.github/workflows/bradyteams-release.yml` from `main`. Each app is signed with the Developer ID of BRADY MATTHEW STROUD (team AQ6HPWB3D9) and notarized by Apple. Check a downloaded or installed app:
+
+```bash
+codesign --verify --deep --strict --verbose=2 /Applications/BradyTeams.app
+spctl --assess --type execute --verbose /Applications/BradyTeams.app
+```
+
+The output must name that Developer ID and say the app is notarized. BradyTeams releases have no build provenance attestation and no `SHA256SUMS` list.

@@ -12,15 +12,15 @@ pub mod store;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agents::{AgentAction, AgentProfile, Environment};
+use agents::{AgentAction, AgentProfile, AgentSettings, Environment};
 pub use app_base::agents::{lanes, settings_problems};
 use app_base::ui_locale::{tr, tr_with};
 pub use app_ui_kit::{settings_controls, spinner};
 use gpui_kit::*;
 
 pub use runs::{
-    AgentRun, AgentRuns, AgentRunsEvent, AgentRunsHandle, RunState, StartOptions, StartRequest,
-    needs_dialog,
+    AgentRun, AgentRuns, AgentRunsEvent, AgentRunsHandle, HeldRevision, RunState, StartOptions,
+    StartRequest, needs_dialog,
 };
 
 use crate::app_state::{AppHandle, AppState};
@@ -106,10 +106,7 @@ pub fn start_run_when_mcp_ready(
         }
         cx.update(|cx| {
             if mcp_bridge::endpoint(cx).is_none() {
-                raise_notice(
-                    "MCP server is not running - the agent cannot reply".to_owned(),
-                    cx,
-                );
+                raise_notice(tr("agent_run.mcp_unavailable"), cx);
             }
             start_run(
                 &action_id,
@@ -172,23 +169,32 @@ pub fn open_settings(cx: &mut App) {
     }
 }
 
-pub fn has_session(session_id: &str, cx: &App) -> bool {
-    runs_handle(cx).is_some_and(|runs| runs.read(cx).by_session(session_id).is_some())
+/// True when "Open session" can do something: the run is known and its agent still
+/// exists with an open session command. Codex, Cursor and Antigravity have none.
+pub fn can_open_session(session_id: &str, cx: &App) -> bool {
+    !session_id.is_empty()
+        && runs_handle(cx).is_some_and(|runs| {
+            let runs = runs.read(cx);
+            runs.by_session(session_id)
+                .is_some_and(|run| runs.settings().can_open_session(&run.agent_id))
+        })
 }
 
 pub fn open_session(session_id: &str, cx: &mut App) {
-    let run = runs_handle(cx).and_then(|runs| runs.read(cx).by_session(session_id).cloned());
-    match run {
-        Some(run) => open_run_session(&run, cx),
+    let found = runs_handle(cx).and_then(|runs| {
+        let runs = runs.read(cx);
+        runs.by_session(session_id)
+            .map(|run| (run.clone(), runs.settings().clone()))
+    });
+    match found {
+        Some((run, settings)) => open_run_session(&run, &settings, cx),
         None => raise_notice(tr("agent_run.not_from_app"), cx),
     }
 }
 
-fn open_run_session(run: &AgentRun, cx: &mut App) {
-    let Some(handle) = cx.try_global::<AppHandle>() else {
-        return;
-    };
-    let settings = store::load_settings(&handle.0.read(cx).store);
+/// `settings` are the ones `AgentRuns` holds, as `can_open_session` reads them, so the button
+/// and the click agree. They are passed in: `AgentRuns` may be updating when this runs.
+fn open_run_session(run: &AgentRun, settings: &AgentSettings, cx: &mut App) {
     let Some(profile) = settings
         .agents
         .iter()
@@ -204,11 +210,11 @@ fn open_run_session(run: &AgentRun, cx: &mut App) {
     let spawned = agents::open_session_invocation(profile, &action, &run.session_id)
         .map_err(|error| crate::notice::errors::describe_invocation(&error))
         .and_then(|invocation| {
-            std::process::Command::new(&invocation.program)
-                .args(&invocation.args)
-                .spawn()
-                .map(drop)
-                .map_err(|error| error.to_string())
+            let mut command = std::process::Command::new(&invocation.program);
+            command.args(&invocation.args);
+            #[cfg(target_os = "linux")]
+            app_base::linux_gpu::keep_from(&mut command);
+            command.spawn().map(drop).map_err(|error| error.to_string())
         });
     if let Err(error) = spawned {
         raise_notice(
