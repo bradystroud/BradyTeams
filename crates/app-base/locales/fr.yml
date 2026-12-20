@@ -138,6 +138,7 @@ settings:
     ringtones: "SONNERIES"
     server: "SERVEUR"
     teams_and_channels: "ÉQUIPES ET CANAUX"
+    note_taking: "PRISE DE NOTES"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Indiquez aux autres quand vous avez vu leurs messages et sachez quand ils ont vu les vôtres. Fermez puis rouvrez les fenêtres de conversation pour que le paramètre s'applique à ces conversations."
   calls:
     ringtones: Sonneries
+    granola_notes: "Démarrer une note Granola quand un appel est connecté"
+    granola_notes_detail: "Granola ne détecte pas les appels de cette application. L'application Granola est requise."
   about:
     build: "Version de compilation"
   account:

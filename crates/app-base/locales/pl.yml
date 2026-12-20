@@ -138,6 +138,7 @@ settings:
     ringtones: "DZWONKI"
     server: "SERWER"
     teams_and_channels: "ZESPOŁY I KANAŁY"
+    note_taking: "NOTATKI"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Informuj innych, kiedy widzisz ich wiadomości, i sprawdzaj, kiedy oni zobaczą Twoje. Zamknij i otwórz ponownie okna czatów, aby ustawienie zaczęło w nich działać."
   calls:
     ringtones: Dzwonki
+    granola_notes: "Rozpocznij notatkę Granola po połączeniu rozmowy"
+    granola_notes_detail: "Granola nie wykrywa połączeń w tej aplikacji. Wymaga aplikacji Granola."
   about:
     build: "Kompilacja"
   account:

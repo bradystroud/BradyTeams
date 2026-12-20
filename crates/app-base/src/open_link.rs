@@ -70,6 +70,14 @@ pub fn open_notification_settings(cx: &mut App, bundle_identifier: &str) {
     ));
 }
 
+/// Granola's deep link that makes a note and starts transcribing. The link is fixed here, not
+/// taken from a message, so it does not go through the allow list.
+pub const GRANOLA_NEW_NOTE_URL: &str = "granola://new-document?creation_source=bradyteams";
+
+pub fn open_granola_note(cx: &mut App) {
+    cx.open_url(GRANOLA_NEW_NOTE_URL);
+}
+
 fn scheme_of(raw: &str) -> &str {
     raw.trim()
         .split_once(':')

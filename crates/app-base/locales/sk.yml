@@ -138,6 +138,7 @@ settings:
     ringtones: "VYZVÁŇACIE TÓNY"
     server: "SERVER"
     teams_and_channels: "TÍMY A KANÁLY"
+    note_taking: "POZNÁMKY"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Umožnite ostatným zistiť, kedy ste si prečítali ich správy, a zistite, kedy si prečítali vaše. Aby sa nastavenie v chatoch prejavilo, zatvorte a znova otvorte ich okná."
   calls:
     ringtones: Vyzváňacie tóny
+    granola_notes: "Spustiť poznámku Granola po spojení hovoru"
+    granola_notes_detail: "Granola nerozpozná hovory v tejto aplikácii. Vyžaduje aplikáciu Granola."
   about:
     build: "Zostavenie"
   account:

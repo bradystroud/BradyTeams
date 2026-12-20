@@ -138,6 +138,7 @@ settings:
     ringtones: "RINGTONES"
     server: "SERVER"
     teams_and_channels: "TEAMS AND CHANNELS"
+    note_taking: "NOTE TAKING"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Let people know when you've seen their messages and know when they've seen yours. Close and reopen any chat windows for the setting to take effect in those chats."
   calls:
     ringtones: Ringtones
+    granola_notes: "Start a Granola note when a call connects"
+    granola_notes_detail: "Granola does not detect calls in this app. Needs the Granola app."
   about:
     build: "Build"
   account:

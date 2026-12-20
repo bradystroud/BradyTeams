@@ -138,6 +138,7 @@ settings:
     ringtones: "МЕЛОДІЇ ДЗВІНКА"
     server: "СЕРВЕР"
     teams_and_channels: "КОМАНДИ Й КАНАЛИ"
+    note_taking: "НОТАТКИ"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Повідомляйте людям, що ви бачили їхні повідомлення, і знайте, коли вони побачили ваші. Закрийте й знову відкрийте вікна чатів, щоб налаштування набуло чинності в них."
   calls:
     ringtones: Мелодії дзвінка
+    granola_notes: "Починати нотатку Granola, коли дзвінок з'єднано"
+    granola_notes_detail: "Granola не виявляє дзвінки в цьому застосунку. Потрібен застосунок Granola."
   about:
     build: "Збірка"
   account:

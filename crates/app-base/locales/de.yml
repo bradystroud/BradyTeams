@@ -138,6 +138,7 @@ settings:
     ringtones: "KLINGELTÖNE"
     server: "SERVER"
     teams_and_channels: "TEAMS UND KANÄLE"
+    note_taking: "NOTIZEN"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Zeigen Sie anderen, wann Sie ihre Nachrichten gesehen haben, und erfahren Sie, wann sie Ihre gesehen haben. Schliessen und öffnen Sie Chatfenster erneut, damit die Einstellung in diesen Chats gilt."
   calls:
     ringtones: Klingeltöne
+    granola_notes: "Granola-Notiz starten, wenn ein Anruf verbunden ist"
+    granola_notes_detail: "Granola erkennt Anrufe in dieser App nicht. Die Granola-App muss installiert sein."
   about:
     build: "Build"
   account:

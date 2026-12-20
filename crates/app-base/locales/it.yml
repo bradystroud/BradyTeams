@@ -138,6 +138,7 @@ settings:
     ringtones: SUONERIE
     server: SERVER
     teams_and_channels: TEAM E CANALI
+    note_taking: "APPUNTI"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "Consenti agli altri di sapere quando hai visualizzato i loro messaggi e scopri quando hanno visualizzato i tuoi. Chiudi e riapri le finestre di chat affinché l'impostazione abbia effetto in tali chat."
   calls:
     ringtones: Suonerie
+    granola_notes: "Avvia una nota Granola quando una chiamata si connette"
+    granola_notes_detail: "Granola non rileva le chiamate di questa app. Serve l'app Granola."
   about:
     build: Build
   account:

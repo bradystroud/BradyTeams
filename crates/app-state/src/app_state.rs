@@ -288,6 +288,9 @@ pub struct AppState {
     pub demo_chat_desktop: HashMap<String, teams_core::DesktopNotifications>,
     pub call_share_motion: bool,
     pub call_share_standout: bool,
+    pub granola_notes: bool,
+    /// A Granola note was opened for the calls going on now.
+    pub granola_note_open: bool,
     pub call_report_enabled: bool,
     pub call_report_dir: std::path::PathBuf,
     /// Call reports a quit may still have to write.
@@ -556,6 +559,8 @@ impl AppState {
             demo_chat_desktop: HashMap::new(),
             call_share_motion: false,
             call_share_standout: false,
+            granola_notes: false,
+            granola_note_open: false,
             call_report_enabled: true,
             call_report_dir: crate::call::actions::default_report_directory(),
             call_reports: Vec::new(),
@@ -612,6 +617,8 @@ impl AppState {
             crate::call::load_flag(&state.store, crate::call::SHARE_MOTION_META_KEY);
         state.call_share_standout =
             crate::call::load_flag(&state.store, crate::call::SHARE_STANDOUT_META_KEY);
+        state.granola_notes =
+            crate::call::load_flag(&state.store, crate::call::granola::GRANOLA_NOTES_META_KEY);
         state.call_report_enabled = crate::call::load_report_enabled(&state.store);
         state.call_view = crate::call::ViewSettings::load(&state.store);
         state.call_background = crate::call::load_background(&state.store);
