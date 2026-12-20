@@ -789,7 +789,9 @@ impl AppState {
         let sharer_before = call.model.screen_sharer.clone();
         let local_share_before = call.model.local_share_source.is_some();
         let lobby_before = call.model.lobby_mris();
+        let state_before = call.model.state.clone();
         call.model.apply(update);
+        let first_connect = super::granola::first_connect(&state_before, &call.model.state);
         if call.model.someone_entered_the_lobby(&lobby_before)
             && call
                 .lobby_tone_at
@@ -824,6 +826,9 @@ impl AppState {
         }
         drop_stopped_media(call, cx);
         let Some(reason) = call.model.ended_reason().cloned() else {
+            if first_connect {
+                self.start_granola_note(cx);
+            }
             cx.emit(AppEvent::Call);
             cx.notify();
             return;
@@ -852,7 +857,8 @@ impl AppState {
             .pending_move
             .take()
             .or_else(|| room_closed_move(call, &reason));
-        if let Some(tone) = end_tone(call.model.kind, next_move.is_some()) {
+        let moving = next_move.is_some();
+        if let Some(tone) = end_tone(call.model.kind, moving) {
             cx.emit(AppEvent::CallTone(tone));
         }
         let end_screen = (call.viewing && !back_to_held && next_move.is_none())
@@ -882,6 +888,9 @@ impl AppState {
             (Some(next_move), _) => self.join_moved_call(next_move, cx),
             (None, Some(end_screen)) => self.call_end = Some(end_screen),
             (None, None) => self.raise_notice(notice, None, cx),
+        }
+        if !moving && self.call.is_none() && self.held_call.is_none() {
+            self.granola_session_ended();
         }
         self.refresh_call_history_after_call(cx);
         cx.emit(AppEvent::Call);
@@ -1998,6 +2007,51 @@ mod tests {
             })
         });
         assert!(!shown(&app, cx));
+    }
+
+    fn update_call(app: &Entity<AppState>, cx: &mut TestAppContext, update: CallUpdate) {
+        cx.update(|cx| app.update(cx, |state, cx| state.apply_call_update(7, update, cx)));
+    }
+
+    fn granola_note_open(app: &Entity<AppState>, cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| app.read(cx).granola_note_open)
+    }
+
+    #[gpui_kit::test]
+    fn a_granola_note_opens_once_when_the_call_first_connects(cx: &mut TestAppContext) {
+        let (app, _control) = app_with_commands(cx, CallModel::meeting("Standup", false), None);
+        cx.update(|cx| app.update(cx, |state, cx| state.set_granola_notes(true, cx)));
+        assert!(!granola_note_open(&app, cx));
+        let since = Instant::now();
+        update_call(&app, cx, CallUpdate::State(CallState::Connected { since }));
+        assert!(granola_note_open(&app, cx));
+        update_call(
+            &app,
+            cx,
+            CallUpdate::State(CallState::Reconnecting { since }),
+        );
+        update_call(&app, cx, CallUpdate::State(CallState::Connected { since }));
+        assert!(granola_note_open(&app, cx));
+        let reason = EndReason::LocalHangup;
+        update_call(&app, cx, CallUpdate::State(CallState::Ended { reason }));
+        assert!(!granola_note_open(&app, cx));
+    }
+
+    #[gpui_kit::test]
+    fn no_granola_note_opens_while_the_setting_is_off(cx: &mut TestAppContext) {
+        let (app, _control) = app_with_commands(cx, CallModel::meeting("Standup", false), None);
+        let since = Instant::now();
+        update_call(&app, cx, CallUpdate::State(CallState::Connected { since }));
+        assert!(!granola_note_open(&app, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_granola_setting_is_remembered(cx: &mut TestAppContext) {
+        let (app, _control) = app_with_commands(cx, live_meeting(false), None);
+        let store = cx.update(|cx| app.read(cx).store.clone());
+        cx.update(|cx| app.update(cx, |state, cx| state.set_granola_notes(true, cx)));
+        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        assert!(cx.update(|cx| reopened.read(cx).granola_notes));
     }
 
     #[gpui_kit::test]

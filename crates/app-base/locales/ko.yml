@@ -138,6 +138,7 @@ settings:
     ringtones: "벨소리"
     server: "서버"
     teams_and_channels: "Teams 및 채널"
+    note_taking: "메모"
   calendar:
     section_google: "Google"
     section_caldav: "CalDAV"
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "사람들에게 그들의 메시지를 언제 보았는지, 그리고 그들이 사용자의 메시지를 언제 보았는지 알립니다. 설정이 해당 채팅에 적용되도록 채팅 창을 닫았다가 다시 엽니다."
   calls:
     ringtones: "벨소리"
+    granola_notes: "통화가 연결되면 Granola 메모 시작"
+    granola_notes_detail: "Granola는 이 앱의 통화를 감지하지 못합니다. Granola 앱이 필요합니다."
   about:
     build: "빌드"
   account:

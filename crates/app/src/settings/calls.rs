@@ -1,12 +1,15 @@
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::rows::{Choice, caption, control_row, select, text_button};
+use super::rows::{Choice, caption, control_row, select, text_button, toggle_row};
+use crate::app_state::AppState;
 use crate::i18n::tr;
 use crate::notify::NotificationCenter;
 use crate::notify::sounds::{Ringtone, RingtoneCallType};
+use crate::theme;
 
-pub fn render(center: &Entity<NotificationCenter>, cx: &App) -> Div {
+pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
     let ringtones = center.read(cx).settings().sounds.ringtones;
     let rows = RingtoneCallType::ALL
         .into_iter()
@@ -18,6 +21,23 @@ pub fn render(center: &Entity<NotificationCenter>, cx: &App) -> Div {
         .w_full()
         .child(caption(tr("settings.caption.ringtones")))
         .children(rows)
+        .when(cfg!(any(target_os = "macos", windows)), |page| {
+            page.child(caption(tr("settings.caption.note_taking")))
+                .child(granola_row(app, cx))
+        })
+}
+
+fn granola_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
+    let on = app.read(cx).granola_notes;
+    let app = app.clone();
+    toggle_row(
+        "settings-granola-notes",
+        tr("settings.calls.granola_notes"),
+        tr("settings.calls.granola_notes_detail"),
+        theme::text_muted(),
+        on,
+    )
+    .on_click(move |_, _, cx| app.update(cx, |state, cx| state.set_granola_notes(!on, cx)))
 }
 
 fn ringtone_row(

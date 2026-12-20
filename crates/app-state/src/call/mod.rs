@@ -4,6 +4,7 @@ pub mod calendar_settings;
 pub mod consult;
 pub mod end_actions;
 pub mod features;
+pub mod granola;
 pub mod history;
 pub mod join;
 pub mod launcher;

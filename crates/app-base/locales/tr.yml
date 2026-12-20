@@ -138,6 +138,7 @@ settings:
     ringtones: ZİL SESLERİ
     server: SUNUCU
     teams_and_channels: EKİPLER VE KANALLAR
+    note_taking: "NOT ALMA"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: İletilerini gördüğünüzde kişilerin bunu bilmesini ve sizinkileri gördüklerinde bunu bilmenizi sağlar. Ayarın açık sohbet pencerelerinde geçerli olması için bu pencereleri kapatıp yeniden açın.
   calls:
     ringtones: Zil sesleri
+    granola_notes: "Arama bağlandığında Granola notu başlat"
+    granola_notes_detail: "Granola bu uygulamadaki aramaları algılamaz. Granola uygulaması gerekir."
   about:
     build: Derleme
   account:

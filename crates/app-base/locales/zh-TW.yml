@@ -138,6 +138,7 @@ settings:
     ringtones: "鈴聲"
     server: "伺服器"
     teams_and_channels: "團隊與頻道"
+    note_taking: "筆記"
   calendar:
     section_google: GOOGLE
     section_caldav: CALDAV
@@ -366,6 +367,8 @@ settings:
     read_receipts_detail: "讓對方知道您已查看他們的訊息，也讓您知道對方何時已讀。請關閉並重新開啟聊天視窗以套用設定。"
   calls:
     ringtones: 鈴聲
+    granola_notes: "通話接通時開始 Granola 筆記"
+    granola_notes_detail: "Granola 無法偵測此應用程式中的通話。需要 Granola 應用程式。"
   about:
     build: "建置版本"
   account:
