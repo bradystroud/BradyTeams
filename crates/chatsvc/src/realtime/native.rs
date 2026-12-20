@@ -71,13 +71,41 @@ pub(super) fn parse_frame(text: &str) -> Option<Frame<'_>> {
     })
 }
 
-pub(super) fn socket_url(host: &str, endpoint_id: &str, correlation: &str, now_ms: u128) -> String {
+/// `ccid` is the connection id the last `trouter.connected` gave, empty on the first connect.
+/// Sending it back asks Trouter to resume that connection, so its `surl` stays the same: the
+/// callback links a running call handed to Teams are built on that `surl`.
+pub(super) fn socket_url(
+    host: &str,
+    endpoint_id: &str,
+    ccid: &str,
+    correlation: &str,
+    now_ms: u128,
+) -> String {
     let client_info =
         json!({"cv": CLIENT_VERSION, "ua": "TeamsCDL", "hr": "", "v": UI_VERSION}).to_string();
     format!(
-        "wss://{host}/v4/c?tc={}&timeout=40&epid={endpoint_id}&ccid=&cor_id={correlation}&con_num={now_ms}_0",
-        percent_encode(&client_info)
+        "wss://{host}/v4/c?tc={}&timeout=40&epid={endpoint_id}&ccid={}&cor_id={correlation}&con_num={now_ms}_0",
+        percent_encode(&client_info),
+        percent_encode(ccid)
     )
+}
+
+/// The `connected` status detail: whether the address changed since the last connect, and which
+/// fields Trouter sent, so a log shows why callbacks stopped after a reconnect. No values.
+fn connected_detail(previous_surl: &str, surl: &str, args: &Value) -> String {
+    let address = if previous_surl.is_empty() {
+        "first address"
+    } else if previous_surl == surl {
+        "same address"
+    } else {
+        "new address"
+    };
+    let mut fields: Vec<&str> = args
+        .as_object()
+        .map(|args| args.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    fields.sort_unstable();
+    format!("{address}; fields: {}", fields.join(","))
 }
 
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -348,6 +376,7 @@ pub(super) struct NativeTrouter {
     retry_signal: Option<Arc<Notify>>,
     ack_counter: u64,
     surl: String,
+    ccid: String,
     registered_at: Option<Instant>,
     liveness: Liveness,
 }
@@ -395,6 +424,7 @@ impl NativeTrouter {
             retry_signal,
             ack_counter: 0,
             surl: String::new(),
+            ccid: String::new(),
             registered_at: None,
             liveness,
         }
@@ -438,6 +468,9 @@ impl NativeTrouter {
                 Ended::Lost { was_ready, reason } => {
                     if was_ready {
                         self.forward(&status_payload("disconnected", reason));
+                    } else {
+                        // Trouter may refuse to resume an old connection: start a fresh one.
+                        self.ccid.clear();
                     }
                     // A caller waits for proof: the new socket gives it, so connect at once.
                     let delay = if reason == NO_PROOF {
@@ -491,6 +524,7 @@ impl NativeTrouter {
         let url = socket_url(
             &self.host,
             &self.endpoint_id,
+            &self.ccid,
             &uuid::Uuid::new_v4().to_string(),
             now_ms() as u128,
         );
@@ -642,11 +676,16 @@ impl NativeTrouter {
                 };
                 match event.get("name").and_then(Value::as_str) {
                     Some("trouter.connected") => {
-                        let surl = event
-                            .pointer("/args/0/surl")
+                        let args = event.pointer("/args/0").cloned().unwrap_or(Value::Null);
+                        let surl = args
+                            .get("surl")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
+                        if let Some(ccid) = args.get("ccid").and_then(Value::as_str) {
+                            self.ccid = ccid.to_owned();
+                        }
+                        let previous_surl = self.surl.clone();
                         if let Err(detail) = self.register(&surl).await {
                             self.forward(&status_payload("error", &detail));
                             return false;
@@ -656,7 +695,10 @@ impl NativeTrouter {
                         self.transmit_activity(connection, false).await;
                         let endpoint = json!({"channel": "endpoint", "endpointId": self.endpoint_id, "trouterUri": format!("{}/unifiedPresenceService", self.surl)});
                         self.forward(&endpoint.to_string());
-                        self.forward(&status_payload("connected", ""));
+                        self.forward(&status_payload(
+                            "connected",
+                            &connected_detail(&previous_surl, &self.surl, &args),
+                        ));
                         self.liveness.prove(true);
                     }
                     Some("trouter.message_loss") => {
@@ -1102,7 +1144,7 @@ mod tests {
 
     #[test]
     fn the_socket_url_carries_the_endpoint_and_encoded_client_info() {
-        let url = socket_url("go-eu.trouter.teams.microsoft.com", "ep-1", "cor-1", 42);
+        let url = socket_url("go-eu.trouter.teams.microsoft.com", "ep-1", "", "cor-1", 42);
         assert!(
             url.starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?tc=%7B%22cv%22"),
             "{url}"
@@ -1111,6 +1153,34 @@ mod tests {
             url.ends_with("&timeout=40&epid=ep-1&ccid=&cor_id=cor-1&con_num=42_0"),
             "{url}"
         );
+    }
+
+    #[test]
+    fn a_reconnect_sends_back_the_connection_id_trouter_gave() {
+        let url = socket_url(
+            "go-eu.trouter.teams.microsoft.com",
+            "ep-1",
+            "a/b c",
+            "cor-1",
+            42,
+        );
+        assert!(url.contains("&ccid=a%2Fb%20c&cor_id=cor-1"), "{url}");
+    }
+
+    #[test]
+    fn the_connected_detail_says_whether_the_address_changed_without_values() {
+        let args = json!({"surl": "https://secret/", "ccid": "id-1", "id": "x"});
+        assert_eq!(
+            connected_detail("", "https://secret/", &args),
+            "first address; fields: ccid,id,surl"
+        );
+        assert_eq!(
+            connected_detail("https://secret/", "https://secret/", &args),
+            "same address; fields: ccid,id,surl"
+        );
+        let detail = connected_detail("https://old/", "https://secret/", &args);
+        assert_eq!(detail, "new address; fields: ccid,id,surl");
+        assert!(!detail.contains("secret"));
     }
 
     #[test]
