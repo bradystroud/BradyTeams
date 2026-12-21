@@ -1584,7 +1584,9 @@ fn browser_rtp_from_teams(
     attributes.push(Attribute::flag("rtcp-mux"));
     Media {
         kind: source.kind.clone(),
-        port: if role == LineRole::ScreenShare && source.port == "0" {
+        // Port 0 is a rejected line: Teams sends it without transport attributes, and on
+        // port 9 WebRTC takes it as live and refuses the offer for its missing fingerprint.
+        port: if source.port == "0" {
             source.port.clone()
         } else {
             BROWSER_PORT.to_owned()
