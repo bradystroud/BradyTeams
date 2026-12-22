@@ -1089,12 +1089,27 @@ const LIST_BEFORE_OPEN: bool = cfg!(any(windows, target_os = "macos"));
 /// probe opens once.
 const PICK_AGAIN_IN_PROBES: bool = !cfg!(target_os = "macos");
 
+#[cfg(target_os = "macos")]
+const NO_CAMERA_ACCESS: &str = "macOS does not allow this app to use the camera. Restart the app, \
+     or allow it in System Settings > Privacy & Security > Camera";
+
 fn open_camera(
     index: CameraIndex,
     quality: VideoQuality,
 ) -> std::result::Result<(Camera, String), nokhwa::NokhwaError> {
-    if LIST_BEFORE_OPEN && let Ok(opened) = open_picked_format(index.clone(), quality) {
-        return Ok(opened);
+    let mut first_error = None;
+    if LIST_BEFORE_OPEN {
+        match open_picked_format(index.clone(), quality) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => first_error = Some(error),
+        }
+    }
+    // The probes would only fail on this too, with an error about a format.
+    #[cfg(target_os = "macos")]
+    if !nokhwa::nokhwa_check() {
+        return Err(nokhwa::NokhwaError::GeneralError(
+            NO_CAMERA_ACCESS.to_owned(),
+        ));
     }
     // Probe the device list without committing to a slow Closest(NV12) open.
     // Without a new pick this loop would open the same probes as the one
@@ -1134,7 +1149,9 @@ fn open_camera(
             let label = format_label(&camera.camera_format());
             Ok((camera, label))
         }
-        Err(error) => Err(last_error.unwrap_or(error)),
+        // The first error names the cause. A probe asks for sizes the camera may not
+        // have, so its error can be about the probe only.
+        Err(error) => Err(first_error.or(last_error).unwrap_or(error)),
     }
 }
 

@@ -31,6 +31,12 @@ impl UserInput {
         self.last_input_millis.store(elapsed, Ordering::Relaxed);
     }
 
+    /// Whether the app got no input for at least `pause`.
+    pub fn quiet_for(&self, pause: Duration) -> bool {
+        self.last_input()
+            .is_none_or(|input| input.elapsed() >= pause)
+    }
+
     fn last_input(&self) -> Option<Instant> {
         match self.last_input_millis.load(Ordering::Relaxed) {
             NO_INPUT => None,

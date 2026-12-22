@@ -25,6 +25,10 @@ const WINDOW_WAIT: Duration = Duration::from_secs(30);
 /// How often the progress dialog redraws while downloading.
 const PROGRESS_REDRAW: Duration = Duration::from_millis(250);
 const DIALOG_WIDTH: f32 = 460.;
+/// How often a macOS window looks whether another window installed an update.
+const REPLACED_CHECK: Duration = Duration::from_secs(5);
+/// Input this recent may be a draft or a message still on its way, so the restart waits.
+const INPUT_PAUSE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 enum Stage {
@@ -174,6 +178,7 @@ pub fn start(cx: &mut App) {
         return;
     }
     ensure_state(cx);
+    restart_when_replaced(cx);
     if let Some(running_tag) = installed_release()
         && let Some(tag) = staged_update(running_tag)
     {
@@ -375,6 +380,65 @@ fn download(update: AvailableUpdate, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Each account window is a process of its own, and only the one that installs an update
+/// waits for the swap. The others keep running from a bundle that is gone, and macOS then
+/// refuses them the camera. So each one restarts itself once it sees the new bundle.
+fn restart_when_replaced(cx: &mut App) {
+    let Some(install) = app_base::mac_update::current() else {
+        return;
+    };
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(started) = app_base::mac_update::file_id(&executable) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(REPLACED_CHECK).await;
+            if !app_base::mac_update::replaced(started, &executable)
+                || !cx.update(|cx| may_restart(cx))
+            {
+                continue;
+            }
+            let complete = cx
+                .background_spawn(
+                    async move { app_base::mac_update::installed_is_complete(install) },
+                )
+                .await;
+            // The check takes a moment: a call may have started since.
+            if !complete || !cx.update(|cx| may_restart(cx)) {
+                continue;
+            }
+            match app_base::mac_update::reopen_after_quit(install) {
+                Ok(()) => {
+                    app_base::diagnostics::record(
+                        "update: another window installed it, this one restarts",
+                    );
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                Err(error) => log::warn!("restart after an update failed: {error}"),
+            }
+        }
+    })
+    .detach();
+}
+
+/// Not during a call, while one rings, or while the user types or sends.
+fn may_restart(cx: &App) -> bool {
+    let busy = crate::loaded_orgs::handle(cx).is_some_and(|orgs| {
+        orgs.read(cx).states().iter().any(|state| {
+            let state = state.read(cx);
+            state.in_call() || state.rings.is_ringing()
+        })
+    });
+    !busy
+        && cx
+            .try_global::<crate::views::shell::UserInputHandle>()
+            .is_none_or(|input| input.0.quiet_for(INPUT_PAUSE))
 }
 
 fn restart(cx: &mut App) {

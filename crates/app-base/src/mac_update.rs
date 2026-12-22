@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 const VERSION_FILE: &str = "version.txt";
 const STAGED_DIRECTORY: &str = "app";
@@ -16,9 +16,12 @@ const SWAP_LOG: &str = "swap.log";
 
 /// Waits for the app to quit, moves the old bundle aside, moves the new one in, and
 /// starts it. When the move fails the old bundle goes back, so an app always remains.
-/// Arguments: process id, installed bundle, staged bundle, update folder, start command.
+/// Arguments: process id, installed bundle, staged bundle, update folder, start command,
+/// then the arguments of the new process. `-n` because a window of another account may
+/// still run from the old bundle, and `open` would only bring that one to the front.
 const SWAP_SCRIPT: &str = r#"
 pid="$1"; old="$2"; new="$3"; updates="$4"; start="$5"
+shift 5
 tries=0
 while kill -0 "$pid" 2>/dev/null; do
   tries=$((tries + 1))
@@ -29,7 +32,7 @@ previous="$old.previous"
 rm -rf "$previous"
 if ! mv "$old" "$previous"; then
   echo "could not move $old aside"
-  "$start" "$old"
+  "$start" -n "$old" --args "$@"
   exit 1
 fi
 if mv "$new" "$old"; then
@@ -42,7 +45,21 @@ else
   rm -rf "$old"
   mv "$previous" "$old"
 fi
-"$start" "$old"
+"$start" -n "$old" --args "$@"
+"#;
+
+/// Waits for this window's process to quit, then opens the bundle again.
+/// Arguments: process id, installed bundle, start command, then the arguments of the new process.
+const REOPEN_SCRIPT: &str = r#"
+pid="$1"; bundle="$2"; start="$3"
+shift 3
+tries=0
+while kill -0 "$pid" 2>/dev/null; do
+  tries=$((tries + 1))
+  if [ "$tries" -gt 600 ]; then echo "the app did not quit"; exit 1; fi
+  sleep 0.1
+done
+"$start" -n "$bundle" --args "$@"
 "#;
 
 /// Who signed a bundle, from `codesign -dv`.
@@ -283,6 +300,8 @@ fn spawn_swap(install: &Install, app: &Path, start: &str) -> Result<(), String> 
         .arg(app)
         .arg(&install.update_directory)
         .arg(start)
+        .args(crate::start_flags::current_restart_arguments())
+        .env_remove(crate::updater::RELAUNCH_ENV)
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_error)
@@ -299,6 +318,65 @@ pub fn install_and_relaunch(install: &Install, tag: &str) -> Result<(), String> 
         .ok_or_else(|| "no update is staged".to_owned())?;
     verify(install, &app, tag)?;
     spawn_swap(install, &app, "/usr/bin/open")
+}
+
+/// Which file on disk a path names. A replaced bundle has the same path and another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+pub fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn file_id(_path: &Path) -> Option<FileId> {
+    None
+}
+
+/// Whether another file took the place of the one `started` names. A missing file is not a
+/// replacement: the swap has the bundle moved aside for a moment.
+pub fn replaced(started: FileId, executable: &Path) -> bool {
+    file_id(executable).is_some_and(|now| now != started)
+}
+
+/// The installed bundle is complete and signed like the running one. A copy still in progress
+/// fails this. Runs `codesign`, so call it off the main thread.
+pub fn installed_is_complete(install: &Install) -> bool {
+    let requirement = format!("-R={}", install.signer.requirement());
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--deep", &requirement])
+        .arg(&install.bundle))
+    .is_ok()
+}
+
+fn spawn_reopen(process_id: u32, bundle: &Path, start: &str) -> Result<Child, String> {
+    Command::new("/bin/sh")
+        .args(["-c", REOPEN_SCRIPT, "bradyteams-reopen"])
+        .arg(process_id.to_string())
+        .arg(bundle)
+        .arg(start)
+        .args(crate::start_flags::current_restart_arguments())
+        .env_remove(crate::updater::RELAUNCH_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Start: {error}"))
+}
+
+/// Opens the installed bundle again, for the same account, once this process has quit.
+/// The caller quits the app.
+pub fn reopen_after_quit(install: &Install) -> Result<(), String> {
+    spawn_reopen(std::process::id(), &install.bundle, "/usr/bin/open").map(|_| ())
 }
 
 #[cfg(test)]
@@ -377,6 +455,77 @@ mod tests {
         assert_eq!(staged_update(&install, "v1.0.3"), None);
         assert!(!install.version_file().exists());
         assert!(!install.staged_directory().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_another_file_at_the_same_path_counts_as_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("teams");
+        let aside = directory.path().join("teams.previous");
+        fs::write(&executable, "old").unwrap();
+        let started = file_id(&executable).unwrap();
+        assert!(!replaced(started, &executable));
+        fs::rename(&executable, &aside).unwrap();
+        assert!(!replaced(started, &executable), "moved aside mid-swap");
+        fs::write(&executable, "new").unwrap();
+        assert!(replaced(started, &executable));
+        fs::rename(&aside, &executable).unwrap();
+        assert!(!replaced(started, &executable), "a failed swap was undone");
+    }
+
+    /// A start command that writes the arguments it gets, one per line.
+    #[cfg(unix)]
+    fn recorder(directory: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = directory.join("start.sh");
+        let output = directory.join("arguments");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        (script, output)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_scripts_open_a_new_instance_with_the_account_of_the_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let install = install(directory.path());
+        let (start, output) = recorder(directory.path());
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let bundle = install.bundle.display().to_string();
+        let expected = format!("-n\n{bundle}\n--args\n--account\norg two\n");
+
+        fs::create_dir_all(&install.bundle).unwrap();
+        let staged = install.staged_directory().join("BradyTeams.app");
+        fs::create_dir_all(&staged).unwrap();
+        let status = Command::new("/bin/sh")
+            .args(["-c", SWAP_SCRIPT, "test"])
+            .arg(gone.id().to_string())
+            .args([&install.bundle, &staged, &install.update_directory, &start])
+            .args(["--account", "org two"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+
+        fs::remove_file(&output).unwrap();
+        let status = Command::new("/bin/sh")
+            .args(["-c", REOPEN_SCRIPT, "test"])
+            .arg(gone.id().to_string())
+            .args([&install.bundle, &start])
+            .args(["--account", "org two"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
     }
 
     #[cfg(unix)]
