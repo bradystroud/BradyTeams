@@ -28,7 +28,7 @@ pub(super) async fn stop_local_publish(
     local_video: &mut LocalVideo,
     remote: &RemoteCall,
     media_links: &BTreeMap<String, String>,
-    request_id: &mut u32,
+    request_id: &mut MediaDescriptionRequests,
     control: &CallControl,
     timeline: &Timeline,
 ) {
@@ -64,8 +64,7 @@ pub(super) async fn stop_local_publish(
     if descriptions.is_empty() {
         return;
     }
-    *request_id += 1;
-    let id = *request_id;
+    let id = request_id.next(descriptions.iter().map(|d| d.mid.as_str()));
     match remote
         .signaling
         .update_media_descriptions(&url, &descriptions, id)

@@ -31,7 +31,7 @@ pub(super) struct DriveState {
     pub(super) remote_audio_received: bool,
     pub(super) local_video: LocalVideo,
     pub(super) camera_choice: DeviceChoice,
-    pub(super) media_description_request: u32,
+    pub(super) media_description_request: MediaDescriptionRequests,
     pub(super) current: PeerSession,
     pub(super) signaling: Arc<Signaling>,
     pub(super) media_leg_id: String,
@@ -302,7 +302,7 @@ pub(super) async fn prepare(
             Err(error) => timeline.record("camera preview failed", error.to_string()),
         }
     }
-    let mut media_description_request = 1u32;
+    let mut media_description_request = MediaDescriptionRequests::default();
 
     let wants_data_channel =
         options.data_channel && spec.as_ref().is_some_and(CallSpec::is_meeting);
@@ -684,6 +684,17 @@ pub(super) async fn prepare(
     }
     if sending_camera {
         control.send(CallUpdate::Camera(true));
+        // The answer's sendrecv camera line is not enough: the mixer keeps the source
+        // recvonly, and forwards nothing to the others, until it is told to publish.
+        if layout == Layout::Conference {
+            tell_bound_camera(
+                &remote,
+                &media_links,
+                &local_video,
+                &mut media_description_request,
+                timeline,
+            );
+        }
     }
     let mut software_audio: Option<SoftwareAudio> = None;
     let mut share_sound_wanted = false;
