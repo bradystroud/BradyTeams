@@ -360,7 +360,7 @@ pub(super) fn tell_bound_camera(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     local_video: &LocalVideo,
-    request_id: &mut u32,
+    request_id: &mut MediaDescriptionRequests,
     timeline: &Timeline,
 ) {
     let mid = local_video
@@ -379,7 +379,7 @@ pub(super) fn tell_bound_share(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     local_video: &LocalVideo,
-    request_id: &mut u32,
+    request_id: &mut MediaDescriptionRequests,
     timeline: &Timeline,
 ) {
     if !local_video.share_live() {
@@ -393,7 +393,7 @@ pub(super) fn tell_share_update(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     local_video: &LocalVideo,
-    request_id: &mut u32,
+    request_id: &mut MediaDescriptionRequests,
     timeline: &Timeline,
 ) {
     match mixer_share_update(local_video) {
@@ -541,19 +541,62 @@ pub(super) fn refresh_share_sources(
     });
 }
 
+/// The mixer refuses `updateMediaDescriptions` while it moves the call to a new leg.
+const ESCALATION_RETRY_PERIOD: Duration = Duration::from_secs(1);
+const ESCALATION_RETRIES: u32 = 8;
+
+/// Request ids for `updateMediaDescriptions`, with the newest id sent for each mid,
+/// so a request retried later never undoes a newer one for the same line.
+#[derive(Clone)]
+pub(super) struct MediaDescriptionRequests {
+    last: u32,
+    newest: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
+}
+
+impl Default for MediaDescriptionRequests {
+    fn default() -> Self {
+        Self {
+            last: 1,
+            newest: Arc::default(),
+        }
+    }
+}
+
+impl MediaDescriptionRequests {
+    pub(super) fn next<'a>(&mut self, mids: impl IntoIterator<Item = &'a str>) -> u32 {
+        self.last += 1;
+        let mut newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        for mid in mids {
+            newest.insert(mid.to_owned(), self.last);
+        }
+        self.last
+    }
+
+    fn is_newest(&self, mid: &str, id: u32) -> bool {
+        let newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        newest.get(mid).is_none_or(|&newest| newest == id)
+    }
+}
+
+/// Teams answers 491 / 10027 "Escalation in progress" until the new leg is ready.
+pub(super) fn escalation_in_progress(error: &Error) -> bool {
+    let text = error.to_string();
+    text.contains("\"subCode\":10027") || text.contains("Escalation in progress")
+}
+
 pub(super) fn tell_media_descriptions(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     description: MediaDescription,
-    request_id: &mut u32,
+    requests: &mut MediaDescriptionRequests,
     timeline: &Timeline,
 ) {
     let Some(url) = links.get("updateMediaDescriptions").cloned() else {
         timeline.record("updateMediaDescriptions skipped", "no link from the mixer");
         return;
     };
-    *request_id += 1;
-    let request_id = *request_id;
+    let request_id = requests.next([description.mid.as_str()]);
+    let requests = requests.clone();
     let signaling = remote.signaling.clone();
     let timeline = timeline.clone();
     tokio::spawn(async move {
@@ -561,11 +604,36 @@ pub(super) fn tell_media_descriptions(
             "{} {} request {request_id}",
             description.mid, description.direction
         );
-        if let Err(error) = signaling
-            .update_media_descriptions(&url, &[description], request_id)
-            .await
-        {
-            timeline.record("updateMediaDescriptions failed", format!("{sent}: {error}"));
+        let mut retries = 0;
+        loop {
+            let error = match signaling
+                .update_media_descriptions(&url, std::slice::from_ref(&description), request_id)
+                .await
+            {
+                Ok(()) => {
+                    if retries > 0 {
+                        timeline.record(
+                            "updateMediaDescriptions",
+                            format!("{sent} accepted after {retries} retry(s)"),
+                        );
+                    }
+                    return;
+                }
+                Err(error) => error,
+            };
+            if !escalation_in_progress(&error) || retries == ESCALATION_RETRIES {
+                timeline.record("updateMediaDescriptions failed", format!("{sent}: {error}"));
+                return;
+            }
+            tokio::time::sleep(ESCALATION_RETRY_PERIOD).await;
+            if !requests.is_newest(&description.mid, request_id) {
+                timeline.record(
+                    "updateMediaDescriptions dropped",
+                    format!("{sent}: a newer request replaced it"),
+                );
+                return;
+            }
+            retries += 1;
         }
     });
 }
@@ -902,5 +970,37 @@ pub(super) fn apply_background(
 pub(super) fn send_receive_change(control: &CallControl, change: ReceiveChange) {
     if let Some(sharer) = change.screen_sharer {
         control.send(CallUpdate::ScreenShare(sharer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_gives_way_to_a_newer_request_for_the_same_line() {
+        let mut requests = MediaDescriptionRequests::default();
+        let camera_on = requests.next(["2"]);
+        let share_on = requests.next(["3"]);
+        assert!(requests.is_newest("2", camera_on));
+        let camera_off = requests.next(["2"]);
+        assert!(!requests.is_newest("2", camera_on));
+        assert!(requests.is_newest("2", camera_off));
+        assert!(requests.is_newest("3", share_on));
+        assert_eq!(camera_on, 2);
+    }
+
+    #[test]
+    fn only_escalation_in_progress_is_retried() {
+        let busy = Error::Signaling(
+            r#"POST updateMediaDescriptions answered HTTP 406 {"operationFailure":{"reason":"clientError","sender":null,"code":491,"subCode":10027,"phrase":"Escalation in progress.","resultCategories":["ExpectedError"]},"debugContent":null}"#
+                .into(),
+        );
+        let gone = Error::Signaling(
+            r#"POST updateMediaDescriptions answered HTTP 404 {"Message":"The requested call does not exist."}"#
+                .into(),
+        );
+        assert!(escalation_in_progress(&busy));
+        assert!(!escalation_in_progress(&gone));
     }
 }
